@@ -429,9 +429,10 @@ def _c0_config(monkeypatch):
   for name, value in (("TAU_S", SL.DT), ("P_MAX", 1e9), ("GUARD", False), ("SLEW", False),
                       ("P0", (0.04, 0.09)), ("TH_LO", (-0.5, -1.0)), ("TH_HI", (0.8, 1.0))):
     monkeypatch.setattr(SL, name, value)
-  # The L7 constants change the command these fixtures recorded; the replays pin the
-  # deployed (c0) law, so they are pinned back to it.
-  for name, value in (("U_MAX", 0.0), ("DEN_LOCK", 0.05)):
+  # The L7 constants, the lock latches and the pre-freeze ease change the command these
+  # fixtures recorded; the replays pin the deployed (c0) law, so they are pinned back to it.
+  for name, value in (("U_MAX", 0.0), ("DEN_LOCK", 0.05), ("Q_LATCH", 0.85), ("V_FLOOR", 1.0),
+                      ("X_CORR", 0.1429370435473798), ("EASE_A_GATE", -1e9)):
     monkeypatch.setattr(SL, name, value)
   monkeypatch.setitem(SL.CFG, "VL_IN", 1.0)
 
@@ -1265,3 +1266,168 @@ def test_release_after_lead_go_clears_faster_and_ramps_positive_accel(monkeypatc
   pos_diffs = np.diff(outs[pos_idx:])
   assert float(np.max(pos_diffs)) <= lc.STOP_LAW_GO_JERK * DT_CTRL + 1e-9
   assert outs[-1] > 1.0, f"did not smoothly hand over to positive accel: {outs[-1]}"
+
+
+# --- BFE1: the pre-freeze ease on law-owned lead stops ---
+
+def _kin_ticks(v0, d0, a, n):
+  """Kinematic ticks at a constant decel: one update-kwargs dict per tick, (v, d_rel) integrated at DT."""
+  out, v, d = [], float(v0), float(d0)
+  for _ in range(n):
+    out.append(dict(v=v, d_rel=d, a=a))
+    v = max(0.0, v + a * SL.DT)
+    d = max(0.0, d - v * SL.DT)
+  return out
+
+
+def _law_run(ctl, ticks, stop_on_frozen=False):
+  """Drive a StopCtl that is in charge on every tick; one row of observed state per tick."""
+  rows = []
+  for kw in ticks:
+    args = dict(d_rel=6.0, a=-0.7, v_lead=0.0, a_target=-0.7)
+    args.update(kw)
+    n_prev = ctl.n_ease
+    u = ctl.update(True, args["v"], args["a"], True, args["d_rel"], args["v_lead"], args["a_target"], INF)
+    assert u is not None, args
+    rows.append(dict(args=args, u=u, eased=ctl.n_ease > n_prev, armed=ctl.ease_armed,
+                     aborted=ctl.ease_aborted, frozen=ctl.frozen, t_flag=ctl.t_flag,
+                     u_cap=ctl.u_ease_cap, u_out=ctl.u_out, uh=len(ctl.law.uh), n_guard=ctl.n_guard))
+    ctl.commit(u)
+    if stop_on_frozen and ctl.frozen:
+      break
+  return rows
+
+
+def _armed_ctl(monkeypatch):
+  """A StopCtl whose law is locked and inside T_FLAG with the ease armed and not aborted.
+  The RLS is held flat (th0 = th1 = 0) by pinning SL.P0 to (0.0, 0.0), so the ease cap is (A_EASE - C)/G."""
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  c = SL.StopCtl()
+  _warm(c)
+  ticks = _kin_ticks(1.5, 8.8, -0.7, 115)          # v 1.5 -> 0.695, T_FLAG entered near the end
+  rows = _law_run(c, ticks)
+  assert c.ease_armed and not c.ease_aborted and not c.frozen
+  assert sum(r["eased"] for r in rows) > 5
+  return c, rows
+
+
+def test_e1_ease_arms_and_ramps_to_the_flat_cap(monkeypatch):
+  # Flat RLS forced by pinning SL.P0 = (0.0, 0.0): k0 = k1 = 0, th0 = th1 = 0 for the whole run.
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  c = SL.StopCtl()
+  _warm(c)
+  rows = _law_run(c, _kin_ticks(1.5, 8.8, -0.7, 400), stop_on_frozen=True)
+  armed_at = next(i for i, r in enumerate(rows) if r["armed"])
+  assert all(not r["aborted"] for r in rows)
+  assert c.n_ease == sum(r["eased"] for r in rows) > 5
+  # One-way, rate-limited, all the way from the arming tick to the freeze.
+  for prev, cur in zip(rows[armed_at:], rows[armed_at + 1:]):
+    assert -1e-12 <= cur["u"] - prev["u"] <= SL.DU_EASE * SL.DT + 1e-12, (prev, cur)
+  # The freeze holds the eased value, at the flat (A_EASE - C)/G cap.
+  frozen = rows[-1]
+  assert frozen["frozen"] and frozen["t_flag"] >= SL.CFG["T_FLAG"] - 1e-9
+  assert -0.4569 <= frozen["u"] <= -0.45, frozen["u"]
+  assert frozen["u"] == pytest.approx(frozen["u_cap"], abs=1e-12)
+  # Frozen ticks are the held command, bit-exact.
+  more = _law_run(c, [dict(v=0.6, d_rel=7.0, a=-0.7)] * 20)
+  assert all(r["u"] == frozen["u"] and r["u"] == r["u_out"] for r in more)
+
+
+@pytest.mark.parametrize("th1, expected", [(0.20, -0.6503), (-0.30, -0.45)])
+def test_e2_rls_cap_at_arm(monkeypatch, th1, expected):
+  # The ease is armed only at v = 0.60 (a = -0.50 keeps it above EASE_A_GATE until then), so the cap
+  # is inverted from dw(0.60) = 0.9032 and the pinned th1, then clamped to [U_EASE_MIN, U_EASE_MAX].
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  c = SL.StopCtl()
+  _warm(c)
+  ticks = _kin_ticks(1.5, 7.49, -0.50, 181)        # v 1.5 -> 0.60, t_flag 0.38 at the last tick
+  _law_run(c, ticks[:1])
+  c.law.th1 = th1
+  mid = _law_run(c, ticks[1:180])
+  assert not c.ease_armed and not c.frozen and abs(c.law.th1 - th1) < 1e-12
+  rows = _law_run(c, [dict(ticks[180], a=-0.62)])
+  assert rows[0]["armed"] and not rows[0]["aborted"]
+  assert c.u_ease_cap == pytest.approx(expected, abs=1e-3)
+  # The first eased tick is the one-way ramp from the held command, not a jump to the cap.
+  assert rows[0]["u"] == pytest.approx(mid[-1]["u"] + SL.DU_EASE * SL.DT, abs=1e-12)
+
+
+def test_e3_glide_does_not_latch_the_abort(monkeypatch):
+  # The A1 bug: the glide before V_FLAG runs at -0.14..-0.27 (above EASE_A_ABORT) and latched the abort
+  # before the ease could arm. The abort is judged only once armed.
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  c = SL.StopCtl()
+  _warm(c)
+  ticks = [dict(v=1.05 - 0.01 * k, d_rel=6.0, a=-0.20) for k in range(11)]      # 1.05 -> 0.95
+  ticks += [dict(v=0.94 - 0.01 * k, d_rel=6.0, a=-0.20) for k in range(18)]     # 0.94 -> 0.77, crosses V_FLAG
+  rows = _law_run(c, ticks)
+  assert not any(r["armed"] for r in rows)
+  assert not c.ease_aborted
+  rows = _law_run(c, [dict(v=0.70, d_rel=6.0, a=-0.62)])
+  assert rows[0]["armed"] and not rows[0]["aborted"]
+
+
+def test_e4_aborts_after_arming(monkeypatch):
+  # (a) the decel collapses while still rolling, (b) the lead closes, (c) the lead is inside the ease floor,
+  # (d) the lead guard binds. Each aborts; the next tick is the ordinary law step, not the ease.
+  cases = {
+    "a_collapse": dict(v=0.50, d_rel=6.5, a=-0.20),
+    "lead_closing": dict(v=0.60, d_rel=6.5, a=-0.70, v_lead=-0.30),
+    "lead_close": dict(v=0.50, d_rel=4.20, a=-0.70),
+    "guard": dict(v=0.70, d_rel=3.30, a=-0.70),
+  }
+  for name, kw in cases.items():
+    c, _ = _armed_ctl(monkeypatch)
+    uh0 = len(c.law.uh)
+    stim = _law_run(c, [kw])
+    assert stim[0]["aborted"], name
+    assert not stim[0]["eased"], name
+    if name == "guard":
+      assert stim[0]["n_guard"] == 1
+      g = -(kw["v"] ** 2) / (2.0 * (3.30 - SL.CFG["D_MIN"]))
+      assert stim[0]["u"] == pytest.approx(g, abs=1e-12)
+    nxt = _law_run(c, [dict(v=kw["v"], d_rel=kw["d_rel"], a=-0.70)])
+    assert not nxt[0]["eased"] and nxt[0]["armed"], name
+    assert len(c.law.uh) == uh0 + 2, name          # exactly one history sample per tick
+
+
+def test_e6_freeze_holds_the_eased_command(monkeypatch):
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  c = SL.StopCtl()
+  _warm(c)
+  rows = _law_run(c, _kin_ticks(1.5, 8.8, -0.7, 400), stop_on_frozen=True)
+  assert rows[-1]["frozen"] and c.t_flag >= SL.CFG["T_FLAG"] - 1e-9
+  u_f = rows[-1]["u"]
+  assert u_f == rows[-1]["u_out"] and c.u_out == u_f
+  # The freeze outranks the ease: the ease is never re-entered once frozen.
+  more = _law_run(c, [dict(v=0.5, d_rel=7.0, a=-0.7)] * 10)
+  assert all(r["u"] == u_f and not r["eased"] for r in more)
+  assert c.n_ease == sum(r["eased"] for r in rows)
+
+
+def test_e7_small_raw_dip_keeps_the_ease(monkeypatch):
+  # room_ease is filtered like d_stop; only the raw d_min_live dip vetoes. A 4.36 m trough (0.14 m below the
+  # filtered 4.50 m position) must not close a window whose filtered room is 0.114 m.
+  c, _ = _armed_ctl(monkeypatch)
+  v = 0.60
+  c.filt.x_f = c.s_ego + v * SL.DT + 4.50
+  r = _law_run(c, [dict(v=v, d_rel=4.36, a=-0.7)])[0]
+  assert not r["aborted"] and r["eased"]
+  assert c.d_eff == pytest.approx(4.495, abs=2e-3)
+  # The raw distance itself below d_ease_min (4.3 m) is the hard veto.
+  c, _ = _armed_ctl(monkeypatch)
+  c.filt.x_f = c.s_ego + v * SL.DT + 4.50
+  r = _law_run(c, [dict(v=v, d_rel=4.25, a=-0.7)])[0]
+  assert r["aborted"] and not r["eased"]
+
+
+def test_e8_freeze_blocks_a_late_abort(monkeypatch):
+  # The frozen ticks hold u_out, so a veto that arrives after the freeze only decides the roll-hold hand-off
+  # flag; it must not latch the abort (which would clear that flag).
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  c = SL.StopCtl()
+  _warm(c)
+  rows = _law_run(c, _kin_ticks(1.5, 8.8, -0.7, 400), stop_on_frozen=True)
+  assert c.frozen and c.ease_armed and not c.ease_aborted
+  r = _law_run(c, [dict(v=0.5, d_rel=7.0, a=-0.7, v_lead=-0.30)])[0]
+  assert not r["aborted"] and r["frozen"] and r["u"] == rows[-1]["u"]

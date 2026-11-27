@@ -23,7 +23,7 @@ from openpilot.selfdrive.controls.lib.butter_stop import (
   final_profile_travel, final_roll_limit, plan_stop_distance, probe_accel, probe_firm_scale, probe_weak,
   rest_ramp_floor, rest_speed,
 )
-from openpilot.selfdrive.controls.lib.stop_law import StopCtl, stop_law_gap
+from openpilot.selfdrive.controls.lib.stop_law import StopCtl, stop_law_gap, U_EASE_MAX
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
@@ -230,8 +230,11 @@ class LongControl:
     self._stop_go_cap = None
     self._stop_logged = False
     self._stop_drop_logged = False
+    self._ease_logged = False
+    self._ease_abort_logged = False
     self.stop_law = False
     self.stop_law_last = False
+    self._stop_law_eased = False
     self._probe_weak_t = 0.0
     self._probe_guard_logged = False
     self._probe_extra = 0.0
@@ -257,6 +260,7 @@ class LongControl:
     self._butter_near_rest = False
     self._butter_rest_floor = None
     self._butter_no_taper_stop = False
+    self._butter_ease_handoff = False
     self._butter_v_min = float("inf")
     self._depart_t = None
     self._depart_floor = None
@@ -580,6 +584,15 @@ class LongControl:
     elif u is None and was_on and not self._stop_drop_logged:
       cloudlog.event("butterStopLawDrop", why=str(ctl.why), vEgo=v_ego)
       self._stop_drop_logged = True
+    if v_ego > STOP_LAW_LOG_RESET_V:
+      self._ease_logged = False
+      self._ease_abort_logged = False
+    if ctl.ease_armed and not self._ease_logged:
+      cloudlog.event("butterStopEase", vEgo=v_ego, aEgo=float(CS.aEgo), uCap=float(ctl.u_ease_cap), tFlag=float(ctl.t_flag))
+      self._ease_logged = True
+    if ctl.ease_armed and ctl.ease_aborted and not self._ease_abort_logged:
+      cloudlog.event("butterStopEaseAbort", vEgo=v_ego, aEgo=float(CS.aEgo), tFlag=float(ctl.t_flag))
+      self._ease_abort_logged = True
     return u
 
   def update(self, active, CS, long_plan, accel_limits, t_since_plan, radarState):
@@ -721,12 +734,15 @@ class LongControl:
         self._butter_near_rest = False
         self._butter_rest_floor = None
         self._butter_no_taper_stop = False
+        self._butter_ease_handoff = False
         self._butter_v_min = float("inf")
       else:
         # A law / firm-cap / soft-release hand-off owns the first stopping tick. The
         # background-slewed taper floor must not re-limit that command.
         if self.stop_law_last or self._stop_release is not None or self._firm_cap is not None:
           self._butter_no_taper_stop = True
+        if self.stop_law_last and self._stop_law_eased:
+          self._butter_ease_handoff = True
         try:
           v_ego_now = float(CS.vEgo)
         except (TypeError, ValueError):
@@ -804,8 +820,14 @@ class LongControl:
       ramp_rate = self.CP.stoppingDecelRate
       if self.butter_stop and self._butter_standstill_confirmed and not soft_hold_active:
         ramp_rate = HOLD_RAMP
+      # An eased law hand-off at or below U_EASE_MAX (-0.45) is held while still rolling, unless the lead is within
+      # 4.0 m (the fcw_stop distance); at confirmed standstill the HOLD_RAMP ramp below firms it. A hand-off softer
+      # than U_EASE_MAX keeps the ramp: it already needs no help to stay gentle.
+      ease_roll_hold = (self.butter_stop and self._butter_ease_handoff and not self._butter_standstill_confirmed
+                        and not soft_hold_active and not (_lead_on and _d_rel < 4.0)
+                        and output_accel <= U_EASE_MAX + 1e-6)
       # Restore the original one-way ramp. Do not unwind stronger braking.
-      if output_accel > self.stopping_accel:
+      if output_accel > self.stopping_accel and not ease_roll_hold:
         output_accel = min(output_accel, 0.0)
         output_accel -= ramp_rate * DT_CTRL
       if self.butter_stop and not self._butter_standstill_confirmed and not self._butter_no_taper_stop:
@@ -878,6 +900,7 @@ class LongControl:
       if self._stop_ctl is not None:
         stop_u = self._stop_law_accel(active, CS, long_plan, t_since_plan, radarState, output_accel)
       self.stop_law_last = stop_u is not None
+      self._stop_law_eased = stop_u is not None and self._stop_ctl.ease_armed and not self._stop_ctl.ease_aborted
       if stop_u is not None:
         # The stop law owns the command: no taper floor, no firm finish. Do not integrate the speed
         # error it overrides.
@@ -1018,6 +1041,7 @@ class LongControl:
       self._stop_release = None
       self._stop_go_cap = None
       self.stop_law_last = False
+      self._stop_law_eased = False
       self._firm_lock_phase = None
       self._firm_eased = False
       self.firm_band_last = 0

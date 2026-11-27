@@ -1066,3 +1066,81 @@ def test_longcontrol_roll_latch_needs_stopped_lead(monkeypatch):
     assert roll is None
     # The floor is exactly the latch-off floor for the same filtered distance.
     assert got == real(v, t, speeds, lead, control.stop_distance_orig, d_rel_eff=d_eff)
+
+
+# ---------------------------------------------------------------------------
+# BFE1: the eased stop-law hand-off held through the rolling stop
+# ---------------------------------------------------------------------------
+
+def _eased_stopping(monkeypatch, *, eased=True, d_rel=6.0, v_ego=1.0, u0=-0.457):
+  """A LongControl one tick past a law hand-off: the pid tick left stop_law_last (and the ease
+  ownership) behind, the state machine is in stopping and last_output_accel is the handed command.
+  The harness is make_control + stopping_inputs; no drive is needed to reach this state."""
+  control, _ = make_control(monkeypatch)
+  control.long_control_state = LongCtrlState.stopping
+  control.last_output_accel = u0
+  control.stop_law_last = True
+  control._stop_law_eased = eased
+  cs, plan, radar = stopping_inputs(v_ego=v_ego, lead_status=True, d_rel=d_rel)
+  return control, cs, plan, radar
+
+
+def test_bfe1_eased_handoff_is_held_until_standstill(monkeypatch):
+  control, cs, plan, radar = _eased_stopping(monkeypatch)
+  for _ in range(5):
+    accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+    assert accel == -0.457
+  # The hold is what keeps it: without it the one-way ramp reaches stopping_accel in ~5 ticks.
+  assert control._butter_ease_handoff
+  plain, cs_p, plan_p, radar_p = _eased_stopping(monkeypatch, eased=False)
+  out_p = [plain.update(True, cs_p, plan_p, (-3.5, 2.0), 0.05, radar_p)[0] for _ in range(5)]
+  assert out_p == pytest.approx([-0.457 - control.CP.stoppingDecelRate * lc.DT_CTRL * (k + 1) for k in range(5)])
+  # Still rolling below STANDSTILL_V is not confirmed: the hold carries it.
+  cs.vEgo = 0.03
+  cs.standstill = True
+  for _ in range(int(STANDSTILL_T / lc.DT_CTRL) - 1):
+    accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+    assert accel == -0.457
+  assert not control._butter_standstill_confirmed
+  accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert control._butter_standstill_confirmed
+  assert accel == pytest.approx(-0.457 - HOLD_RAMP * lc.DT_CTRL)
+  # And it keeps firming at HOLD_RAMP once the hold is confirmed.
+  accel2, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel2 == pytest.approx(accel - HOLD_RAMP * lc.DT_CTRL)
+
+
+def test_bfe1_close_lead_vetoes_the_hold(monkeypatch):
+  # 3.5 m is inside the 4.0 m fcw_stop distance: the eased hand-off still firms at once.
+  control, cs, plan, radar = _eased_stopping(monkeypatch, d_rel=3.5)
+  accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel == -0.457 - control.CP.stoppingDecelRate * lc.DT_CTRL
+  assert control._butter_ease_handoff
+  # A lead at exactly 4.0 m is not inside: the hold runs.
+  control2, cs2, plan2, radar2 = _eased_stopping(monkeypatch, d_rel=4.0)
+  accel2, _, _ = control2.update(True, cs2, plan2, (-3.5, 2.0), 0.05, radar2)
+  assert accel2 == -0.457
+
+
+@pytest.mark.parametrize("kind", ["law_no_ease", "soft_release"])
+def test_bfe1_other_handoffs_keep_the_ramp(monkeypatch, kind):
+  control, _ = make_control(monkeypatch)
+  control.long_control_state = LongCtrlState.stopping
+  control.last_output_accel = -0.30
+  if kind == "law_no_ease":
+    control.stop_law_last = True
+    control._stop_law_eased = False
+  else:
+    control._stop_release = -0.30
+  cs, plan, radar = stopping_inputs(v_ego=1.0, lead_status=True, d_rel=6.0)
+  accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel == -0.30 - control.CP.stoppingDecelRate * lc.DT_CTRL
+  assert not control._butter_ease_handoff
+
+
+def test_bfe1_shallow_eased_handoff_keeps_the_ramp(monkeypatch):
+  # A hand-off softer than U_EASE_MAX (-0.45) needs no roll hold: it ramps like any other stopping command.
+  control, cs, plan, radar = _eased_stopping(monkeypatch, u0=-0.42)
+  accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel == pytest.approx(-0.42 - control.CP.stoppingDecelRate * lc.DT_CTRL)
+  assert control._butter_ease_handoff
