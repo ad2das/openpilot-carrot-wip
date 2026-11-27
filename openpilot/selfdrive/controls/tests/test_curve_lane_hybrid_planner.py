@@ -161,7 +161,7 @@ def _lag_curvature(cp, v_ego, psis, curvatures, steer_actuator_delay, distances)
   return float(curvatures[0])
 
 
-def build_planner(lra=0, path_offset=0):
+def build_planner(lra=0, path_offset=0, curve_hybrid=True):
   """Compile the production class bodies against the stubs and return (planner, namespace)."""
   tree = ast.parse(SOURCE.read_text(encoding='utf8'))
   wanted = {'_HybridParams', 'HybridLanePath', 'LateralPlanner'}
@@ -179,6 +179,7 @@ def build_planner(lra=0, path_offset=0):
     'STEERING_RATE_COST': 700.0,
     'HYBRID_CONTINUOUS': False,
     'HYBRID_RUN_ALWAYS': False,
+    'CURVE_HYBRID': curve_hybrid,
     'Params': lambda: make_params(lra, path_offset),
     'LateralMpc': StubMpc,
     'LanePlanner': StubLanePlanner,
@@ -325,6 +326,35 @@ def test_laneless_curve_adds_the_hybrid_term_once():
   assert last.laneCenterBlendCurvature == base + hybrid
   assert last.laneCenterBlendCurvature - hybrid == base
   assert last.curveHybridActive is True
+
+
+def _shipped_curve_hybrid():
+  """The module-level CURVE_HYBRID value as shipped in lateral_planner.py (read from the source, not the namespace)."""
+  tree = ast.parse(SOURCE.read_text(encoding='utf8'))
+  vals = [n.value.value for n in tree.body if isinstance(n, ast.Assign) and len(n.targets) == 1
+          and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'CURVE_HYBRID'
+          and isinstance(n.value, ast.Constant)]
+  assert len(vals) == 1, 'lateral_planner.py must define CURVE_HYBRID once, as a literal'
+  return vals[0]
+
+
+def test_shipped_default_keeps_the_curve_hybrid_off():
+  # The same curve as test_laneless_curve_adds_the_hybrid_term_once, which opens the hybrid with CURVE_HYBRID True.
+  shipped = _shipped_curve_hybrid()
+  assert shipped is False
+  planner, _ = build_planner(lra=1, curve_hybrid=shipped)
+  published = drive(planner, 90, lane_speed=0.0, lat=True, y_off=0.5)
+  assert hybrid_mpc(planner).runs == 0, 'no hybrid MPC solve when the hybrid is off'
+  assert planner.hybrid_curvature == 0.0
+  assert planner.hybrid_ran is False
+  for lp in published:
+    assert lp.curveHybridCurvature == 0.0
+    assert lp.curveHybridActive is False
+  blend = planner.lane_center_blend
+  last = published[-1]
+  # LaneRecenterAssist stays on: the published sum is the learned term + the recenter term, with no hybrid term.
+  assert float(blend.recenter_curvature) != 0.0
+  assert last.laneCenterBlendCurvature == float(blend.curvature) + float(blend.recenter_curvature)
 
 
 def test_hybrid_term_is_zero_before_the_gate_opens():

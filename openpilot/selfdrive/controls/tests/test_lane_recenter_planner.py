@@ -111,6 +111,7 @@ def make_planner(param_value=0, source=None):
     'STEERING_RATE_COST': 700.0,
     'HYBRID_CONTINUOUS': False,
     'HYBRID_RUN_ALWAYS': False,
+    'CURVE_HYBRID': True,
     'Params': lambda: params,
     'LateralMpc': StubMpc,
     'LanePlanner': StubLanePlanner,

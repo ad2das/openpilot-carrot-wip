@@ -38,6 +38,10 @@ STEERING_RATE_COST = 700.0
 # run the hybrid MPC every frame (continuous / always) without a second code path.
 HYBRID_CONTINUOUS = False
 HYBRID_RUN_ALWAYS = False
+# The curve-lane hybrid term on/off (a module constant, not a param). Off since 2026-11-27: on paired curves of the same
+# road the hybrid crossed the lane centre where the laneless plan did not. False = the hybrid is inert every frame
+# (no hybrid MPC solve, no term); LaneRecenterAssist's straight-road term is unaffected.
+CURVE_HYBRID = False
 
 
 class _HybridParams:
@@ -411,11 +415,11 @@ class LateralPlanner:
     """One frame of the curve-lane hybrid (SPEC_2B section 2).
 
     A skip frame does no hybrid MPC work at all; the frame's masks still advance, because the chain
-    needs them on either side of a skip. rec_enabled False makes the hybrid inert and forgetful.
+    needs them on either side of a skip. rec_enabled False or CURVE_HYBRID False makes the hybrid inert and forgetful.
     """
     self.hybrid_ran = False
     self.hybrid_solve_ms = 0.0
-    if not rec_enabled:
+    if not (CURVE_HYBRID and rec_enabled):
       self._reset_curve_hybrid()
       return
 

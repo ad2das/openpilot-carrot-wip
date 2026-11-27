@@ -101,6 +101,7 @@ def make_planner():
     'PREWARM_CURVE_A': PREWARM_CURVE_A,
     'HYBRID_CONTINUOUS': False,
     'HYBRID_RUN_ALWAYS': False,
+    'CURVE_HYBRID': True,
     'cloudlog': SimpleNamespace(exception=_hybrid_fault),
   }
   exec(
