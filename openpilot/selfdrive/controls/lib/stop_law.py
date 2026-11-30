@@ -27,8 +27,8 @@ A_H = -0.70          # hand-off decel the law steers to (m/s^2)
 M_EARLY = 2.0        # glide exponent while q < 1
 M_LATE = 1.5         # glide exponent while q >= 1
 V_LOCK = 2.0         # m/s, the lock may latch at or below this speed
-Q_LATCH = 0.75       # ... once q has reached this
-V_FLOOR = 1.15       # m/s, the lock latches here whatever q is
+Q_LATCH = 0.85       # ... once q has reached this
+V_FLOOR = 1.0        # m/s, the lock latches here whatever q is
 A_MIN = 0.15         # softest glide decel (m/s^2)
 J_EASE = 2.0         # m/s^3, reference easing rate
 J_FIRM = 2.0         # m/s^3, reference firming rate
@@ -55,7 +55,7 @@ TH0_SLEW = 0.6       # 1/s, th0 slew limit (applied when SLEW)
 TH1_SLEW = 1.2       # 1/s, th1 slew limit (applied when SLEW)
 DEN_FLOOR = 0.05     # m
 DEN_LOCK = 0.35      # m, den_l floor in the locked branch only
-X_CORR = 0.24   # m, travel after the standstill timer fires that the law leaves room for
+X_CORR = 0.1429370435473798   # m, travel after the standstill timer fires that the law leaves room for
 W_V_HI = 2.0
 W_V_LO = 0.45
 A_EASE = -0.36          # m/s^2, decel the pre-freeze ease aims to hold at the freeze (RLS-compensated)
@@ -67,6 +67,7 @@ EASE_A_ABORT = -0.25    # m/s^2, an armed ease aborts if the decel collapses abo
 EASE_V_ABORT = 0.12     # m/s, ... while still rolling faster than this
 EASE_GAP_MARGIN = 0.50  # m, the ease needs the lead farther than max(D_MIN + 0.5, GAP - this)
 EASE_VL_CLOSE = -0.20   # m/s, a lead closing faster than this vetoes / aborts the ease
+EPS_KIN = 0.05          # an armed ease aborts once u_kin drops this far below the law command (NEON_BFC8 Q2: 1.4x the 0.036 noise floor)
 
 
 def dw(v):
@@ -215,6 +216,39 @@ class StopLaw:
       del self.uh[:-64]
     return u
 
+  def ease_blend(self, v, a_m, d_stop, u_target, du_ease):
+    """One 100 Hz max-blend ease tick: never brakes deeper than step(), one RLS/uh update.
+
+    Returns (u, u_law, eased) where eased is True iff the ease branch won (u_e >= u_law - 1e-12).
+    """
+    self._adapt(a_m)
+    self.v_prev = v
+    r = self._ref(v, d_stop)
+    v_pred = v + a_m * ND * DT
+    if v_pred < 0.0:
+      v_pred = 0.0
+    u_ff = (r - C - self.th1 * dw(v_pred)) / (G * (1.0 + self.th0))
+    u_cmd = u_ff + KP * (r - a_m)
+    if u_cmd < U_MIN:
+      u_cmd = U_MIN
+    elif u_cmd > U_MAX:
+      u_cmd = U_MAX
+    lim = DU_LIM * DT
+    du_l = u_cmd - self.u_prev
+    u_law = self.u_prev + (lim if du_l > lim else (-lim if du_l < -lim else du_l))
+    du_e = min(du_ease * DT, max(0.0, u_target - self.u_prev))
+    u_e = self.u_prev + du_e
+    if u_e > U_MAX:
+      u_e = U_MAX
+    eased = u_e >= u_law - 1e-12
+    u = u_e if eased else u_law
+    self.u_prev = u
+    self.r = r
+    self.uh.append(u)
+    if len(self.uh) > 256:
+      del self.uh[:-64]
+    return u, u_law, eased
+
   def commit(self, u_applied):
     """Tell the law which command was actually applied this tick (after guards and clips)."""
     u = float(u_applied)
@@ -322,6 +356,7 @@ class StopCtl:
     self.ease_armed = False
     self.ease_aborted = False
     self.u_ease_cap = U_EASE_MAX
+    self.ease_acted = False  # the ease branch won at least one tick of this stop (max-blend)
     self.vl_min = None       # slowest lead speed (>= 0) since the law started
     self.x_creep_ref = None  # nearest filtered lead position since that slowest point (odometry frame)
     self.t_creep = 0.0
@@ -346,6 +381,7 @@ class StopCtl:
     self.ease_armed = False
     self.ease_aborted = False
     self.u_ease_cap = U_EASE_MAX
+    self.ease_acted = False
     self.vl_min = None
     self.x_creep_ref = None
     self.t_creep = 0.0
@@ -394,6 +430,7 @@ class StopCtl:
       self.ease_armed = False
       self.ease_aborted = False
       self.u_ease_cap = U_EASE_MAX
+      self.ease_acted = False
       self.n_enter += 1
       self.vl_min = v_lead if v_lead > 0.0 else 0.0
       self.x_creep_ref = self.filt.x_f
@@ -434,8 +471,11 @@ class StopCtl:
       self.ease_armed = False
       self.ease_aborted = False
       self.u_ease_cap = U_EASE_MAX
+      self.ease_acted = False
     if self.t_flag >= c["T_FLAG"] - 1e-9:
       self.frozen = True
+      if self.ease_armed and not self.ease_acted:
+        self.ease_armed = False   # armed but the law won every tick: not an eased stop (no ease_roll_hold)
     # The plan wants to move off while the law holds the car (held command or nearly at rest): hand back.
     if (self.frozen or v < c["PG_V"]) and a_target > c["PG_A"]:
       self.t_plan_go += DT
@@ -448,21 +488,32 @@ class StopCtl:
     d_ease_min = max(c["D_MIN"] + 0.5, c["GAP"] - EASE_GAP_MARGIN)
     room_ease = d_eff - v * c["T_RADAR"] - d_ease_min   # filtered like d_stop (:377); a raw dip is the hard veto below
     ease_veto = d_min_live < d_ease_min or room_ease <= 0.05 or v_lead < EASE_VL_CLOSE
+    u_kin = None
+    if not self.frozen and not ease_veto and v < c["V_FLAG"]:
+      a_req_ease = -v * v / (2.0 * room_ease)
+      u_kin = (a_req_ease - C - self.law.th1 * dw(v)) / (G * (1.0 + self.law.th0))
     # Abort is judged only once armed: the glide before V_FLAG runs at -0.14..-0.27 and must not latch it.
-    if self.ease_armed and not self.ease_aborted and not self.frozen and (ease_veto or (v > EASE_V_ABORT and a > EASE_A_ABORT)):
+    if (self.ease_armed and not self.ease_aborted and not self.frozen
+        and (ease_veto or (v > EASE_V_ABORT and a > EASE_A_ABORT)
+             or self.law.u_prev > self.u_ease_cap + 1e-9
+             or (u_kin is not None and u_kin < self.law.u_prev - EPS_KIN))):
       self.ease_aborted = True
     if (not self.frozen and not self.ease_armed and not self.ease_aborted and not ease_veto
         and self.law.locked and self.t_flag > 0.0 and v < c["V_FLAG"] and a <= EASE_A_GATE):
-      self.ease_armed = True
       u_rls = (A_EASE - C - self.law.th1 * dw(v)) / (G * (1.0 + self.law.th0))
-      self.u_ease_cap = min(U_EASE_MAX, max(U_EASE_MIN, u_rls))
+      u_cap = min(U_EASE_MAX, max(U_EASE_MIN, u_rls))
+      if self.law.u_prev < min(u_cap, u_kin) - 1e-6:
+        self.ease_armed = True
+        self.u_ease_cap = u_cap
     if self.frozen:
       u = self.u_out
     elif self.ease_armed and not self.ease_aborted and v < c["V_FLAG"]:
-      a_req_ease = -v * v / (2.0 * room_ease)
-      u_kin = (a_req_ease - C - self.law.th1 * dw(v)) / (G * (1.0 + self.law.th0))
-      u = self.law.ease_step(v, a, min(self.u_ease_cap, u_kin), DU_EASE)
-      self.n_ease += 1
+      u, u_law, eased = self.law.ease_blend(v, a, d_stop, min(self.u_ease_cap, u_kin), DU_EASE)
+      if u_law > self.u_ease_cap + 1e-9:
+        self.ease_aborted = True   # same-tick hand-back: the law released above the cap, u == law.step's u
+      elif eased:
+        self.n_ease += 1
+        self.ease_acted = True
     else:
       u = self.law.step(v, a, d_stop)
     # Lead guard: only when stopping short of D_MIN needs more than |A_H|. It never eases.

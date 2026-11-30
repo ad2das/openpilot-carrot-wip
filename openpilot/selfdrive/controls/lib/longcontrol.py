@@ -900,7 +900,8 @@ class LongControl:
       if self._stop_ctl is not None:
         stop_u = self._stop_law_accel(active, CS, long_plan, t_since_plan, radarState, output_accel)
       self.stop_law_last = stop_u is not None
-      self._stop_law_eased = stop_u is not None and self._stop_ctl.ease_armed and not self._stop_ctl.ease_aborted
+      self._stop_law_eased = (stop_u is not None and self._stop_ctl.ease_armed
+                              and self._stop_ctl.ease_acted and not self._stop_ctl.ease_aborted)
       if stop_u is not None:
         # The stop law owns the command: no taper floor, no firm finish. Do not integrate the speed
         # error it overrides.

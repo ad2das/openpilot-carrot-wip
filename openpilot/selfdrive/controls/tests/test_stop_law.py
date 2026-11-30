@@ -1348,8 +1348,9 @@ def test_e2_rls_cap_at_arm(monkeypatch, th1, expected):
   rows = _law_run(c, [dict(ticks[180], a=-0.62)])
   assert rows[0]["armed"] and not rows[0]["aborted"]
   assert c.u_ease_cap == pytest.approx(expected, abs=1e-3)
-  # The first eased tick is the one-way ramp from the held command, not a jump to the cap.
-  assert rows[0]["u"] == pytest.approx(mid[-1]["u"] + SL.DU_EASE * SL.DT, abs=1e-12)
+  # Max-blend: the law releases at its full DU_LIM rate, outrunning the DU_EASE ramp, so u is the law step, under the cap.
+  assert rows[0]["u"] == pytest.approx(mid[-1]["u"] + SL.DU_LIM * SL.DT, abs=1e-12)
+  assert rows[0]["u"] <= c.u_ease_cap + 1e-9
 
 
 def test_e3_glide_does_not_latch_the_abort(monkeypatch):
@@ -1405,14 +1406,23 @@ def test_e6_freeze_holds_the_eased_command(monkeypatch):
   assert c.n_ease == sum(r["eased"] for r in rows)
 
 
-def test_e7_small_raw_dip_keeps_the_ease(monkeypatch):
+def test_e7_small_raw_dip_no_veto_kin_abort(monkeypatch):
   # room_ease is filtered like d_stop; only the raw d_min_live dip vetoes. A 4.36 m trough (0.14 m below the
   # filtered 4.50 m position) must not close a window whose filtered room is 0.114 m.
   c, _ = _armed_ctl(monkeypatch)
+  eps0 = SL.EPS_KIN
+  monkeypatch.setattr(SL, "EPS_KIN", 99.0)
   v = 0.60
   c.filt.x_f = c.s_ego + v * SL.DT + 4.50
   r = _law_run(c, [dict(v=v, d_rel=4.36, a=-0.7)])[0]
-  assert not r["aborted"] and r["eased"]
+  assert not r["aborted"]
+  assert c.d_eff == pytest.approx(4.495, abs=2e-3)
+  # Filtered room 0.114 m at 0.60 m/s needs -1.58 m/s^2 (u_kin -1.76), so the BFC8 u_kin abort hands back to the law.
+  monkeypatch.setattr(SL, "EPS_KIN", eps0)
+  c, _ = _armed_ctl(monkeypatch)
+  c.filt.x_f = c.s_ego + v * SL.DT + 4.50
+  r = _law_run(c, [dict(v=v, d_rel=4.36, a=-0.7)])[0]
+  assert r["aborted"] and not r["eased"]
   assert c.d_eff == pytest.approx(4.495, abs=2e-3)
   # The raw distance itself below d_ease_min (4.3 m) is the hard veto.
   c, _ = _armed_ctl(monkeypatch)
@@ -1431,3 +1441,112 @@ def test_e8_freeze_blocks_a_late_abort(monkeypatch):
   assert c.frozen and c.ease_armed and not c.ease_aborted
   r = _law_run(c, [dict(v=0.5, d_rel=7.0, a=-0.7, v_lead=-0.30)])[0]
   assert not r["aborted"] and r["frozen"] and r["u"] == rows[-1]["u"]
+
+
+# --- BFE2: the max-blend ease (E0m) never brakes deeper than the step-only BASE law ---
+
+import copy
+import importlib.util
+
+
+def _load_stop_law_module(tag, gate=None):
+  """A second, independent import of the same stop_law.py source file; optional EASE_A_GATE override."""
+  path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "lib", "stop_law.py"))
+  spec = importlib.util.spec_from_file_location(tag, path)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  if gate is not None:
+    mod.EASE_A_GATE = gate
+  mod.P0 = (0.0, 0.0)
+  return mod
+
+
+def _mb_run(SLM, ticks, force=None):
+  """Drive one StopCtl on every tick, observing the ease state per tick (spec_m.py run())."""
+  c = SLM.StopCtl()
+  for _ in range(30):
+    c.commit(-0.8)
+  rows, forced = [], False
+  for kw in ticks:
+    if force and not forced and c.law is not None and kw["v"] < SLM.CFG["V_FLAG"]:
+      force(c)
+      forced = True
+    n0 = c.n_ease
+    u = c.update(True, kw["v"], kw["a"], True, kw["d_rel"], 0.0, -0.7, INF)
+    rows.append(dict(u=u, eased=c.n_ease > n0, armed=c.ease_armed, ab=c.ease_aborted, fr=c.frozen,
+                     acted=c.ease_acted, cap=c.u_ease_cap))
+    c.commit(u if u is not None else kw["a"])
+    if c.frozen and len(rows) > 5 and rows[-2]["fr"]:
+      break
+  return c, rows
+
+
+def _force_rel(c):
+  c.law.u_prev = -0.383            # S2: the law is already above the cap when the window opens
+
+
+def _force_deep(c):
+  c.law.u_prev = -1.30             # S5: the law is deep but its reference is soft, so it releases fast
+  c.law.r_prev = -0.40
+
+
+@pytest.mark.parametrize("name, v0, d0, a, force", [
+  ("S1 flat a-0.7", 1.5, 8.8, -0.7, None),
+  ("S1b a-0.9", 1.6, 8.0, -0.9, None),
+  ("S1c a-0.6", 1.4, 7.2, -0.6, None),
+  ("S2 u_prev -0.383", 1.5, 8.8, -0.7, _force_rel),
+  ("S5 deep+soft ref", 1.5, 8.8, -0.7, _force_deep),
+])
+def test_ease_max_blend_never_deeper_than_base(monkeypatch, name, v0, d0, a, force):
+  # BASE is the same module with EASE_A_GATE = -99.0, so the ease never arms and the step-only law
+  # owns the command: the max-blend command must never be below that reference.
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  base = _load_stop_law_module("stop_law_base_bfe2", gate=-99.0)
+  monkeypatch.setattr(base, "P0", (0.0, 0.0))
+  ticks = _kin_ticks(v0, d0, a, 600)
+  _, ob = _mb_run(base, ticks, force)
+  cm, om = _mb_run(SL, ticks, force)
+  n = min(len(ob), len(om))
+  # Law-on ticks only: the ease never brakes deeper than BASE anywhere.
+  idx = [i for i in range(n) if ob[i]["u"] is not None and om[i]["u"] is not None]
+  assert idx, name
+  deeper = [i for i in idx if om[i]["u"] < ob[i]["u"] - 1e-9]
+  assert not deeper, (name, deeper)
+  # Every eased tick steps up by at most DU_EASE * DT and never above the cap.
+  ez = [i for i in range(1, n) if om[i]["eased"]]
+  bad_step = [i for i in ez if not (-1e-12 <= om[i]["u"] - om[i - 1]["u"] <= 0.0085 + 1e-12)]
+  assert not bad_step, (name, bad_step)
+  over_cap = [i for i in ez if om[i]["u"] > om[i]["cap"] + 1e-9]
+  assert not over_cap, (name, over_cap)
+  # No ghost arm (frozen with an armed ease that never acted), and the ease actually won a tick.
+  assert not (cm.frozen and cm.ease_armed and not cm.ease_aborted and cm.n_ease == 0), name
+  assert cm.ease_acted, name
+
+
+def test_ease_same_tick_cap_abort_equals_law_step(monkeypatch):
+  # spec_m.py S6: on the tick the cap abort latches, the max-blend command must equal a plain law step
+  # from the same state, and the abort must not consume an ease tick.
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  c = SL.StopCtl()
+  for _ in range(30):
+    c.commit(-0.8)
+  hit = None
+  for kw in _kin_ticks(1.5, 8.8, -0.7, 600):
+    if c.law is not None and c.ease_armed and not c.ease_aborted and not c.frozen and kw["v"] < SL.CFG["V_FLAG"]:
+      c.law.u_prev = c.u_ease_cap - 0.01        # law sits 0.01 under the cap and releases hard
+      c.law.uh[-1] = c.law.u_prev
+      c.law.r_prev = 0.5
+      n_before = c.n_ease
+      sh = copy.deepcopy(c)
+      u = c.update(True, kw["v"], kw["a"], True, kw["d_rel"], 0.0, -0.7, INF)
+      sh.ease_aborted = True
+      us = sh.update(True, kw["v"], kw["a"], True, kw["d_rel"], 0.0, -0.7, INF)
+      hit = (u, us, c.ease_aborted, c.n_ease, n_before)
+      break
+    u = c.update(True, kw["v"], kw["a"], True, kw["d_rel"], 0.0, -0.7, INF)
+    c.commit(u if u is not None else kw["a"])
+  assert hit is not None
+  u, us, aborted, n_ease, n_before = hit
+  assert abs(u - us) < 1e-12, (u, us)
+  assert aborted
+  assert n_ease == n_before
