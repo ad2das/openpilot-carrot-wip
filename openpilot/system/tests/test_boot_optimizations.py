@@ -579,3 +579,14 @@ def test_hardwared_bounds_fast_offline_poll_to_boot_window() -> None:
   assert run_ticks(monotonic_val=130.0, network_type="none", ticks=21) == [0, 20]
   # Connected during boot window: switches immediately to 10s cadence after first poll.
   assert run_ticks(monotonic_val=15.0, network_type="wifi", ticks=21) == [0, 20]
+
+
+def test_agnos_init_sets_gpiochip0_perms_in_the_single_sudo() -> None:
+  source = (ROOT / "launch_chffrplus.sh").read_text(encoding="utf-8")
+  agnos_fn = source[source.index("function agnos_init {"):source.index("function start_carrot_recovery {")]
+  assert agnos_fn.count("sudo sh -c") == 1
+  sudo_line = next(line for line in agnos_fn.splitlines() if "sudo sh -c" in line)
+  frag = "[ -e /dev/gpiochip0 ] && chgrp gpio /dev/gpiochip0 && chmod 660 /dev/gpiochip0; "
+  assert frag in sudo_line
+  assert sudo_line.index(frag) < sudo_line.index("chgrp gpu")
+  assert sudo_line.rstrip().endswith("chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0'")

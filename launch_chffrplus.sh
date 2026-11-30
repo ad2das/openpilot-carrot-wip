@@ -337,7 +337,9 @@ function agnos_init {
   rm -f /data/scons_cache/config.lock
 
   # Batch all root boot fixups into a single sudo call instead of 4 sequential sudos.
-  sudo sh -c 'rm -f /data/etc/NetworkManager/system-connections/*.nmmeta; abctl --set_success; chgrp gpu /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0; chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0'
+  # /dev/gpiochip0 (sensord IMU interrupt) gets group gpio / mode 660 here, as upstream AGNOS boot.sh does: udev can
+  # finish later than sensord starts on a fast cold boot (11-30 route 516: no IMU for the whole boot).
+  sudo sh -c 'rm -f /data/etc/NetworkManager/system-connections/*.nmmeta; abctl --set_success; [ -e /dev/gpiochip0 ] && chgrp gpio /dev/gpiochip0 && chmod 660 /dev/gpiochip0; chgrp gpu /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0; chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0'
 
   export AGNOS_UPDATE_CONFIRMATION_FILE="${AGNOS_UPDATE_CONFIRMATION_FILE:-/data/agnos-update-confirmed}"
 

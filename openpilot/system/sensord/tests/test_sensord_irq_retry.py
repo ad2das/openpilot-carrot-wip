@@ -6,6 +6,7 @@ import pytest
 
 from openpilot.cereal import log
 from openpilot.common.gpio import gpioevent_data
+import openpilot.common.gpio as gpio
 import openpilot.system.sensord.sensord as sd
 
 
@@ -32,6 +33,10 @@ class FakeSensor:
 class Rec:
   def __init__(self):
     self.exceptions, self.warnings, self.errors = [], [], []
+    self.bound = {}
+
+  def bind(self, **kw):
+    self.bound.update(kw)
 
   def exception(self, m):
     self.exceptions.append(m)
@@ -100,10 +105,10 @@ def test_irq_setup_retries_until_ready(env, monkeypatch):
   assert not t.is_alive()
 
   assert calls == [("sensord", 0, 84)] * 3
-  assert len(rec.exceptions) == 2
+  assert len(rec.exceptions) == 1
   assert "attempt 1" in rec.exceptions[0]
-  assert "attempt 2" in rec.exceptions[1]
   assert rec.warnings == ["sensord: IMU interrupt ready after 2 failed attempts"]
+  assert rec.bound == {"daemon": "sensord"}
 
   # the line request fd was closed when the loop ended
   try:
@@ -164,14 +169,137 @@ def test_exit_event_stops_retrying(env, monkeypatch):
     raise OSError(16, "Device or resource busy")
 
   monkeypatch.setattr(sd, "gpiochip_get_ro_value_fd", fake)
+  monkeypatch.setattr(sd, "IRQ_LOG_EVERY", 3)
 
   ev, t = _start(sensors)
-  assert _wait(lambda: len(calls) >= 3)
+  assert _wait(lambda: len(calls) >= 7)
 
   ev.set()
   t.join(1.0)
   assert not t.is_alive()
 
+  n = len(calls)
   assert FakePM.sends == []
-  assert len(rec.exceptions) == len(calls)
+  assert len(rec.exceptions) == 1
+  assert rec.errors == [f"sensord: IMU interrupt still failing (attempt {k}): OSError: [Errno 16] Device or resource busy"
+                        for k in range(3, n + 1, 3)]
   assert rec.warnings == []
+
+
+def test_changed_error_logs_again(env, monkeypatch):
+  rec, sensors = env
+  r, w = os.pipe()
+  calls = []
+
+  def fake(label, chip, pin):
+    calls.append((label, chip, pin))
+    if len(calls) <= 2:
+      raise PermissionError(13, "Permission denied")
+    if len(calls) == 3:
+      raise OSError(16, "Device or resource busy")
+    return r
+
+  monkeypatch.setattr(sd, "gpiochip_get_ro_value_fd", fake)
+
+  ev, t = _start(sensors)
+  assert _wait(lambda: len(calls) == 4)
+
+  os.write(w, _event_bytes())
+  assert _wait(lambda: "accelerometer" in FakePM.sends)
+
+  ev.set()
+  t.join(3.0)
+  assert not t.is_alive()
+
+  assert len(rec.exceptions) == 2
+  assert "attempt 1" in rec.exceptions[0]
+  assert "attempt 3" in rec.exceptions[1]
+  assert rec.warnings == ["sensord: IMU interrupt ready after 3 failed attempts"]
+
+  try:
+    os.close(w)
+  except OSError:
+    pass
+
+
+def test_healthy_run_resets_backoff(env, monkeypatch):
+  rec, sensors = env
+  monkeypatch.setattr(sd, "IRQ_HEALTHY_S", 0.05)
+  r1, w1 = os.pipe()
+  r2, w2 = os.pipe()
+  calls = []
+
+  def fake(label, chip, pin):
+    calls.append((label, chip, pin))
+    if len(calls) == 1:
+      raise PermissionError(13, "Permission denied")
+    if len(calls) == 2:
+      return r1
+    return r2
+
+  monkeypatch.setattr(sd, "gpiochip_get_ro_value_fd", fake)
+
+  ev, t = _start(sensors)
+  assert _wait(lambda: len(calls) == 2)
+
+  # let the second event loop run past IRQ_HEALTHY_S, then break it with a short read
+  time.sleep(0.3)
+  os.write(w1, b"\0" * 8)
+  assert _wait(lambda: len(calls) == 3)
+
+  os.write(w2, _event_bytes())
+  assert _wait(lambda: "accelerometer" in FakePM.sends)
+
+  ev.set()
+  t.join(3.0)
+  assert not t.is_alive()
+
+  assert len(rec.exceptions) == 2
+  assert "attempt 1" in rec.exceptions[0]
+  assert "attempt 1" in rec.exceptions[1]
+  assert rec.warnings == ["sensord: IMU interrupt ready after 1 failed attempts"] * 2
+
+  for fd in (w1, w2):
+    try:
+      os.close(fd)
+    except OSError:
+      pass
+
+
+def test_gpiochip_fd_closed_on_ioctl_failure(monkeypatch):
+  opened, closed = [], []
+
+  class FakeOS:
+    O_RDONLY = 0
+
+    def open(self, path, flags):
+      opened.append(path)
+      return 123
+
+    def close(self, fd):
+      closed.append(fd)
+
+  class FakeFcntl:
+    def ioctl(self, fd, req, rq):
+      raise OSError(16, "Device or resource busy")
+
+  monkeypatch.setattr(gpio, "os", FakeOS())
+  monkeypatch.setattr(gpio, "fcntl", FakeFcntl())
+
+  with pytest.raises(OSError):
+    gpio.gpiochip_get_ro_value_fd("sensord", 0, 84)
+  assert opened == ["/dev/gpiochip0"]
+  assert closed == [123]
+
+  # a successful ioctl still closes the chip fd and returns the line-request fd
+  opened.clear()
+  closed.clear()
+
+  class FakeFcntlOk:
+    def ioctl(self, fd, req, rq):
+      return None
+
+  monkeypatch.setattr(gpio, "fcntl", FakeFcntlOk())
+  assert gpio.gpiochip_get_ro_value_fd("sensord", 0, 84) == 0
+  assert opened == ["/dev/gpiochip0"]
+  assert closed == [123]

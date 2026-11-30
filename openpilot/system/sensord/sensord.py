@@ -23,6 +23,8 @@ I2C_BUS_IMU = 1
 # (route 516, 11-30: the interrupt thread died at start and the IMU never published). Retry instead.
 IRQ_RETRY_S = 0.5      # s, wait after a failed attempt grows by this per attempt
 IRQ_RETRY_MAX_S = 2.0  # s, cap of the wait between attempts
+IRQ_LOG_EVERY = 30     # attempts, a repeated identical failure is summarized once per this many (~60 s at the cap)
+IRQ_HEALTHY_S = 10.0   # s, a loop that ran this long before failing restarts the backoff and the log dedupe
 
 def _open_imu_irq() -> int:
   # Requesting both edges as the data ready pulse from the lsm6ds sensor is
@@ -82,6 +84,7 @@ def _interrupt_events(fd: int, sensors: list[tuple[Sensor, str, bool]], pm, even
 
 
 def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], event) -> None:
+  cloudlog.bind(daemon="sensord")
   pm = messaging.PubMaster([service for sensor, service, interrupt in sensors if interrupt])
 
   # NOTE: the gyro and accelerometer share an IRQ due to the comma three
@@ -89,17 +92,28 @@ def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], event) -> None:
   # have two. if we want better timestamps in the future, we can use both.
 
   attempt = 0
+  last_err = None
   while not event.is_set():
     fd = None
+    t_open = None
     try:
       fd = _open_imu_irq()
+      t_open = time.monotonic()
       if attempt:
         cloudlog.warning(f"sensord: IMU interrupt ready after {attempt} failed attempts")
       _interrupt_events(fd, sensors, pm, event)
       return
-    except Exception:
+    except Exception as e:
+      if t_open is not None and time.monotonic() - t_open >= IRQ_HEALTHY_S:
+        attempt = 0
+        last_err = None
       attempt += 1
-      cloudlog.exception(f"sensord: IMU interrupt setup/loop failed (attempt {attempt}), retrying")
+      err = f"{type(e).__name__}: {e}"
+      if err != last_err:
+        cloudlog.exception(f"sensord: IMU interrupt setup/loop failed (attempt {attempt}), retrying")
+        last_err = err
+      elif attempt % IRQ_LOG_EVERY == 0:
+        cloudlog.error(f"sensord: IMU interrupt still failing (attempt {attempt}): {err}")
     finally:
       if fd is not None:
         os.close(fd)
