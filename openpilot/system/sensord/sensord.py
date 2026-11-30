@@ -19,25 +19,30 @@ from openpilot.system.sensord.sensors.lsm6ds3_temp import LSM6DS3_Temp
 
 I2C_BUS_IMU = 1
 
-def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], event) -> None:
-  pm = messaging.PubMaster([service for sensor, service, interrupt in sensors if interrupt])
+# On a fast cold boot the IMU data-ready GPIO request can fail before the OS has finished setting it up
+# (route 516, 11-30: the interrupt thread died at start and the IMU never published). Retry instead.
+IRQ_RETRY_S = 0.5      # s, wait after a failed attempt grows by this per attempt
+IRQ_RETRY_MAX_S = 2.0  # s, cap of the wait between attempts
 
-  # NOTE: the gyro and accelerometer share an IRQ due to the comma three
-  # routing only one GPIO from the LSM to the SOC, but comma 3X and four
-  # have two. if we want better timestamps in the future, we can use both.
-
+def _open_imu_irq() -> int:
   # Requesting both edges as the data ready pulse from the lsm6ds sensor is
   # very short (75us) and is mostly detected as falling edge instead of rising.
   # So if it is detected as rising the following falling edge is skipped.
   fd = gpiochip_get_ro_value_fd("sensord", 0, 84)
+  try:
+    # Configure IRQ affinity
+    irq_path = "/proc/irq/336/smp_affinity_list"
+    if not os.path.exists(irq_path):
+      irq_path = "/proc/irq/335/smp_affinity_list"
+    if os.path.exists(irq_path):
+      sudo_write('1\n', irq_path)
+  except Exception:
+    os.close(fd)
+    raise
+  return fd
 
-  # Configure IRQ affinity
-  irq_path = "/proc/irq/336/smp_affinity_list"
-  if not os.path.exists(irq_path):
-    irq_path = "/proc/irq/335/smp_affinity_list"
-  if os.path.exists(irq_path):
-    sudo_write('1\n', irq_path)
 
+def _interrupt_events(fd: int, sensors: list[tuple[Sensor, str, bool]], pm, event) -> None:
   offset = time.time_ns() - time.monotonic_ns()
 
   poller = select.poll()
@@ -74,6 +79,31 @@ def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], event) -> None:
           pass
         except Exception:
           cloudlog.exception(f"Error processing {service}")
+
+
+def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], event) -> None:
+  pm = messaging.PubMaster([service for sensor, service, interrupt in sensors if interrupt])
+
+  # NOTE: the gyro and accelerometer share an IRQ due to the comma three
+  # routing only one GPIO from the LSM to the SOC, but comma 3X and four
+  # have two. if we want better timestamps in the future, we can use both.
+
+  attempt = 0
+  while not event.is_set():
+    fd = None
+    try:
+      fd = _open_imu_irq()
+      if attempt:
+        cloudlog.warning(f"sensord: IMU interrupt ready after {attempt} failed attempts")
+      _interrupt_events(fd, sensors, pm, event)
+      return
+    except Exception:
+      attempt += 1
+      cloudlog.exception(f"sensord: IMU interrupt setup/loop failed (attempt {attempt}), retrying")
+    finally:
+      if fd is not None:
+        os.close(fd)
+    event.wait(min(IRQ_RETRY_S * attempt, IRQ_RETRY_MAX_S))
 
 
 def polling_loop(sensor: Sensor, service: str, event: threading.Event) -> None:
