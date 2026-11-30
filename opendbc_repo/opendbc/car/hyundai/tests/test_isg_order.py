@@ -939,5 +939,180 @@ def test_rescue_under_auto_stop_keeps_the_hold(camera, kind):
   assert controller.isg_mode == "depart"
 
 
+@pytest.mark.parametrize("camera", [True, False])
+@pytest.mark.parametrize("guard", DOES_NOT_BLOCK)
+def test_guard_mid_wait_ends_the_wait_without_post(camera, guard):
+  """Extends test_guards_give_no_hold_and_no_post to a running wait: a sensor/CAN/parking-brake fault ends the
+  wait at once, with no post window and no re-entry. The field has 0 EPB / 0 canValid drops under auto-stop
+  (W-ISG7A R3 #4/#6), so the CIS2 value on that frame is deliberately not pinned."""
+  cs = isg_cs()
+  controller, _ = held(camera, cs)
+  for frame in range(1, 6):
+    assert_hold(send(camera, controller, cs, enabled=False)), f"frame {frame}"
+  assert controller.isg_mode == "brake"
+
+  if guard == "nan_speed":
+    at_rest(cs, float("nan"))
+  elif guard == "can_invalid":
+    cs.out.canValid = False
+  else:
+    cs.out.parkingBrake = True
+
+  values = send(camera, controller, cs, enabled=False)
+  assert values["StopReq"] == 0, guard
+  assert controller.isg_mode == "", guard
+
+  for frame in range(1, 6):
+    values = send(camera, controller, cs, enabled=False)
+    assert values["StopReq"] == 0, f"{guard} frame {frame} re-entered the wait"
+    assert controller.isg_mode == "", guard
+
+
+@pytest.mark.parametrize("camera", [True, False])
+def test_autohold_post_survives_autohold_off_then_a_departure_waits(camera):
+  """After the AutoHold hand-off (route 737 1055 s) AutoHold switching off keeps the restart request; a later
+  openpilot re-engage and departure under auto-stop waits for the restart like any departure."""
+  cs = isg_cs()
+  controller, _ = held(camera, cs)
+  cs.out.brakePressed = True
+  cs.out.brakeHoldActive = True
+  for frame in range(1, 13):
+    assert_hold(send(camera, controller, cs, enabled=False)), f"frame {frame} dropped StopReq under the brake"
+  cs.out.brakePressed = False
+  values = send(camera, controller, cs, enabled=False)
+  assert values["StopReq"] == 0
+  assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART
+  assert controller.isg_mode == "post"
+
+  cs.out.brakeHoldActive = False
+  for frame in range(10):
+    values = send(camera, controller, cs, enabled=False)
+    assert values["StopReq"] == 0, f"frame {frame} re-entered the wait after AutoHold switched off"
+    assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART, f"frame {frame} dropped the restart request"
+    assert controller.isg_mode == "post"
+
+  for _ in range(5):
+    values = send(camera, controller, cs, enabled=True, stopping=True, accel=-0.5)
+  assert values["StopReq"] == 1
+  assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART
+
+  for _ in range(12):
+    values = send(camera, controller, cs, enabled=True, stopping=False, accel=0.5)
+  assert_hold(values)
+  assert controller.isg_mode == "depart"
+
+  cs.isgAutoStop = False
+  values = send(camera, controller, cs, enabled=True, stopping=False, accel=0.5)
+  assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART
+  assert controller.isg_mode == "post"
+
+
+@pytest.mark.parametrize("camera", [True, False])
+def test_autohold_lost_before_the_handoff_keeps_the_brake_wait(camera):
+  """AutoHold dropping before 0.2 s of the request (foot already off) keeps the brake wait until the engine
+  restarts; 0/69 field windows had a foot-off no-AutoHold brake wait that failed to restart (R5b W2)."""
+  cs = isg_cs()
+  controller, _ = held(camera, cs)
+  cs.out.brakePressed = True
+  cs.out.brakeHoldActive = True
+  for frame in range(1, 4):
+    assert_hold(send(camera, controller, cs, enabled=False)), f"frame {frame} dropped StopReq under the brake"
+  assert controller.isg_mode == "brake"
+
+  cs.out.brakePressed = False
+  for frame in range(1, 3):
+    assert_hold(send(camera, controller, cs, enabled=False)), f"frame {frame} handed off too early"
+  assert controller.isg_frames < ISG_AVH_HANDOFF_FRAMES
+
+  cs.out.brakeHoldActive = False
+  for frame in range(50):
+    values = send(camera, controller, cs, enabled=False)
+    assert_hold(values)
+    assert controller.isg_mode == "brake", f"frame {frame} gave up the brake wait to a lost AutoHold"
+
+  cs.isgAutoStop = False
+  values = send(camera, controller, cs, enabled=False)
+  assert values["StopReq"] == 0
+  assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART
+  assert controller.isg_mode == "post"
+
+
+@pytest.mark.parametrize("camera", [True, False])
+@pytest.mark.parametrize("event", ["brake_again", "gas", "main_off", "neutral"])
+def test_driver_inputs_after_the_autohold_handoff_keep_the_request(camera, event):
+  """Once AutoHold holds the car alone, driver inputs under auto-stop never re-enter a wait and never drop the
+  restart request (stopping.py header: after any wait the request stays 2 while the engine is still auto-stopped)."""
+  cs = isg_cs()
+  controller, _ = held(camera, cs)
+  cs.out.brakePressed = True
+  cs.out.brakeHoldActive = True
+  for frame in range(1, 13):
+    assert_hold(send(camera, controller, cs, enabled=False)), f"frame {frame} dropped StopReq under the brake"
+  cs.out.brakePressed = False
+  values = send(camera, controller, cs, enabled=False)
+  assert values["StopReq"] == 0
+  assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART
+  assert controller.isg_mode == "post"
+
+  def assert_post(values, label):
+    assert values["StopReq"] == 0, f"{label} re-entered the wait"
+    assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART, f"{label} dropped the restart request"
+    assert controller.isg_mode == "post", label
+
+  if event == "brake_again":
+    cs.out.brakePressed = True
+    for frame in range(5):
+      assert_post(send(camera, controller, cs, enabled=False), f"brake frame {frame}")
+    cs.out.brakePressed = False
+    for frame in range(5):
+      assert_post(send(camera, controller, cs, enabled=False), f"release frame {frame}")
+  else:
+    if event == "gas":
+      cs.out.gasPressed = True
+    elif event == "main_off":
+      cs.out.cruiseState.available = False
+    else:
+      cs.out.gearShifter = "neutral"
+    for frame in range(10):
+      assert_post(send(camera, controller, cs, enabled=False), f"{event} frame {frame}")
+
+  cs.isgAutoStop = False
+  for _ in range(ISG_POST_FRAMES):
+    values = send(camera, controller, cs, enabled=False)
+    assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART
+  values = send(camera, controller, cs, enabled=False)
+  assert values["CRUSE_INFO_SET_2"] == base_cis2(camera)
+  assert controller.isg_mode == ""
+
+
+@pytest.mark.parametrize("camera", [True, False])
+def test_soft_hold_brake_then_autohold_hands_off(camera):
+  """Soft hold -> brake -> AutoHold latches -> soft hold ends -> foot off (the route 737 1055 s sequence): the
+  brake wait starts on the release and hands the stop to AutoHold after 0.2 s."""
+  cs = isg_cs()
+  cs.softHoldActive = 2
+  cs.canfdSccHoldActive = True
+  controller = CanfdStopping()
+  tick = dict(enabled=False, stopping=False, accel=0.0)
+  for _ in range(3):
+    values = send(camera, controller, cs, **tick)
+  assert values["StopReq"] == 1
+
+  cs.out.brakePressed = True
+  cs.out.brakeHoldActive = True
+  send(camera, controller, cs, **tick)
+  cs.softHoldActive = 0
+  for frame in range(12):
+    assert_hold(send(camera, controller, cs, **tick)), f"frame {frame} dropped StopReq under the brake"
+  assert controller.isg_mode == "brake"
+  assert controller.isg_frames >= ISG_AVH_HANDOFF_FRAMES
+
+  cs.out.brakePressed = False
+  values = send(camera, controller, cs, **tick)
+  assert values["StopReq"] == 0
+  assert values["CRUSE_INFO_SET_2"] == CIS2_RESTART
+  assert controller.isg_mode == "post"
+
+
 if __name__ == "__main__":
   raise SystemExit(pytest.main([__file__, "-q"]))
