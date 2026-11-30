@@ -23,7 +23,7 @@ from openpilot.selfdrive.controls.lib.butter_stop import (
   final_profile_travel, final_roll_limit, plan_stop_distance, probe_accel, probe_firm_scale, probe_weak,
   rest_ramp_floor, rest_speed,
 )
-from openpilot.selfdrive.controls.lib.stop_law import StopCtl, stop_law_gap, U_EASE_MAX
+from openpilot.selfdrive.controls.lib.stop_law import StopCtl, stop_law_gap, U_EASE_MAX, EASE_VL_CLOSE
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
@@ -157,6 +157,15 @@ STOPPING_ACCEL_DEFAULT = -50  # Params use hundredths of m/s^2
 STOPPING_ACCEL_MIN = -100
 STOPPING_ACCEL_MAX = -50
 
+# Bounded eased roll hold (W-BFE3, NEON_BFC11): the eased law hand-off is held while rolling only this long, only
+# while the lead is present and outside the pass margin below the law gap snapshot, and only while the car is not
+# speeding up. The one-way ramp then continues to EASE_EXIT_ACCEL, so a weak-brake or downhill roll still stops.
+EASE_HOLD_N = int(round(1.5 / DT_CTRL))   # ticks after the hand-off
+EASE_HOLD_PASS_M = 0.3     # m, exit once the lead is closer than the law gap snapshot minus this
+EASE_HOLD_FCW_M = 4.0      # m, ... and never inside the fcw_stop distance
+EASE_HOLD_ACCEL_V = 0.05   # m/s, ... and only while the car is not speeding up above its rolling minimum
+EASE_EXIT_ACCEL = -1.00    # m/s^2, after an early hold exit the one-way ramp continues down to this
+
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
 
@@ -261,6 +270,9 @@ class LongControl:
     self._butter_rest_floor = None
     self._butter_no_taper_stop = False
     self._butter_ease_handoff = False
+    self._butter_ease_n = 0
+    self._butter_ease_gap = float("nan")
+    self._butter_ease_exit = False
     self._butter_v_min = float("inf")
     self._depart_t = None
     self._depart_floor = None
@@ -735,6 +747,9 @@ class LongControl:
         self._butter_rest_floor = None
         self._butter_no_taper_stop = False
         self._butter_ease_handoff = False
+        self._butter_ease_n = 0
+        self._butter_ease_gap = float("nan")
+        self._butter_ease_exit = False
         self._butter_v_min = float("inf")
       else:
         # A law / firm-cap / soft-release hand-off owns the first stopping tick. The
@@ -743,6 +758,11 @@ class LongControl:
           self._butter_no_taper_stop = True
         if self.stop_law_last and self._stop_law_eased:
           self._butter_ease_handoff = True
+          self._butter_ease_n = 0
+          self._butter_ease_exit = False
+          # Snapshot the law gap: a StopDistanceCarrot refresh may rewrite c["GAP"] once the law idles (:349-350).
+          self._butter_ease_gap = (float(self._stop_ctl.c["GAP"]) if self._stop_ctl is not None
+                                   else stop_law_gap(self.stop_distance_orig))
         try:
           v_ego_now = float(CS.vEgo)
         except (TypeError, ValueError):
@@ -820,14 +840,46 @@ class LongControl:
       ramp_rate = self.CP.stoppingDecelRate
       if self.butter_stop and self._butter_standstill_confirmed and not soft_hold_active:
         ramp_rate = HOLD_RAMP
-      # An eased law hand-off at or below U_EASE_MAX (-0.45) is held while still rolling, unless the lead is within
-      # 4.0 m (the fcw_stop distance); at confirmed standstill the HOLD_RAMP ramp below firms it. A hand-off softer
-      # than U_EASE_MAX keeps the ramp: it already needs no help to stay gentle.
-      ease_roll_hold = (self.butter_stop and self._butter_ease_handoff and not self._butter_standstill_confirmed
-                        and not soft_hold_active and not (_lead_on and _d_rel < 4.0)
-                        and output_accel <= U_EASE_MAX + 1e-6)
+      # An eased law hand-off at or below U_EASE_MAX (-0.45) is held while still rolling, for at most EASE_HOLD_N
+      # ticks and only while the lead is present, outside max(EASE_HOLD_FCW_M, gap snapshot - EASE_HOLD_PASS_M),
+      # not closing, no fcw, and the car is not speeding up. The first exit is final (one-way) and the one-way
+      # ramp then continues to EASE_EXIT_ACCEL instead of stopping_accel. Confirmed standstill is not an exit.
+      ease_roll_hold = False
+      if (self.butter_stop and self._butter_ease_handoff and not self._butter_standstill_confirmed
+          and not soft_hold_active):
+        self._butter_ease_n += 1
+        try:
+          v_now = float(CS.vEgo)
+        except (TypeError, ValueError):
+          v_now = float("nan")
+        v_lead = float(getattr(_lead, "vLead", float("nan"))) if _lead_on else float("nan")
+        gap = self._butter_ease_gap
+        need = EASE_HOLD_FCW_M if not math.isfinite(gap) else max(EASE_HOLD_FCW_M, gap - EASE_HOLD_PASS_M)
+        why = None
+        if self._butter_ease_n > EASE_HOLD_N:
+          why = "time"
+        elif not _lead_on:
+          why = "lead_lost"
+        elif not (_d_rel >= need):
+          why = "gap"
+        elif bool(getattr(long_plan, "fcw", False)):
+          why = "fcw"
+        elif not (v_now <= self._butter_v_min + EASE_HOLD_ACCEL_V):
+          why = "speeding_up"
+        elif not (v_lead >= EASE_VL_CLOSE):
+          why = "lead_closing"
+        if why is None:
+          ease_roll_hold = output_accel <= U_EASE_MAX + 1e-6
+        else:
+          self._butter_ease_handoff = False
+          self._butter_ease_exit = True
+          cloudlog.event("butterStopEaseHoldEnd", why=why, vEgo=v_now, dRel=float(_d_rel),
+                         n=int(self._butter_ease_n), u=float(output_accel))
+      ramp_floor = self.stopping_accel
+      if self._butter_ease_exit and not self._butter_standstill_confirmed:
+        ramp_floor = min(self.stopping_accel, EASE_EXIT_ACCEL)
       # Restore the original one-way ramp. Do not unwind stronger braking.
-      if output_accel > self.stopping_accel and not ease_roll_hold:
+      if output_accel > ramp_floor and not ease_roll_hold:
         output_accel = min(output_accel, 0.0)
         output_accel -= ramp_rate * DT_CTRL
       if self.butter_stop and not self._butter_standstill_confirmed and not self._butter_no_taper_stop:

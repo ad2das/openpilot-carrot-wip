@@ -1111,15 +1111,136 @@ def test_bfe1_eased_handoff_is_held_until_standstill(monkeypatch):
 
 
 def test_bfe1_close_lead_vetoes_the_hold(monkeypatch):
-  # 3.5 m is inside the 4.0 m fcw_stop distance: the eased hand-off still firms at once.
+  monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
+  rate = 0.8
+  # 3.5 m is inside max(4.0, GAP 4.8 - 0.3) = 4.5 m: the eased hand-off firms at once and the exit is final.
   control, cs, plan, radar = _eased_stopping(monkeypatch, d_rel=3.5)
   accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
-  assert accel == -0.457 - control.CP.stoppingDecelRate * lc.DT_CTRL
-  assert control._butter_ease_handoff
-  # A lead at exactly 4.0 m is not inside: the hold runs.
+  assert accel == -0.457 - rate * lc.DT_CTRL
+  assert not control._butter_ease_handoff and control._butter_ease_exit
+  # 4.0 m is inside the 4.5 m pass line too: it now exits instead of holding.
   control2, cs2, plan2, radar2 = _eased_stopping(monkeypatch, d_rel=4.0)
   accel2, _, _ = control2.update(True, cs2, plan2, (-3.5, 2.0), 0.05, radar2)
-  assert accel2 == -0.457
+  assert accel2 == -0.457 - rate * lc.DT_CTRL
+  assert not control2._butter_ease_handoff and control2._butter_ease_exit
+  # 4.5 m is exactly the pass line: the hold runs.
+  control3, cs3, plan3, radar3 = _eased_stopping(monkeypatch, d_rel=4.5)
+  accel3, _, _ = control3.update(True, cs3, plan3, (-3.5, 2.0), 0.05, radar3)
+  assert accel3 == -0.457
+  assert control3._butter_ease_handoff and not control3._butter_ease_exit
+  # 4.49 m is below it: exits.
+  control4, cs4, plan4, radar4 = _eased_stopping(monkeypatch, d_rel=4.49)
+  accel4, _, _ = control4.update(True, cs4, plan4, (-3.5, 2.0), 0.05, radar4)
+  assert accel4 == -0.457 - rate * lc.DT_CTRL
+  assert not control4._butter_ease_handoff and control4._butter_ease_exit
+
+
+def test_bfe3_hold_ends_after_1p5_s(monkeypatch):
+  monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
+  control, cs, plan, radar = _eased_stopping(monkeypatch)
+  rate = control.CP.stoppingDecelRate
+  for _ in range(150):
+    accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+    assert accel == -0.457
+  # Tick 151 is the first ramp tick: the timer ends the hold for good.
+  accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel == pytest.approx(-0.457 - rate * lc.DT_CTRL)
+  assert not control._butter_ease_handoff and control._butter_ease_exit
+  # 68 ramp ticks total (tick 151 + 67 more) to -1.001, then the ramp stops at the EASE_EXIT_ACCEL floor.
+  ramp = [control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)[0] for _ in range(67)]
+  expected = [-0.457 - rate * lc.DT_CTRL * (k + 2) for k in range(67)]
+  assert ramp == pytest.approx(expected, abs=1e-9)
+  assert ramp[-1] == pytest.approx(-1.001, abs=1e-9)
+  flat, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert flat == pytest.approx(ramp[-1], abs=1e-12)
+
+
+def test_bfe3_gap_snapshot_scales_with_stop_distance(monkeypatch):
+  monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
+  rate = 0.8
+  # The law gap is snapshotted at the hand-off; the pass line is snapshot - 0.3 m.
+  control, cs, plan, radar = _eased_stopping(monkeypatch, d_rel=9.0)
+  control._stop_ctl = lc.StopCtl()
+  control._stop_ctl.c["GAP"] = 9.3
+  accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel == -0.457
+  assert control._butter_ease_gap == 9.3
+  # A fresh hand-off at 8.99 m is under the 9.0 m pass line: exits.
+  control2, cs2, plan2, radar2 = _eased_stopping(monkeypatch, d_rel=8.99)
+  control2._stop_ctl = lc.StopCtl()
+  control2._stop_ctl.c["GAP"] = 9.3
+  accel2, _, _ = control2.update(True, cs2, plan2, (-3.5, 2.0), 0.05, radar2)
+  assert accel2 == -0.457 - rate * lc.DT_CTRL
+  # The live GAP may be rewritten once the law idles; the snapshot from the hand-off still rules.
+  control._stop_ctl.c["GAP"] = 4.8
+  radar.leadOne.dRel = 8.99
+  accel3, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel3 == -0.457 - rate * lc.DT_CTRL
+  assert not control._butter_ease_handoff and control._butter_ease_exit
+
+
+def test_bfe3_lost_lead_ends_the_hold_for_good(monkeypatch):
+  monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
+  control, cs, plan, radar = _eased_stopping(monkeypatch)
+  rate = control.CP.stoppingDecelRate
+  accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel == -0.457 and control._butter_ease_handoff
+  radar.leadOne.status = False
+  accel2, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel2 == pytest.approx(-0.457 - rate * lc.DT_CTRL)
+  assert not control._butter_ease_handoff and control._butter_ease_exit
+  # The lead coming back does not re-enter the hold: the ramp continues.
+  radar.leadOne.status = True
+  radar.leadOne.dRel = 6.0
+  accel3, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert accel3 == pytest.approx(accel2 - rate * lc.DT_CTRL)
+  assert not control._butter_ease_handoff
+
+
+def test_bfe3_fcw_speeding_up_and_closing_lead_exit(monkeypatch):
+  monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
+  rate = 0.8
+  # fcw on the second tick ends the hold.
+  control, cs, plan, radar = _eased_stopping(monkeypatch)
+  assert control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)[0] == -0.457
+  plan.fcw = True
+  assert control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)[0] == pytest.approx(-0.457 - rate * lc.DT_CTRL)
+  assert control._butter_ease_exit
+  # Speeding up over the rolling minimum + 0.05 m/s exits; 1.04 still holds.
+  control2, cs2, plan2, radar2 = _eased_stopping(monkeypatch)
+  assert control2.update(True, cs2, plan2, (-3.5, 2.0), 0.05, radar2)[0] == -0.457
+  cs2.vEgo = 1.04
+  assert control2.update(True, cs2, plan2, (-3.5, 2.0), 0.05, radar2)[0] == -0.457
+  cs2.vEgo = 1.06
+  assert control2.update(True, cs2, plan2, (-3.5, 2.0), 0.05, radar2)[0] == pytest.approx(-0.457 - rate * lc.DT_CTRL)
+  assert control2._butter_ease_exit
+  # A closing lead slower than EASE_VL_CLOSE (-0.20 m/s) exits; -0.15 holds.
+  control3, cs3, plan3, radar3 = _eased_stopping(monkeypatch)
+  radar3.leadOne.vLead = -0.15
+  assert control3.update(True, cs3, plan3, (-3.5, 2.0), 0.05, radar3)[0] == -0.457
+  radar3.leadOne.vLead = -0.25
+  assert control3.update(True, cs3, plan3, (-3.5, 2.0), 0.05, radar3)[0] == pytest.approx(-0.457 - rate * lc.DT_CTRL)
+  assert control3._butter_ease_exit
+
+
+def test_bfe3_standstill_is_not_an_exit(monkeypatch):
+  monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
+  control, cs, plan, radar = _eased_stopping(monkeypatch)
+  for _ in range(5):
+    accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+    assert accel == -0.457
+    assert not control._butter_ease_exit
+  cs.vEgo = 0.03
+  cs.standstill = True
+  for _ in range(int(STANDSTILL_T / lc.DT_CTRL) - 1):
+    accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+    assert accel == -0.457
+    assert not control._butter_ease_exit
+  assert not control._butter_standstill_confirmed
+  accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
+  assert control._butter_standstill_confirmed
+  assert accel == pytest.approx(-0.457 - HOLD_RAMP * lc.DT_CTRL)
+  assert not control._butter_ease_exit
 
 
 @pytest.mark.parametrize("kind", ["law_no_ease", "soft_release"])
