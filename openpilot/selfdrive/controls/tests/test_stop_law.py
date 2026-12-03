@@ -1152,8 +1152,8 @@ def _rel_step(law, res):
 
 def test_l7_a4a_release_guard_runs_on_locked_ticks():
   # A4a. The guard skipped every locked tick, so a locked fast release with res > 0 moved th1
-  # (-0.043 -> +0.231 on 4d6--6). The guard now runs while locked and vetoes that false +res; it
-  # leaves the genuine res < 0 and the unlocked behaviour alone.
+  # (-0.043 -> +0.231 on 4d6--6). The guard now runs while locked and vetoes that false +res; with the
+  # build-lag veto added it is unconditional, so a locked fast release is frozen for both res signs.
   law = _rel_prep(True)
   before = law.th1
   _rel_step(law, +0.30)
@@ -1161,7 +1161,7 @@ def test_l7_a4a_release_guard_runs_on_locked_ticks():
   law = _rel_prep(True)
   before = law.th1
   _rel_step(law, -0.30)
-  assert law.th1 < before                         # a real -res still adapts
+  assert law.th1 == before                        # BFE14: the fast-release veto no longer spares a locked -res
   law = _rel_prep(False)
   before = law.th1
   _rel_step(law, +0.30)
@@ -1326,17 +1326,20 @@ def test_e1_ease_arms_and_ramps_to_the_flat_cap(monkeypatch):
   # The freeze holds the eased value, at the flat (A_EASE - C)/G cap.
   frozen = rows[-1]
   assert frozen["frozen"] and frozen["t_flag"] >= SL.CFG["T_FLAG"] - 1e-9
-  assert -0.4569 <= frozen["u"] <= -0.45, frozen["u"]
+  # The freeze holds the eased value at the flat (A_EASE - C)/G cap: (-0.45 - 0.0664618)/0.9335664 = -0.5532.
+  assert -0.5534 <= frozen["u"] <= -0.5530, frozen["u"]
   assert frozen["u"] == pytest.approx(frozen["u_cap"], abs=1e-12)
   # Frozen ticks are the held command, bit-exact.
   more = _law_run(c, [dict(v=0.6, d_rel=7.0, a=-0.7)] * 20)
   assert all(r["u"] == frozen["u"] and r["u"] == r["u_out"] for r in more)
 
 
-@pytest.mark.parametrize("th1, expected", [(0.20, -0.6503), (-0.30, -0.45)])
+@pytest.mark.parametrize("th1, expected", [(0.20, -0.68), (-0.30, -0.55)])
 def test_e2_rls_cap_at_arm(monkeypatch, th1, expected):
   # The ease is armed only at v = 0.60 (a = -0.50 keeps it above EASE_A_GATE until then), so the cap
   # is inverted from dw(0.60) = 0.9032 and the pinned th1, then clamped to [U_EASE_MIN, U_EASE_MAX].
+  # At A_EASE = -0.45 both rows now clamp: th1 +0.20 -> -0.7466 -> U_EASE_MIN -0.68;
+  # th1 -0.30 -> -0.2630 -> U_EASE_MAX -0.55.
   monkeypatch.setattr(SL, "P0", (0.0, 0.0))
   c = SL.StopCtl()
   _warm(c)
