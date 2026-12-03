@@ -1087,12 +1087,16 @@ def _eased_stopping(monkeypatch, *, eased=True, d_rel=6.0, v_ego=1.0, u0=-0.5532
 
 def test_bfe1_eased_handoff_is_held_until_standstill(monkeypatch):
   control, cs, plan, radar = _eased_stopping(monkeypatch)
+  # an eased hand-off (<= U_EASE_MAX -0.55) is firmer than the -0.5 default; -1.0 (STOPPING_ACCEL_MIN)
+  # keeps the ramp in play
+  control.stopping_accel = -1.0
   for _ in range(5):
     accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
     assert accel == -0.5532
   # The hold is what keeps it: without it the one-way ramp reaches stopping_accel in ~5 ticks.
   assert control._butter_ease_handoff
   plain, cs_p, plan_p, radar_p = _eased_stopping(monkeypatch, eased=False)
+  plain.stopping_accel = -1.0
   out_p = [plain.update(True, cs_p, plan_p, (-3.5, 2.0), 0.05, radar_p)[0] for _ in range(5)]
   assert out_p == pytest.approx([-0.5532 - control.CP.stoppingDecelRate * lc.DT_CTRL * (k + 1) for k in range(5)])
   # Still rolling below STANDSTILL_V is not confirmed: the hold carries it.
@@ -1108,6 +1112,11 @@ def test_bfe1_eased_handoff_is_held_until_standstill(monkeypatch):
   # And it keeps firming at HOLD_RAMP once the hold is confirmed.
   accel2, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
   assert accel2 == pytest.approx(accel - HOLD_RAMP * lc.DT_CTRL)
+  # At the -0.5 default the -0.5532 hand-off is already firmer than the floor: no ramp is observable.
+  flat, cs_f, plan_f, radar_f = _eased_stopping(monkeypatch, eased=False)
+  out_f = [flat.update(True, cs_f, plan_f, (-3.5, 2.0), 0.05, radar_f)[0] for _ in range(5)]
+  assert out_f == pytest.approx([-0.5532] * 5)
+  assert control.stopping_accel == -1.0
 
 
 def test_bfe1_close_lead_vetoes_the_hold(monkeypatch):
@@ -1146,11 +1155,11 @@ def test_bfe3_hold_ends_after_1p5_s(monkeypatch):
   accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
   assert accel == pytest.approx(-0.5532 - rate * lc.DT_CTRL)
   assert not control._butter_ease_handoff and control._butter_ease_exit
-  # 68 ramp ticks total (tick 151 + 67 more) to -1.001, then the ramp stops at the EASE_EXIT_ACCEL floor.
-  ramp = [control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)[0] for _ in range(67)]
-  expected = [-0.5532 - rate * lc.DT_CTRL * (k + 2) for k in range(67)]
+  # 56 ramp ticks total (tick 151 + 55 more) to -1.0012, then the ramp stops at the EASE_EXIT_ACCEL floor.
+  ramp = [control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)[0] for _ in range(55)]
+  expected = [-0.5532 - rate * lc.DT_CTRL * (k + 2) for k in range(55)]
   assert ramp == pytest.approx(expected, abs=1e-9)
-  assert ramp[-1] == pytest.approx(-1.001, abs=1e-9)
+  assert ramp[-1] == pytest.approx(-1.0012, abs=1e-9)
   flat, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
   assert flat == pytest.approx(ramp[-1], abs=1e-12)
 
@@ -1226,6 +1235,9 @@ def test_bfe3_fcw_speeding_up_and_closing_lead_exit(monkeypatch):
 def test_bfe3_standstill_is_not_an_exit(monkeypatch):
   monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
   control, cs, plan, radar = _eased_stopping(monkeypatch)
+  # an eased hand-off (<= U_EASE_MAX -0.55) is firmer than the -0.5 default; -1.0 (STOPPING_ACCEL_MIN)
+  # keeps the ramp in play
+  control.stopping_accel = -1.0
   for _ in range(5):
     accel, _, _ = control.update(True, cs, plan, (-3.5, 2.0), 0.05, radar)
     assert accel == -0.5532
@@ -1241,6 +1253,7 @@ def test_bfe3_standstill_is_not_an_exit(monkeypatch):
   assert control._butter_standstill_confirmed
   assert accel == pytest.approx(-0.5532 - HOLD_RAMP * lc.DT_CTRL)
   assert not control._butter_ease_exit
+  assert control.stopping_accel == -1.0
 
 
 @pytest.mark.parametrize("kind", ["law_no_ease", "soft_release"])

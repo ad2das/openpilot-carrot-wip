@@ -1334,12 +1334,12 @@ def test_e1_ease_arms_and_ramps_to_the_flat_cap(monkeypatch):
   assert all(r["u"] == frozen["u"] and r["u"] == r["u_out"] for r in more)
 
 
-@pytest.mark.parametrize("th1, expected", [(0.20, -0.68), (-0.30, -0.55)])
+@pytest.mark.parametrize("th1, expected", [(0.20, -0.68)])
 def test_e2_rls_cap_at_arm(monkeypatch, th1, expected):
   # The ease is armed only at v = 0.60 (a = -0.50 keeps it above EASE_A_GATE until then), so the cap
   # is inverted from dw(0.60) = 0.9032 and the pinned th1, then clamped to [U_EASE_MIN, U_EASE_MAX].
-  # At A_EASE = -0.45 both rows now clamp: th1 +0.20 -> -0.7466 -> U_EASE_MIN -0.68;
-  # th1 -0.30 -> -0.2630 -> U_EASE_MAX -0.55.
+  # At A_EASE = -0.45 th1 +0.20 -> -0.7466 -> U_EASE_MIN -0.68.
+  # (th1 = -0.30 clamps the other way and never arms: see test_e2b.)
   monkeypatch.setattr(SL, "P0", (0.0, 0.0))
   c = SL.StopCtl()
   _warm(c)
@@ -1354,6 +1354,24 @@ def test_e2_rls_cap_at_arm(monkeypatch, th1, expected):
   # Max-blend: the law releases at its full DU_LIM rate, outrunning the DU_EASE ramp, so u is the law step, under the cap.
   assert rows[0]["u"] == pytest.approx(mid[-1]["u"] + SL.DU_LIM * SL.DT, abs=1e-12)
   assert rows[0]["u"] <= c.u_ease_cap + 1e-9
+
+
+def test_e2b_ease_needs_a_law_command_firmer_than_the_cap(monkeypatch):
+  # th1 = -0.30 inverts the cap to u_rls -0.263, which clamps to U_EASE_MAX -0.55; the law command on the
+  # arm tick is already softer (-0.365), so there is nothing to ease and the ease does not arm.
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  c = SL.StopCtl()
+  _warm(c)
+  ticks = _kin_ticks(1.5, 7.49, -0.50, 181)        # v 1.5 -> 0.60, t_flag 0.38 at the last tick
+  _law_run(c, ticks[:1])
+  c.law.th1 = -0.30
+  _law_run(c, ticks[1:180])
+  assert not c.ease_armed and not c.frozen and abs(c.law.th1 + 0.30) < 1e-12
+  u_before = c.law.u_prev
+  rows = _law_run(c, [dict(ticks[180], a=-0.62)])
+  assert not rows[0]["armed"]
+  assert u_before >= SL.U_EASE_MAX - 1e-6
+  assert u_before == pytest.approx(-0.365384, abs=1e-5)
 
 
 def test_e3_glide_does_not_latch_the_abort(monkeypatch):
