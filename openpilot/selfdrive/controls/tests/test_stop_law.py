@@ -1550,3 +1550,101 @@ def test_ease_same_tick_cap_abort_equals_law_step(monkeypatch):
   assert abs(u - us) < 1e-12, (u, us)
   assert aborted
   assert n_ease == n_before
+
+
+# --- W-BFE14: CAND_C_U55_SYM (NEON_BFE13 Q2) — floor soften, RLS lag vetoes, ease retune ---
+
+def _bfe14_warm(law, n, u, a_m):
+  for _ in range(n):
+    law.uh.append(u)
+    law._adapt(a_m)
+
+
+def test_bfe14_t1_floor_latch_targets_a_floor():
+  # Floor latch (v <= V_FLOOR, q < Q_LATCH): the locked target softens to A_FLOOR, not A_H.
+  law = SL.StopLaw(-0.15, [-0.15] * (SL.ND + 1))
+  for _ in range(300):
+    r = law._ref(0.99, 5.0)
+  assert law.locked
+  assert law.floor_latched
+  assert abs(r - SL.A_FLOOR) < 1e-9, r
+
+
+def test_bfe14_t2_q_lock_still_targets_a_h():
+  # The q-lock (q >= Q_LATCH at v > V_LOCK) is not a floor latch: A_H is kept.
+  law = SL.StopLaw(-0.15, [-0.15] * (SL.ND + 1))
+  for _ in range(300):
+    r = law._ref(1.5, 1.8)
+  assert law.locked
+  assert not law.floor_latched
+  assert abs(r - SL.A_H) < 1e-9, r
+
+
+def test_bfe14_t3_kinematics_win_over_floor():
+  # A floor-latched hold never runs softer than a_kin: a close stop point firms past A_FLOOR.
+  law = SL.StopLaw(-0.15, [-0.15] * (SL.ND + 1))
+  for _ in range(300):
+    law._ref(0.99, 5.0)
+  assert law.floor_latched
+  for _ in range(300):
+    r = law._ref(0.9, 0.6)
+  assert abs(r - (-0.886)) < 1e-3, r
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_bfe14_t4_build_lag_veto(locked):
+  # A build/refill lag (u_d well below u_f) freezes th0/th1 whatever the lock state.
+  law = SL.StopLaw(-0.4, [-0.5] * (SL.ND + 1))
+  law.v_prev = 1.5
+  law.locked = locked
+  _bfe14_warm(law, 300, -0.5, -0.4)
+  ref = None
+  for k in range(60):
+    law.uh.append(-1.2)
+    law._adapt(-0.4)
+    if k == SL.ND - 1:
+      ref = (law.th0, law.th1)
+  assert abs(law.th0 - ref[0]) < 1e-12 and abs(law.th1 - ref[1]) < 1e-12, (ref, law.th0, law.th1)
+
+
+def test_bfe14_t4b_build_veto_ends():
+  # The veto is transient, not permanent: the first th change comes once u_f has fallen into the band.
+  law = SL.StopLaw(-0.4, [-0.5] * (SL.ND + 1))
+  law.v_prev = 1.5
+  _bfe14_warm(law, 300, -0.5, -0.4)
+  prev = (law.th0, law.th1)
+  first = None
+  for k in range(200):
+    law.uh.append(-1.2)
+    law._adapt(-0.4)
+    cur = (law.th0, law.th1)
+    if first is None and k >= SL.ND and cur != prev:
+      first = k
+    prev = cur
+  assert first == 115, first
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_bfe14_t5_release_lag_veto(locked):
+  # A fast release (u_d well above u_f) freezes th0/th1 on locked ticks too (the old loophole).
+  law = SL.StopLaw(-1.1, [-1.2] * (SL.ND + 1))
+  law.v_prev = 1.5
+  law.locked = locked
+  _bfe14_warm(law, 300, -1.2, -1.1)
+  ref = None
+  for k in range(60):
+    law.uh.append(-0.45)
+    law._adapt(-1.1)
+    if k == SL.ND - 1:
+      ref = (law.th0, law.th1)
+  assert abs(law.th0 - ref[0]) < 1e-12 and abs(law.th1 - ref[1]) < 1e-12, (ref, law.th0, law.th1)
+  assert abs(ref[0] - 0.034375) < 1e-6, ref
+  assert abs(ref[1] - (-0.022271)) < 1e-6, ref
+
+
+def test_bfe14_t6_constants():
+  assert SL.A_FLOOR == -0.55
+  assert SL.FU_BUILD == 0.12
+  assert SL.A_EASE == -0.45
+  assert SL.U_EASE_MAX == -0.55
+  assert SL.U_EASE_MIN == -0.68

@@ -50,6 +50,8 @@ P_MAX = 0.60         # covariance ceiling; conditional forgetting keeps trace(p0
 GUARD = True         # asymmetric RLS vetoes (deadband + fast glide release)
 SLEW = True          # slew-limit the parameter step per tick
 U_DB = 0.40          # m/s^2, |command| below which the deadband guard may veto
+FU_BUILD = 0.12      # m/s^2, band below u_f the build/refill-lag RLS guard keys on (mirror of FU_REL)
+A_FLOOR = -0.55      # locked target when latched by V_FLOOR with q < Q_LATCH; never softer than a_kin
 FU_REL = 0.12        # m/s^2, band above u_f the release-lag guard keys on
 TH0_SLEW = 0.6       # 1/s, th0 slew limit (applied when SLEW)
 TH1_SLEW = 1.2       # 1/s, th1 slew limit (applied when SLEW)
@@ -58,8 +60,8 @@ DEN_LOCK = 0.35      # m, den_l floor in the locked branch only
 X_CORR = 0.1429370435473798   # m, travel after the standstill timer fires that the law leaves room for
 W_V_HI = 2.0
 W_V_LO = 0.45
-A_EASE = -0.36          # m/s^2, decel the pre-freeze ease aims to hold at the freeze (RLS-compensated)
-U_EASE_MAX = -0.45      # ease ceiling: stays outside the Palisade (-0.40, 0) deadband (U_DB)
+A_EASE = -0.45          # m/s^2, decel the pre-freeze ease aims to hold at the freeze (RLS-compensated)
+U_EASE_MAX = -0.55      # ease ceiling: stays outside the Palisade (-0.40, 0) deadband (U_DB)
 U_EASE_MIN = -0.68      # floor on the RLS-inverted ceiling (noisy / saturated th1 cannot disable the ease)
 DU_EASE = 0.85          # m/s^3, one-way upward ease rate inside T_FLAG
 EASE_A_GATE = -0.58     # m/s^2, the ease arms only once the measured decel reached this
@@ -87,6 +89,7 @@ class StopLaw:
     self.u_prev = uh[-1]
     self.r_prev = float(a0)
     self.locked = False
+    self.floor_latched = False
     self.q = float("nan")
     self.r = float("nan")
     self.fb = float(a0)
@@ -126,7 +129,7 @@ class StopLaw:
       if GUARD:
         if abs(self.uh[-1 - ND]) < U_DB and (res < 0.0 or self.th1 >= 0.0):    # deadband: a weak brake fakes a -offset; a +res may only correct a negative th1
           return
-        if u_d > self.u_f + FU_REL and (res > 0.0 or not self.locked):           # fast release: the measured decel leads the model, res is unreliable; locked only vetoes the false +res
+        if u_d > self.u_f + FU_REL or u_d < self.u_f - FU_BUILD:    # fast release or build/refill lag: res is unreliable
           return
       th0 = self.th0 + k0 * res
       th1 = self.th1 + k1 * res
@@ -161,13 +164,16 @@ class StopLaw:
       elif r_t > -A_MIN:
         r_t = -A_MIN
     else:
-      self.locked = True
+      if not self.locked:
+        self.locked = True
+        self.floor_latched = q < Q_LATCH
       if self.tol_lock > 0.0:
         den_l = d_stop + self.tol_lock - X_CORR
         if den_l < DEN_LOCK:
           den_l = DEN_LOCK
         a_kin = -v * v / (2.0 * den_l)
-      r_t = a_kin if a_kin < A_H else A_H      # never softer than a_kin once a_kin is firmer than A_H
+      a_tgt = A_FLOOR if self.floor_latched else A_H
+      r_t = a_kin if a_kin < a_tgt else a_tgt      # never softer than a_kin once a_kin is firmer than a_tgt
     dr = r_t - self.r_prev
     if dr < 0.0:
       lim = -J_FIRM * DT

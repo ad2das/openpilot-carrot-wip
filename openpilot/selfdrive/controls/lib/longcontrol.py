@@ -840,7 +840,7 @@ class LongControl:
       ramp_rate = self.CP.stoppingDecelRate
       if self.butter_stop and self._butter_standstill_confirmed and not soft_hold_active:
         ramp_rate = HOLD_RAMP
-      # An eased law hand-off at or below U_EASE_MAX (-0.45) is held while still rolling, for at most EASE_HOLD_N
+      # An eased law hand-off at or below U_EASE_MAX (-0.55) is held while still rolling, for at most EASE_HOLD_N
       # ticks and only while the lead is present, outside max(EASE_HOLD_FCW_M, gap snapshot - EASE_HOLD_PASS_M),
       # not closing, no fcw, and the car is not speeding up. The first exit is final (one-way) and the one-way
       # ramp then continues to EASE_EXIT_ACCEL instead of stopping_accel. Confirmed standstill is not an exit.
