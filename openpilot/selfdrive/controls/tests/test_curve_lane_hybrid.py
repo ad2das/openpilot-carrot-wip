@@ -502,3 +502,76 @@ def test_tgt_capped_at_a_add_cap():
   assert abs(m.tgt + 0.30) < 1e-12
   assert m.on is True
   assert abs(a[-1] + 0.30) <= 1e-9, a[-1]
+
+
+# --- D4: inside-only rail + model-path lead release (W-LP1 A4; NEON_LANE5-7) ----------------
+def test_d4_outside_gets_no_target():
+  """sign(kappa) * c_s < 0: the car is on the curve's outside and the rail gives no term."""
+  a, m = run([frame(0.0, c_s=-0.5, k_lane=0.003), frame(DT, c_s=-0.5, k_lane=0.003)])
+  assert m.on
+  assert m.in_s == -0.5
+  assert m.tgt == 0.0
+  assert a[1] == 0.0
+
+
+def test_d4_mirrored_inside_targets_the_cap():
+  """The mirrored curve: kappa < 0 and c_s < 0 is the inside, and the term reaches the cap."""
+  kw = dict(c_s=-0.5, kappa=-K_CURVE, dc=-K_CURVE, k_model=-K_CURVE, k_lane=-0.001)
+  a, m = run([frame(0.0, **kw), frame(DT, **kw)])
+  assert m.on
+  assert m.in_s == 0.5
+  assert m.tgt == A_ADD_CAP
+  assert abs(a[1] - J_UP * DT) < 1e-15
+
+
+def test_d4_c_lead_nan_uses_c_s():
+  """No model lead (NaN) leaves the plain c_s band and never releases."""
+  _a, m = run([frame(0.0, c_s=0.30), frame(DT, c_s=0.30)])
+  assert abs(m.tgt - -((0.30 - W_C_LO) / W_C_SPAN) * 0.001 * V2) < 1e-12
+  assert not m._lead_shrink
+
+
+def test_d4_model_lead_releases_at_j_down_release():
+  """A lead 0.17 m inside c_s releases the slew at J_DOWN_RELEASE, not J_DOWN."""
+  frames = [frame(DT * i, c_s=0.40) for i in range(6)]
+  frames.append(frame(6 * DT, c_s=0.40, c_lead=0.20))
+  a, m = run(frames)
+  assert abs(a[5] - -5 * J_UP * DT) < 1e-12
+  assert m._lead_shrink is True
+  assert m.on is True
+  assert abs(m.tgt - -((0.23 - W_C_LO) / W_C_SPAN) * 0.001 * V2) < 1e-12
+  assert abs(a[6] - (a[5] + J_DOWN_RELEASE * DT)) < 1e-12
+  assert abs(a[6] - (a[5] + J_DOWN * DT)) > 1e-6
+
+
+def test_d4_model_lead_never_inflates():
+  """The lead is one-sided: c_lead beyond c_s leaves the target and the shrink flag alone."""
+  _a, m = run([frame(0.0, c_s=0.30, c_lead=0.80), frame(DT, c_s=0.30, c_lead=0.80)])
+  want = -((0.30 - W_C_LO) / W_C_SPAN) * 0.001 * V2
+  assert abs(m.tgt - want) < 1e-12
+  assert not m._lead_shrink
+
+
+def test_d4_small_shrink_is_not_a_release():
+  """A shrink under LEAD_SHRINK_M lowers the target but keeps J_DOWN."""
+  _a, m = run([frame(0.0, c_s=0.40, c_lead=0.30), frame(DT, c_s=0.40, c_lead=0.30)])
+  assert not m._lead_shrink
+  assert m.tgt == -A_ADD_CAP
+
+
+def test_d4_nonfinite_kappa_gives_no_target():
+  """No road curvature means no inside: the rail is silent even with the gate on."""
+  _a, m = run([frame(0.0), frame(DT, kappa=float('nan'))])
+  assert m.tgt == 0.0
+  assert m.in_s == 0.0
+
+
+def test_d4_gate_entry_constants():
+  """GATE_ON_A 1.1 / GATE_REENTRY_A 0.8 / GATE_REENTRY_CS 0.30, entered through curve_a."""
+  def at(x, c_s):
+    k = x / V2
+    return run([frame(0.0, c_s=c_s, kappa=k, dc=k, k_model=k, k_lane=k - 0.001)])[1]
+
+  assert at(1.0, 0.5).on is True          # the re-entry clause (0.8 <= 1.0 < 1.1)
+  assert at(0.75, 0.5).on is False        # under GATE_REENTRY_A
+  assert at(1.0, 0.25).on is False        # c_s under GATE_REENTRY_CS

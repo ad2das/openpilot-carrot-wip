@@ -25,6 +25,7 @@ import pytest
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (
   CurveLaneHybrid, CausalMedian, HybridFrame, RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A,
+  MODEL_LEAD_S,
 )
 from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuard
 
@@ -191,6 +192,7 @@ def build_planner(lra=0, path_offset=0, curve_hybrid=True):
     'RUN_V_MIN': RUN_V_MIN,
     'PREWARM_ROAD_A': PREWARM_ROAD_A,
     'PREWARM_CURVE_A': PREWARM_CURVE_A,
+    'MODEL_LEAD_S': MODEL_LEAD_S,
     'FIT_HORIZON_S': 2.0,
     'FIT_MIN_M': 20.0,
     'get_lag_adjusted_curvature': _lag_curvature,
@@ -338,23 +340,17 @@ def _shipped_curve_hybrid():
   return vals[0]
 
 
-def test_shipped_default_keeps_the_curve_hybrid_off():
-  # The same curve as test_laneless_curve_adds_the_hybrid_term_once, which opens the hybrid with CURVE_HYBRID True.
+def test_shipped_default_turns_the_curve_hybrid_on():
+  # D4 (2026-12-03): the shipped literal is True again, as the inside-only rail with a model-path lead release.
   shipped = _shipped_curve_hybrid()
-  assert shipped is False
+  assert shipped is True
   planner, _ = build_planner(lra=1, curve_hybrid=shipped)
   published = drive(planner, 90, lane_speed=0.0, lat=True, y_off=0.5)
-  assert hybrid_mpc(planner).runs == 0, 'no hybrid MPC solve when the hybrid is off'
-  assert planner.hybrid_curvature == 0.0
-  assert planner.hybrid_ran is False
-  for lp in published:
-    assert lp.curveHybridCurvature == 0.0
-    assert lp.curveHybridActive is False
-  blend = planner.lane_center_blend
+  assert hybrid_mpc(planner).runs > 10, 'the shipped default must prewarm and solve on a curve'
+  assert math.isfinite(planner.hybrid_klag), 'the shipped default must produce a k_lane'
   last = published[-1]
-  # LaneRecenterAssist stays on: the published sum is the learned term + the recenter term, with no hybrid term.
-  assert float(blend.recenter_curvature) != 0.0
-  assert last.laneCenterBlendCurvature == float(blend.curvature) + float(blend.recenter_curvature)
+  assert last.curveHybridActive is True
+  assert last.curveHybridCurvature == float(planner.hybrid_curvature)
 
 
 def test_hybrid_term_is_zero_before_the_gate_opens():
@@ -639,3 +635,67 @@ def test_lane_planner_attenuates_uncertain_lines():
   assert lp.l_prob == pytest.approx(0.0)
   assert lp.r_prob == pytest.approx(0.0)
   assert not hasattr(lp, "std_mod_range")
+
+
+# --- D4: the model-path lead is built in _hybrid_frame (W-LP1 A3/A4) ------------------------
+def _raw_c_lead(planner, md, model_path_x, model_path_y):
+  """The unfiltered A3 formula on the frame's own inputs (the value the filter receives)."""
+  ll_x = np.asarray(planner.LP.ll_x, dtype=float)
+  centre = 0.5 * (np.asarray(planner.LP.lll_y, dtype=float)
+                  + np.asarray(planner.LP.rll_y, dtype=float))
+  p_t = np.asarray(md.position.t, dtype=float)
+  x_lead = float(np.interp(MODEL_LEAD_S, p_t, np.asarray(model_path_x, dtype=float)))
+  if not (np.isfinite(x_lead) and len(ll_x) > 0 and ll_x[0] <= x_lead <= ll_x[-1]):
+    return float('nan')
+  return float(np.interp(MODEL_LEAD_S, p_t, np.asarray(model_path_y, dtype=float))
+               - np.interp(x_lead, ll_x, centre))
+
+
+def _lead_frame(planner, t, **kw):
+  sm = inputs(t, **kw)
+  md = sm['modelV2']
+  f = planner._hybrid_frame(sm, md, False, md.position.x, md.position.y, SPEED)
+  return md, f
+
+
+def test_d4_lead_matches_the_raw_formula_after_reset():
+  planner, _ = build_planner(lra=1)
+  planner.LP.set_shape(CURVE_A)
+  planner._reset_curve_hybrid()
+  md, f = _lead_frame(planner, 1.0)
+  raw = _raw_c_lead(planner, md, md.position.x, md.position.y)
+  assert math.isfinite(raw)
+  assert abs(f.c_lead - raw) < 1e-12
+
+
+def test_d4_lead_filter_restarts_on_a_drop():
+  planner, _ = build_planner(lra=1)
+  planner.LP.set_shape(CURVE_A)
+  planner._reset_curve_hybrid()
+  _lead_frame(planner, 1.0)
+  planner.curve_hybrid.drop = True
+  md, f = _lead_frame(planner, 1.0 + DT, y_off=0.3)
+  raw = _raw_c_lead(planner, md, md.position.x, md.position.y)
+  assert math.isfinite(raw)
+  assert abs(f.c_lead - raw) < 1e-12
+
+
+def test_d4_lead_outside_the_lane_lines_is_nan_and_restarts():
+  planner, _ = build_planner(lra=1)
+  planner.LP.ll_x = np.linspace(0.0, 10.0, 33)
+  planner.LP.set_shape(CURVE_A)
+  planner._reset_curve_hybrid()
+  md, f = _lead_frame(planner, 1.0)
+  assert np.interp(MODEL_LEAD_S, md.position.t, md.position.x) > planner.LP.ll_x[-1]
+  assert math.isnan(f.c_lead)
+  assert planner.c_lead_filter.buf == []
+
+
+def test_d4_reset_empties_the_lead_filter():
+  planner, _ = build_planner(lra=1)
+  planner.LP.set_shape(CURVE_A)
+  planner._reset_curve_hybrid()
+  _lead_frame(planner, 1.0)
+  assert planner.c_lead_filter.buf
+  planner._reset_curve_hybrid()
+  assert planner.c_lead_filter.buf == []

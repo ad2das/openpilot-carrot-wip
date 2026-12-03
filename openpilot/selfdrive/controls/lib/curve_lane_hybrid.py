@@ -10,6 +10,7 @@ simulate()'s alpha ramp is not ported (a_add never consumes it; SPEC_2B section 
 Chain per frame, identical to report_hybrid5.metrics_route:
   cont_of -> masks base/strict (AND isfinite(k_model)) -> guards (re-armed) -> gate (ON/latch/drop)
   -> blend_parts (dk, dk_rest, w_c) -> slew_blend (a_add, tgt, zc)
+D4 (2026-12-03): inside-only rail + model-path lead release; see W-LP1.
 """
 import math
 from dataclasses import dataclass
@@ -39,21 +40,29 @@ GUARD_REARM_S = 0.5
 
 # --- gate (report_hybrid5.py:50-58) ---------------------------------------------------------
 CAP_A = 0.8
-GATE_ON_A = 0.8
-GATE_REENTRY_A = 0.5
+GATE_ON_A = 1.1
+GATE_REENTRY_A = 0.8
 GATE_REENTRY_CS = 0.30
 GATE_ROAD_A = 0.3
 GATE_HOLD_A = 0.5
 HOLD_LATCH_CS = 0.20
 HOLD_RELEASE_CS = 0.15
 HOLD_S = 0.0
-W_C_LO = 0.10
-W_C_SPAN = 0.15
+W_C_LO = 0.22
+W_C_SPAN = 0.18
 ALPHA_MAX = 1.0
 J_UP = 0.27
 J_DOWN = 0.27
 J_DOWN_RELEASE = 0.60  # slew-down rate once the gate is off or the target is 0 (field 501--3 overshoot)
-A_ADD_CAP = 0.30       # |tgt| cap, m/s^2
+A_ADD_CAP = 0.28       # |tgt| cap, m/s^2
+
+# --- inside-only rail with a model-path lead release (W-LR4 D4; NEON_LANE5-7) ----------------
+# The term acts only while the car sits on the curve's inside (sign(kappa) * c_s > 0). The model-path
+# offset c_lead MODEL_LEAD_S ahead can only pull the effective offset down, and a shrink of at least
+# LEAD_SHRINK_M releases at J_DOWN_RELEASE.
+MODEL_LEAD_S = 0.75    # s; lateral_planner builds HybridFrame.c_lead at this horizon
+MODEL_LEAD_DB = 0.03   # m; deadband absorbing steady-curve modelV2 lookahead optimism
+LEAD_SHRINK_M = 0.10   # m; min (|c_s| - c_proj) that releases at J_DOWN_RELEASE while the target is not 0
 
 # --- module (SPEC_2B section 1) -------------------------------------------------------------
 CS_MEDIAN_N = 3
@@ -102,6 +111,7 @@ class HybridFrame:
   dc: float = NAN
   kappa: float = NAN
   k_model: float = NAN
+  c_lead: float = NAN   # CausalMedian-filtered model-path offset from the lane centre at MODEL_LEAD_S, sign as c_s
 
 
 def _finite(x):
@@ -177,6 +187,8 @@ class CurveLaneHybrid:
     self._spike_run = SPIKE_OK_RUN
     self._prev_c0 = NAN
     self._prev_w0 = NAN
+    self._lead_shrink = False
+    self.in_s = NAN
 
   # --- masks (report_hyb.py:57-89) ----------------------------------------------------------
   def _base(self, f):
@@ -283,7 +295,7 @@ class CurveLaneHybrid:
       else:
         a += (1.0 if g > 0 else -1.0) * step
     else:
-      jd = J_DOWN_RELEASE if (not self.on or g == 0.0) else J_DOWN
+      jd = J_DOWN_RELEASE if (not self.on or g == 0.0 or self._lead_shrink) else J_DOWN
       step = jd * dt
       if step >= abs(g - a):
         a = g
@@ -318,7 +330,17 @@ class CurveLaneHybrid:
     cap = CAP_A / v2 if (_finite(f.v) and f.v > 0.0) else NAN
     dk = _clip(f.k_lane - f.k_model, -cap, cap)
     dk_rest = dk if dk * (-_sign(f.c_s)) > 0 else 0.0
-    w_c = _clip((abs(f.c_s) - W_C_LO) / W_C_SPAN, 0.0, 1.0)
+    k_sgn = _sign(f.kappa) if _finite(f.kappa) else 0.0
+    self.in_s = k_sgn * f.c_s if _finite(f.c_s) else NAN
+    inside = _finite(self.in_s) and self.in_s > 0.0
+    c_eff = abs(f.c_s)
+    self._lead_shrink = False
+    if _finite(f.c_s) and _finite(f.c_lead):
+      c_proj = max(0.0, _sign(f.c_s) * f.c_lead + MODEL_LEAD_DB)
+      if c_proj < c_eff:
+        self._lead_shrink = ((c_eff - c_proj) >= LEAD_SHRINK_M and c_proj < (W_C_LO + W_C_SPAN))
+        c_eff = c_proj
+    w_c = _clip((c_eff - W_C_LO) / W_C_SPAN, 0.0, 1.0)
 
     a_lat = abs(f.dc) * v2
     a_road = abs(f.kappa) * v2
@@ -326,7 +348,7 @@ class CurveLaneHybrid:
 
     self._gate(f, dt, self.eligible and not self.guard, curve_a, a_road)
 
-    tgt = w_c * dk_rest * v2 if self.on else 0.0
+    tgt = (w_c * dk_rest * v2 if self.on else 0.0) if inside else 0.0
     self.tgt = tgt if _finite(tgt) else 0.0
     self.tgt = _clip(self.tgt, -A_ADD_CAP, A_ADD_CAP)
 

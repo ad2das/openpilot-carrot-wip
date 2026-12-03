@@ -17,7 +17,8 @@ from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuar
 from openpilot.selfdrive.controls.lib.lane_center_blend import (LaneCenterBlend, dump_table, load_table,
                                                                 FIT_HORIZON_S, FIT_MIN_M)
 from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (CurveLaneHybrid, CausalMedian, HybridFrame,
-                                                                RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A)
+                                                                RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A,
+                                                                MODEL_LEAD_S)
 from collections import deque
 
 TRAJECTORY_SIZE = 33
@@ -38,10 +39,10 @@ STEERING_RATE_COST = 700.0
 # run the hybrid MPC every frame (continuous / always) without a second code path.
 HYBRID_CONTINUOUS = False
 HYBRID_RUN_ALWAYS = False
-# The curve-lane hybrid term on/off (a module constant, not a param). Off since 2026-11-27: on paired curves of the same
-# road the hybrid crossed the lane centre where the laneless plan did not. False = the hybrid is inert every frame
+# The curve-lane hybrid term on/off (a module constant, not a param). Off 2026-11-27 (centre crossings); back on 2026-12-03
+# as the D4 inside-only rail with a model-path lead release (W-LR4/W-LP1). False = the hybrid is inert every frame
 # (no hybrid MPC solve, no term); LaneRecenterAssist's straight-road term is unaffected.
-CURVE_HYBRID = False
+CURVE_HYBRID = True
 
 
 class _HybridParams:
@@ -280,6 +281,7 @@ class LateralPlanner:
     self.hybrid_lane = HybridLanePath(CP, self.params)
     self.curve_hybrid = CurveLaneHybrid()
     self.cs_filter = CausalMedian()
+    self.c_lead_filter = CausalMedian()
     self.hybrid_frame = HybridFrame()
     self.hybrid_klag = float('nan')
     self.hybrid_status = -1
@@ -365,6 +367,16 @@ class LateralPlanner:
     c = float(np.interp(0.0, p_t, p_y) - np.interp(np.interp(0.0, p_t, p_x), ll_x, centre))
     # a frame the gate dropped restarts the median window, so a jump cannot be smoothed across it
     f.c_s = float(self.cs_filter.update(f.t, c, reset=self.curve_hybrid.drop))
+    # c_lead: the model-path offset from the lane centre MODEL_LEAD_S ahead (the D4 release cue), same sign as c;
+    # NaN (and a filter restart) when the lead point leaves the lane-line x range
+    x_lead = float(np.interp(MODEL_LEAD_S, p_t, p_x))
+    c_lead = float('nan')
+    if np.isfinite(x_lead) and len(ll_x) > 0 and ll_x[0] <= x_lead <= ll_x[-1]:
+      c_lead = float(np.interp(MODEL_LEAD_S, p_t, p_y) - np.interp(x_lead, ll_x, centre))
+    if np.isfinite(c_lead):
+      f.c_lead = float(self.c_lead_filter.update(f.t, c_lead, reset=self.curve_hybrid.drop))
+    else:
+      self.c_lead_filter.reset()
     f.c0 = float(np.interp(0.0, ll_x, centre))
     f.w0 = float(np.interp(0.0, ll_x, width_pts))
     f.w15 = float(np.interp(15.0, ll_x, width_pts))
@@ -399,6 +411,7 @@ class LateralPlanner:
     """The inert hybrid state: no term, no history, no k_lane (rec_enabled False and error path)."""
     self.curve_hybrid.reset()
     self.cs_filter.reset()
+    self.c_lead_filter.reset()
     self.hybrid_curvature = 0.0
     self.hybrid_klag = float('nan')
     self.hybrid_status = -1
