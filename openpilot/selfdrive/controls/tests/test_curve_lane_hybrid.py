@@ -74,7 +74,9 @@ def test_sign_car_right_centre_pulls_left():
 
 
 def test_sign_car_left_centre_pulls_right():
-  a, m = run([frame(0.0, c_s=-0.5, k_lane=0.003), frame(DT, c_s=-0.5, k_lane=0.003)])
+  # D4: left of centre is the inside of a left-hand curve, so the road curvature is mirrored too.
+  kw = dict(c_s=-0.5, k_lane=0.003, kappa=-K_CURVE, dc=-K_CURVE, k_model=-K_CURVE)
+  a, m = run([frame(0.0, **kw), frame(DT, **kw)])
   assert m.tgt > 0.0
   assert a[1] > 0.0
 
@@ -244,7 +246,8 @@ def test_duplicate_timestamp_breaks_chain():
 
 # --- zc -------------------------------------------------------------------------------------
 def test_zc_on_cs_sign_flip():
-  seq = [frame(0.0), frame(DT), frame(2 * DT, c_s=-0.5, k_lane=0.003)]
+  # D4: the mirrored frame is on the inside of its own (left-hand) curve.
+  seq = [frame(0.0), frame(DT), frame(2 * DT, c_s=-0.5, kappa=-K_CURVE, k_lane=0.003)]
   a, m = run(seq)
   assert m.zc is True
   assert a[2] > 0.0                            # walks toward the new target after the reset
@@ -334,13 +337,13 @@ def test_road_strength_exact_boundary():
 
 
 def test_reentry_clause_needs_cs():
-  # curve_a = a_road = 0.625 in [0.5, 0.8)
-  lo = dict(kappa=0.001, dc=0.001)
+  # curve_a = a_road = 0.875 in [0.8, 1.1): between the re-entry bar and GATE_ON_A
+  lo = dict(kappa=0.0014, dc=0.0014)
   _a, m = run([frame(0.0, c_s=0.20, **lo)])
   assert m.on is False
   _a, m = run([frame(0.0, c_s=GATE_REENTRY_CS, **lo)])
   assert m.on is True
-  assert GATE_REENTRY_A == 0.5
+  assert GATE_REENTRY_A == 0.8
 
 
 def test_below_reentry_strength_never_enters():
@@ -482,26 +485,26 @@ def test_reset_clears_state():
 # --- lane-fix: release rate, cap ------------------------------------------------------------
 def test_release_rate_when_gate_turns_off():
   """Gate off (not eligible, no drop): |a_add| falls by J_DOWN_RELEASE * dt."""
-  assert (J_DOWN_RELEASE, A_ADD_CAP) == (0.60, 0.30)
+  assert (J_DOWN_RELEASE, A_ADD_CAP) == (0.60, 0.28)
   m = CurveLaneHybrid()
   m.update(frame(0.0))
   assert m.on is True
-  m._a = -0.30
-  m.a_add = -0.30
+  m._a = -0.28
+  m.a_add = -0.28
   m.update(frame(DT, lprob=0.69))
   assert m.on is False and m.drop is False
-  assert abs(abs(m.a_add) - (0.30 - 0.60 * DT)) < 1e-9
+  assert abs(abs(m.a_add) - (0.28 - 0.60 * DT)) < 1e-9
 
 
 def test_tgt_capped_at_a_add_cap():
-  """A -0.40 m/s^2 target settles exactly at the -0.30 cap."""
-  assert (J_DOWN_RELEASE, A_ADD_CAP) == (0.60, 0.30)
+  """A -0.40 m/s^2 target settles exactly at the -0.28 cap."""
+  assert (J_DOWN_RELEASE, A_ADD_CAP) == (0.60, 0.28)
   # w_c 1 (c_s 0.5), dk_rest -0.00064 -> raw tgt -0.40 before the cap
   fr = lambda t: frame(t, k_lane=0.00136, k_model=0.002)
   a, m = run([fr(DT * i) for i in range(30)])
-  assert abs(m.tgt + 0.30) < 1e-12
+  assert abs(m.tgt + 0.28) < 1e-12
   assert m.on is True
-  assert abs(a[-1] + 0.30) <= 1e-9, a[-1]
+  assert abs(a[-1] + 0.28) <= 1e-9, a[-1]
 
 
 # --- D4: inside-only rail + model-path lead release (W-LP1 A4; NEON_LANE5-7) ----------------

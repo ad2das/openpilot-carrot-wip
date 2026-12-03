@@ -19,6 +19,7 @@ import numpy as np
 
 from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (
   CurveLaneHybrid, CausalMedian, HybridFrame, RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A,
+  MODEL_LEAD_S,
 )
 from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuard
 
@@ -123,6 +124,8 @@ def make_planner(param_value=0, source=None):
     'RUN_V_MIN': RUN_V_MIN,
     'PREWARM_ROAD_A': PREWARM_ROAD_A,
     'PREWARM_CURVE_A': PREWARM_CURVE_A,
+    'MODEL_LEAD_S': MODEL_LEAD_S,
+    'cloudlog': SimpleNamespace(exception=lambda *a, **k: None),
     'FIT_HORIZON_S': 2.0,
     'FIT_MIN_M': 20.0,
     'get_lag_adjusted_curvature': lambda cp, v, psis, curvatures, delay, distances: float(curvatures[0]),

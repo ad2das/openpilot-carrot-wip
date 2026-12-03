@@ -219,10 +219,13 @@ class _Msg(dict):
       raise AttributeError(name) from e
 
 
-def inputs(t, speed=SPEED, lane_speed=0.0, lat=True, y_off=0.0, dc=0.02, desire=0):
+def inputs(t, speed=SPEED, lane_speed=0.0, lat=True, y_off=0.0, dc=0.02, desire=0,
+           path_amp=None):
   x = np.linspace(0.0, 40.0, 33)
+  # path_amp: the model path follows the lane's quadratic centre, so the D4 lead cue stays at y_off
+  y_model = np.full(33, y_off) if path_amp is None else path_amp * x ** 2 + y_off
   model = SimpleNamespace(
-    position=SimpleNamespace(x=x, y=np.full(33, y_off), z=np.zeros(33),
+    position=SimpleNamespace(x=x, y=y_model, z=np.zeros(33),
                             t=np.linspace(0.0, 2.0, 33)),
     orientation=SimpleNamespace(x=np.zeros(33), z=np.zeros(33)),
     orientationRate=SimpleNamespace(z=np.zeros(33)),
@@ -314,7 +317,8 @@ def test_lane_mode_never_runs_the_hybrid_mpc():
 
 def test_laneless_curve_adds_the_hybrid_term_once():
   planner, _ = build_planner(lra=1)
-  published = drive(planner, 90, lane_speed=0.0, lat=True, y_off=0.5)
+  # the model path follows the curve: a straight path would read as a lead at the centre under D4
+  published = drive(planner, 90, lane_speed=0.0, lat=True, y_off=0.5, path_amp=CURVE_A)
   assert hybrid_mpc(planner).runs > 10, 'the prewarm gate must open on a 0.012 1/m curve'
   assert math.isfinite(planner.hybrid_klag), 'the hybrid MPC must have produced a k_lane'
 
@@ -324,9 +328,9 @@ def test_laneless_curve_adds_the_hybrid_term_once():
   assert abs(hybrid) > 1e-6, 'a centring frame must carry a hybrid term'
   last = published[-1]
   assert last.curveHybridCurvature == hybrid
-  # no double count: the published sum is base + hybrid exactly once
+  # no double count: the published sum is base + hybrid exactly once (the round trip is float-ordered)
   assert last.laneCenterBlendCurvature == base + hybrid
-  assert last.laneCenterBlendCurvature - hybrid == base
+  assert last.laneCenterBlendCurvature - hybrid == pytest.approx(base, rel=0, abs=1e-15)
   assert last.curveHybridActive is True
 
 
