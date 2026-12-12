@@ -79,6 +79,7 @@ ONSET_GATE_S = 2.0
 # This lifts the red only (state -> none); green still needs the W143 confirm.
 GREEN_RELEASE_VOTES = 4
 GREEN_RELEASE_PROB = 0.75
+GREEN_VOTE_MAX_AGE_S = 0.30  # Same window as the model start cue.
 GREEN_RELEASE_CLASSES = (LampClass.GREEN, LampClass.GREEN_LEFT, LampClass.LEFT)
 LEFT_RELEASE_CLASSES = (LampClass.GREEN_LEFT, LampClass.LEFT)
 # W143: green/go confirmation is vote-based in a longer window. Field classify
@@ -433,7 +434,9 @@ class Track:
     if len(votes) < GREEN_RELEASE_VOTES:
       return None
     run = votes[-GREEN_RELEASE_VOTES:]
-    if not all(cls in allowed and prob >= GREEN_RELEASE_PROB for _t, cls, prob in run):
+    if not all(math.isfinite(t) and cls in allowed and GREEN_RELEASE_PROB <= prob <= 1.0 for t, cls, prob in run):
+      return None
+    if any(a[0] >= b[0] for a, b in zip(run, run[1:], strict=False)):
       return None
     if any(cls in RED_FAMILY and t > run[0][0] for t, cls, _p in votes):
       return None

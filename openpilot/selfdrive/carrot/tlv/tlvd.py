@@ -753,12 +753,6 @@ class TlvRunner:
         road_x=road_x, road_z=road_z,
       )
     out.relevantRangeM = float(rel_range_m)
-    # Same-track green (W74D): only the light that was confirmed red/redLeft
-    # within the last 120 s may release a TLV green/left start downstream.
-    out.goAfterRed = bool(
-      self.pipeline.last_state in (tracker.SignalState.green, tracker.SignalState.greenLeft, tracker.SignalState.left)
-      and self.pipeline.tracker.go_after_red(self.pipeline.last_track_id, time.monotonic())
-    )
     # W139c: relevant track detector support (last 2.5 s) and cumulative red
     # sustain frames, for the fast-road phantom gate downstream.
     out.relevantDetSupport = int(min(255, max(0, self.pipeline.last_relevant_det_support)))
@@ -773,11 +767,24 @@ class TlvRunner:
     )
     # W143 vote telemetry: the relevant track's latest lamp vote at publish.
     vote_cls, vote_prob, vote_age_ms = -1, 0.0, 0
+    confirmed_go = (status == STATUS_RUNNING
+                    and self.pipeline.last_state in (tracker.SignalState.green, tracker.SignalState.greenLeft, tracker.SignalState.left)
+                    and self.pipeline.last_track_id >= 0 and self.pipeline.last_track_id == self.pipeline.confirmed_go_track_id)
+    fresh_go = False
     if self.pipeline.last_track_id >= 0:
       track = self.pipeline.tracker.track_by_id(self.pipeline.last_track_id)
       if track is not None and track.votes:
         t, vote_cls, vote_prob = track.votes[-1]
         vote_age_ms = int(min(65535, max(0, int(round((now - t) * 1000.0)))))
+        if confirmed_go:
+          allowed = tracker.LEFT_RELEASE_CLASSES if self._left_intent() else tracker.GREEN_FAMILY
+          fresh_go = 0 <= now - t <= tracker.GREEN_VOTE_MAX_AGE_S and vote_cls in allowed
+    # A held state or the red history of a different lamp cannot initiate
+    # a start. Detector-only configurations have no classifier telemetry.
+    out.goAfterRed = bool(
+      confirmed_go and (fresh_go or self.pipeline.classifier is None)
+      and self.pipeline.tracker.go_after_red(self.pipeline.last_track_id, now)
+    )
     out.relevantVoteCls = int(vote_cls)
     out.relevantVoteProb = float(vote_prob)
     out.relevantVoteAgeMs = int(vote_age_ms)
@@ -803,9 +810,9 @@ class TlvRunner:
       self._suspend_since = None
       self._suspend_reset_done = False
       return False
-    # A short suspension may retain tracks. Re-evaluate the release on a
-    # new inference before it can be published again.
-    self.pipeline.last_released = False
+    # A short suspension retains red history. A detect-only resume or a
+    # different track must never release the hold using pre-pause greens.
+    self.pipeline.interrupt_release(now)
     if status == "error":
       self._suspend_since = None
       if not getattr(self, "_suspend_reset_done", False):

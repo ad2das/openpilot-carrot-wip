@@ -15,8 +15,11 @@ Two layers are tested separately:
 """
 from types import SimpleNamespace
 
+import pytest
+
 from test_tlv_fusion import FakeSM, make_serv as base_make_serv, tlv_message
 
+from openpilot.cereal import log
 import openpilot.selfdrive.carrot.carrot_serv as carrot_serv
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
 from openpilot.selfdrive.carrot.tlv.tracker import (
@@ -339,7 +342,17 @@ def make_serv(detect_mode: int = 2) -> CarrotServ:
 def released_message(*args, **kw):
   msg = tlv_message(*args, **kw)
   msg.relevantReleased = True
+  msg.relevantVoteCls = GREEN
+  msg.relevantVoteProb = 0.9
+  msg.relevantVoteAgeMs = 60
   return msg
+
+
+def _live_sm(**services):
+  services.setdefault("carState", SimpleNamespace(vEgo=0., leftBlinker=False, gasPressed=False, brakePressed=False))
+  sm = FakeSM(**services)
+  sm.logMonoTime = dict.fromkeys(services, int(carrot_serv.time.monotonic() * 1e9))
+  return sm
 
 
 def sm_with_cue(ts: int | None = None, xstate: int | None = None, green_event: bool = False):
@@ -348,8 +361,11 @@ def sm_with_cue(ts: int | None = None, xstate: int | None = None, green_event: b
     plan = SimpleNamespace(trafficState=ts, xState=SimpleNamespace(raw=xstate if xstate is not None else 5))
     services["longitudinalPlan"] = plan
   if green_event:
-    services["onroadEvents"] = SimpleNamespace(events=[SimpleNamespace(name="trafficSignGreen")])
-  return FakeSM(**services)
+    ev = log.Event.new_message()
+    ev.init("onroadEvents", 1)
+    ev.onroadEvents[0].name = "trafficSignGreen"
+    services["onroadEvents"] = ev.as_reader().onroadEvents
+  return _live_sm(**services)
 
 
 def test_no_cue_keeps_todays_hold(monkeypatch):
@@ -388,6 +404,8 @@ def test_traffic_sign_green_is_a_cue(monkeypatch):
     clock[0] += 0.05
   assert (serv.traffic_state, serv.traffic_state_src) == (1, 1)
   serv._update_tlv_fusion(sm_with_cue(ts=1, green_event=True))
+  assert (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+  serv._update_tlv_fusion(sm_with_cue(ts=0, green_event=True))
   assert (serv.traffic_state, serv.traffic_state_src) == (0, 0)
   assert serv.tlv_release_clears == 1
 
@@ -403,7 +421,7 @@ def test_xstate_edge_out_of_stopped_is_a_cue(monkeypatch):
   assert serv.traffic_state == 1
   clock[0] += 0.05
   # edge out of e2eStopped -> cue
-  serv._update_tlv_fusion(sm_with_cue(ts=1, xstate=2))
+  serv._update_tlv_fusion(sm_with_cue(ts=0, xstate=2))
   assert (serv.traffic_state, serv.traffic_state_src) == (0, 0)
 
 
@@ -414,7 +432,7 @@ def test_xstate_level_does_not_keep_the_gate_open(monkeypatch):
   serv = make_serv(2)
   serv._update_tlv_fusion(sm_with_cue(ts=1, xstate=5))
   clock[0] += 0.05
-  serv._update_tlv_fusion(sm_with_cue(ts=1, xstate=2))   # edge: clears
+  serv._update_tlv_fusion(sm_with_cue(ts=0, xstate=2))   # edge: clears
   clock[0] += 1.0
   # Re-arm a red (release flag gone), then a long non-stopped xState LEVEL must
   # NOT clear it: only the edge out of e2eStopped is a cue.
@@ -501,7 +519,7 @@ def _publish(serv, clock, msg, ts=2, **kw):
   services["longitudinalPlan"] = SimpleNamespace(
     trafficState=ts, xState=SimpleNamespace(raw=kw.get("xstate", 5)))
   clock[0] += kw.get("dt", 0.05)
-  serv._update_tlv_fusion(FakeSM(**services))
+  serv._update_tlv_fusion(_live_sm(**services))
 
 
 def test_latch_keeps_the_red_lifted_after_the_cue_window_expires(monkeypatch):
@@ -612,10 +630,10 @@ def _fast_serv(detect: int = 2, toggle: int = 1) -> CarrotServ:
 
 
 def _fast_sm(msg, ts=2, v=0.0, left=False, atc=""):
-  return FakeSM(carrotTlv=msg,
-                longitudinalPlan=SimpleNamespace(trafficState=ts, xState=SimpleNamespace(raw=5)),
-                carState=SimpleNamespace(vEgo=v, leftBlinker=left, gasPressed=False),
-                carrotMan=SimpleNamespace(atcType=atc))
+  return _live_sm(carrotTlv=msg,
+                  longitudinalPlan=SimpleNamespace(trafficState=ts, xState=SimpleNamespace(raw=5)),
+                  carState=SimpleNamespace(vEgo=v, leftBlinker=left, gasPressed=False, brakePressed=False),
+                  carrotMan=SimpleNamespace(atcType=atc))
 
 
 def _fast_publish(serv, clock, msg, ts=2, v=0.0, left=False, atc="", dt=0.05):
@@ -668,10 +686,11 @@ def test_fast_go_toggle_off_keeps_todays_w150_clear(monkeypatch):
 def test_fast_go_needs_a_straight_green_vote(monkeypatch):
   for cls in (6, 1, 7, 0):  # LEFT, YELLOW, OFF, RED
     clock = [100.0]
-    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda clock=clock: clock[0])
     serv = _armed(_fast_serv(), clock)
     _fast_publish(serv, clock, _voted(_released("red"), cls, 0.86), ts=2, v=0.0)
-    assert (serv.traffic_state, serv.traffic_state_src) == (0, 0), cls
+    assert (serv.traffic_state, serv.traffic_state_src) == (1, 1), cls
+    assert not serv.tlv_release_latched
     assert serv.tlv_fast_go_count == 0, cls
 
 
@@ -679,9 +698,11 @@ def test_fast_go_needs_no_left_intent(monkeypatch):
   cases = ({"left": True}, {"atc": "turn left"}, {"atc": "atc left"})
   for kw in cases:
     clock = [100.0]
-    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda clock=clock: clock[0])
     serv = _armed(_fast_serv(), clock)
     _fast_publish(serv, clock, _voted(_released("red"), 2, 0.86), ts=2, v=0.0, **kw)
+    assert (serv.traffic_state, serv.traffic_state_src) == (1, 1), kw
+    _fast_publish(serv, clock, _voted(_released("red"), LEFT), **kw)
     assert (serv.traffic_state, serv.traffic_state_src) == (0, 0), kw
     assert serv.tlv_fast_go_count == 0, kw
 
@@ -689,7 +710,7 @@ def test_fast_go_needs_no_left_intent(monkeypatch):
 def test_fast_go_needs_standstill(monkeypatch):
   for v, expected in ((0.5, (0, 0)), (0.29, (2, 1))):
     clock = [100.0]
-    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda clock=clock: clock[0])
     serv = _armed(_fast_serv(), clock)
     _fast_publish(serv, clock, _voted(_released("red"), 2, 0.86), ts=2, v=v)
     assert (serv.traffic_state, serv.traffic_state_src) == expected, v
@@ -748,3 +769,90 @@ def test_fast_go_fires_on_the_4ba_release_not_the_green_confirm(monkeypatch):
       first_go = t
   assert first_go == -1.13
   assert serv.tlv_fast_go_count == 1
+
+
+@pytest.mark.parametrize("age,delay,p,ok", [
+  (100, 100, 0.75, True), (300, 0, 0.99, True), (301, 0, 0.99, False),
+  (210, 100, 0.99, False), (10, -1, 0.99, False), (5, 0, 0.749, False),
+  (30, 0, float("nan"), False), (30, 0, 1.01, False),
+])
+def test_new_release_needs_fresh_vote_at_receipt(monkeypatch, age, delay, p, ok):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = _armed(_fast_serv(), clock)
+  msg = _voted(_released(), GREEN, p)
+  msg.relevantVoteAgeMs = age
+  sm = _fast_sm(msg)
+  sm.logMonoTime["carrotTlv"] -= delay * 1_000_000
+  serv._update_tlv_fusion(sm)
+  assert serv.tlv_release_latched == ok
+  assert serv.traffic_state == (2 if ok else 1)
+  assert serv.tlv_fast_go_count == int(ok)
+
+
+@pytest.mark.parametrize("service", ["carState", "longitudinalPlan", "carrotTlv"])
+@pytest.mark.parametrize("flag", ["seen", "alive", "valid", "logMonoTime"])
+def test_missing_source_does_not_lift_red(monkeypatch, service, flag):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = _armed(_fast_serv(), clock)
+  sm = _fast_sm(_released())
+  getattr(sm, flag)[service] = 0
+  serv._update_tlv_fusion(sm)
+  assert serv.traffic_state == 1 and not serv.tlv_release_latched
+
+
+@pytest.mark.parametrize("pedal", ["gasPressed", "brakePressed"])
+def test_driver_input_blocks_fast_go(monkeypatch, pedal):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = _armed(_fast_serv(), clock)
+  sm = _fast_sm(_released())
+  setattr(sm["carState"], pedal, True)
+  serv._update_tlv_fusion(sm)
+  assert serv.traffic_state == 1 and not serv.tlv_release_latched
+  assert serv.tlv_fast_go_count == 0
+
+
+@pytest.mark.parametrize("other", [0, 1, 3, 4, 6])
+def test_lead_or_noncruise_transition_is_not_a_model_start(other):
+  serv = make_serv()
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=5))
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=other))
+
+
+def test_invalid_plan_breaks_continuity():
+  serv = make_serv()
+  assert not serv._tlv_model_start_cue(SimpleNamespace())
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=5))
+  sm = sm_with_cue(ts=2, xstate=5)
+  sm.valid["longitudinalPlan"] = False
+  assert not serv._tlv_model_start_cue(sm)
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=2))
+
+
+def test_event_uses_original_message_time_and_red_revokes_it(monkeypatch):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = make_serv()
+  sm = sm_with_cue(ts=0, green_event=True)
+  sm.logMonoTime["onroadEvents"] -= 250_000_000
+  assert serv._tlv_model_start_cue(sm)
+  clock[0] += 0.06
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=0))
+  assert serv._tlv_model_start_cue(sm_with_cue(ts=0, green_event=True))
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=1))
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=0))
+
+
+def test_aged_vote_keeps_existing_release_but_cannot_refresh_a_go(monkeypatch):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = _armed(_fast_serv(), clock)
+  _fast_publish(serv, clock, _released())
+  until = serv.tlv_hold_until
+  stale = _released()
+  stale.relevantVoteAgeMs = 420
+  _fast_publish(serv, clock, stale, dt=0.4)
+  assert serv.tlv_release_latched and serv.tlv_hold_until == until
+  assert serv.tlv_fast_go_count == 1 and serv.traffic_state == 2

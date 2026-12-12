@@ -21,6 +21,7 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.tlv.tlvd import LEFT_INTENT_ATCTYPES
+from openpilot.selfdrive.carrot.tlv.tracker import GREEN_RELEASE_PROB, GREEN_VOTE_MAX_AGE_S, LEFT_RELEASE_CLASSES
 
 try:
   from openpilot.common.swaglog import cloudlog
@@ -100,8 +101,9 @@ TLV_FRAME_H = 1208.0
 # the model is asking to start; without a cue the hold + off_timeout stay as
 # they are, because the 5 camera-verified model starts on a real red (see the
 # W150 commit body) are exactly what that hold protects against.
-TLV_CUE_ACTIVE_S = 0.3   # trafficSignGreen has no duration
+TLV_CUE_ACTIVE_S = GREEN_VOTE_MAX_AGE_S   # trafficSignGreen has no duration
 TLV_XSTOPPED = 5         # carrot_functions.XState.e2eStopped
+TLV_XCRUISE = 2          # carrot_functions.XState.e2eCruise
 # carrotTlv State ordinals -> the color strings traffic_light() already uses.
 # Korean left phases depend on turn intent: a left arrow means "Left turn"
 # only when the driver/navi intends to go left; otherwise the same lamp is the
@@ -659,7 +661,7 @@ class CarrotServ:
     # W150(a): lift the held src-1 red at once, but ONLY while the model is
     # asking to start. Without a cue nothing is cleared and the red below is
     # accepted exactly as before.
-    if released_flag and self._tlv_model_start_cue(sm):
+    if released_flag and self._tlv_release_ready(sm, msg, now) and self._tlv_model_start_cue(sm):
       keep_latch = self.tlv_release_latched and track_id == self.tlv_release_track_id
       was_fast_go = keep_latch and (self.traffic_state, self.traffic_state_src) == (2, 1)
       self._clear_tlv_red()
@@ -807,6 +809,26 @@ class CarrotServ:
       return False
 
 
+  @staticmethod
+  def _tlv_fresh_source(sm, service: str, now: float, age_s: float = 0.0) -> bool:
+    """Account for both vote age at publication and delivery delay."""
+    if not (getattr(sm, "seen", {}).get(service) and getattr(sm, "alive", {}).get(service)
+            and getattr(sm, "valid", {}).get(service)):
+      return False
+    sent = getattr(sm, "logMonoTime", {}).get(service, 0)
+    delay = now - sent / 1e9
+    return sent > 0 and delay >= 0 and 0 <= age_s <= TLV_CUE_ACTIVE_S - delay
+
+  def _tlv_release_ready(self, sm, msg, now: float) -> bool:
+    # The sticky flag prevents re-braking after a release. It cannot by
+    # itself initiate a release when a model cue arrives much later.
+    if not self._tlv_fresh_source(sm, 'carState', now) or sm['carState'].gasPressed or sm['carState'].brakePressed:
+      return False
+    allowed = LEFT_RELEASE_CLASSES if self._tlv_left_intent(sm) else TLV_FAST_GO_VOTE_CLASSES
+    return (int(msg.relevantVoteCls) in allowed
+            and GREEN_RELEASE_PROB <= float(msg.relevantVoteProb) <= 1.0
+            and self._tlv_fresh_source(sm, 'carrotTlv', now, msg.relevantVoteAgeMs * 0.001))
+
   def _tlv_model_start_cue(self, sm) -> bool:
     """True while the model is asking to start.
 
@@ -815,44 +837,35 @@ class CarrotServ:
     the planner saw):
       - longitudinalPlan.trafficState == 2 (the model start colour), or
       - an onroadEvents trafficSignGreen within TLV_CUE_ACTIVE_S, or
-      - an xState edge out of e2eStopped within TLV_CUE_ACTIVE_S.
+      - an xState edge from e2eStopped to e2eCruise within TLV_CUE_ACTIVE_S.
 
     The xState cue is an EDGE, not a level: xState stays non-stopped for
     minutes once the car moves, which would leave the gate permanently open.
     """
     now = time.monotonic()
-    seen = getattr(sm, "seen", {}) or {}
-    alive = getattr(sm, "alive", {}) or {}
-    valid = getattr(sm, "valid", {}) or {}
     updated = getattr(sm, "updated", {}) or {}
-    try:
-      if (seen.get('longitudinalPlan', False) and alive.get('longitudinalPlan', False)
-          and valid.get('longitudinalPlan', False)):
-        ts = sm['longitudinalPlan'].trafficState
-        if int(ts.raw if hasattr(ts, "raw") else ts) == 2:
-          return True
-    except Exception:
-      pass
+    if not self._tlv_fresh_source(sm, 'longitudinalPlan', now):
+      self.tlv_last_stopped = None
+      self.tlv_xstate_left_at = self.tlv_green_event_at = -1e9
+      return False
+    plan = sm['longitudinalPlan']
+    ts = plan.trafficState
+    traffic = int(ts.raw if hasattr(ts, "raw") else ts)
     if updated.get('longitudinalPlan', False):
-      try:
-        xs = sm['longitudinalPlan'].xState
-        stopped = int(xs.raw if hasattr(xs, "raw") else xs) == TLV_XSTOPPED
-        if self.tlv_last_stopped is True and not stopped:
-          self.tlv_xstate_left_at = now
-        self.tlv_last_stopped = stopped
-      except Exception:
-        pass
-    if getattr(self, "tlv_xstate_left_at", -1e9) >= now - TLV_CUE_ACTIVE_S:
-      return True
-    if updated.get('onroadEvents', False) and seen.get('onroadEvents', False):
-      try:
-        for e in sm['onroadEvents'].events:
-          if "trafficSignGreen" in str(e.name):
-            self.tlv_green_event_at = now
-            break
-      except Exception:
-        pass
-    return getattr(self, "tlv_green_event_at", -1e9) >= now - TLV_CUE_ACTIVE_S
+      xs = plan.xState
+      state = int(xs.raw if hasattr(xs, "raw") else xs)
+      if self.tlv_last_stopped is True and state == TLV_XCRUISE:
+        self.tlv_xstate_left_at = sm.logMonoTime['longitudinalPlan'] / 1e9
+      self.tlv_last_stopped = state == TLV_XSTOPPED
+    if traffic not in (0, 2):
+      self.tlv_xstate_left_at = self.tlv_green_event_at = -1e9
+      return False
+    # log.Event.onroadEvents is a List(OnroadEvent), with no .events field.
+    if updated.get('onroadEvents') and self._tlv_fresh_source(sm, 'onroadEvents', now):
+      if any(str(e.name) == 'trafficSignGreen' for e in sm['onroadEvents']):
+        self.tlv_green_event_at = sm.logMonoTime['onroadEvents'] / 1e9
+    return (traffic == 2 or now - TLV_CUE_ACTIVE_S <= self.tlv_xstate_left_at <= now
+            or now - TLV_CUE_ACTIVE_S <= self.tlv_green_event_at <= now)
 
   def _clear_tlv_red(self) -> None:
     """W150: drop a released src-1 red now instead of waiting TLV_HOLD_S."""
@@ -870,10 +883,7 @@ class CarrotServ:
       return False
     if self._tlv_left_intent(sm):
       return False
-    try:
-      return float(sm['carState'].vEgo) < TLV_FAST_GO_MAX_MPS
-    except Exception:
-      return False
+    return abs(float(sm['carState'].vEgo)) < TLV_FAST_GO_MAX_MPS
 
   def _release_unlatch(self) -> None:
     """W150: end a cue-gated release; the red is accepted again as today."""

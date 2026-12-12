@@ -95,3 +95,55 @@ def test_conflicting_colour_ends_sticky_release(cls):
 def test_track_cannot_initiate_release_from_an_old_run():
   _, out = _release_pipe(100.0, green_run(98.0))
   assert not out.released
+  # Inside the 1.6 s window, but no fresh green at the decision point.
+  _, out = _release_pipe(100.0, green_run(99.65))
+  assert not out.released
+
+
+@pytest.mark.parametrize("bad_time", [99.85, 99.84, 100.1, float("nan"), float("inf")])
+def test_release_needs_four_distinct_ordered_observations(bad_time):
+  votes = green_run(100.0)
+  votes[-1] = (bad_time, GREEN, 0.9)
+  _, out = _release_pipe(100.0, votes)
+  assert not out.released
+
+
+@pytest.mark.parametrize("bad_prob", [1.01, float("inf"), float("nan")])
+def test_bad_probability_cannot_lift_the_hold(bad_prob):
+  votes = green_run(100.0)
+  votes[1] = (votes[1][0], GREEN, bad_prob)
+  _, out = _release_pipe(100.0, votes)
+  assert not out.released
+
+
+def test_short_interruption_requires_four_new_greens_without_forgetting_red():
+  pipe, out = _release_pipe(100.0, green_run(100.0), red_time=99.0)
+  assert out.released
+  tr = pipe.tracker.tracks[0]
+  pipe.interrupt_release(100.01)
+  assert not _step(pipe, 100.02).released
+  assert tr.red_confirmed_s == 99.0
+  # Mix pre- and post-pause votes across the normal green confirmation span.
+  for i in range(1, 5):
+    now = 100.0 + i * 0.08
+    tr.votes.append((now, GREEN, 0.9))
+    pipe._update_release(tr, now, False)
+    assert pipe.last_released == (i == 4)
+
+
+def test_normal_green_must_come_from_the_current_track_and_after_resume():
+  pipe, _ = _release_pipe(100.0, green_run(100.0), red_time=99.0)
+  tr = pipe.tracker.tracks[0]
+  pipe.interrupt_release(100.01)
+  for i in range(1, 5):
+    now = 100.0 + i * 0.22
+    tr.votes.append((now, GREEN, 0.9))
+    out = _step(pipe, now)
+    assert out.state == (SignalState.green if i == 4 else SignalState.red)
+    assert pipe.confirmed_go_track_id == (tr.track_id if i == 4 else -1)
+  other = track_with_votes([], track_id=2)
+  other.red_confirmed_s = 99.
+  pipe.tracker.tracks = [other]
+  out = _step(pipe, 101.0)
+  assert out.state == SignalState.green and out.track_id == 2
+  assert pipe.confirmed_go_track_id == -1

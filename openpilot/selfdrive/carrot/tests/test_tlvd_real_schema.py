@@ -244,6 +244,39 @@ def test_repeated_publish_rechecks_history_intent_and_suspension(monkeypatch):
   assert sent == [True, False, False, False, False]
 
 
+def test_go_after_red_requires_this_lamps_recent_green(monkeypatch):
+  now = 200.
+  runner = build_runner()
+  runner.sm = real_services(now)
+  sent = []
+
+  class FakePub:
+    def send(self, service, msg):
+      sent.append(bool(msg.carrotTlv.goAfterRed))
+
+  runner.pub = FakePub()
+  p = runner.pipeline
+  p.classifier = backends.StubClassifier(cls=2, prob=.9)
+  tr = tracker.Track(track_id=8, first_frame=0, last_frame=0, cls=2, score=.95,
+                     box=(950., 260., 974., 270.), view="far", focal_px=2648.)
+  tr.red_confirmed_s = 190.
+  p.tracker.tracks = [tr]
+  p.last_track_id = p.confirmed_go_track_id = tr.track_id
+  p.last_state = tracker.SignalState.greenLeft
+  tr.votes.append((now, tracker.LampClass.GREEN_LEFT, .9))
+  monkeypatch.setattr(tlvd.time, "monotonic", lambda: now)
+  runner._publish("running", "")
+  p.confirmed_go_track_id = 7
+  runner._publish("running", "")
+  p.confirmed_go_track_id = tr.track_id
+  runner._publish("suspended", "cpu_contention")
+  now += 0.31
+  runner._publish("running", "")
+  tr.votes.append((now, tracker.LampClass.RED, .98))
+  runner._publish("running", "")
+  assert sent == [True, False, False, False, False]
+
+
 def test_publish_populates_fused_relevant_range_and_carrot_man_schema():
   now = time.monotonic()
   runner = build_runner()

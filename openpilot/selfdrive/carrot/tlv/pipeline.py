@@ -219,6 +219,8 @@ class FramePipeline:
     self.release_track_id = -1
     self.release_run_start = 0.0
     self.release_left_intent = False
+    self._release_after = -math.inf
+    self.confirmed_go_track_id = -1
     # W139c: monotonic time of the last confirmed red-family relevant track, and
     # cumulative frames a confirmed red was sustained by a red vote on the new
     # relevant track (telemetry), and the relevant track's detector support.
@@ -270,6 +272,8 @@ class FramePipeline:
     self.release_track_id = -1
     self.release_run_start = 0.0
     self.release_left_intent = False
+    self._release_after = -math.inf
+    self.confirmed_go_track_id = -1
     self._last_red_confirm_s = None
     self.last_relevant_det_support = 0
     self._verified_ids.clear()
@@ -710,10 +714,17 @@ class FramePipeline:
     # track itself here, including pending/revoked re-identification credit.
     green_confirmed = lamp_state in (tracker.SignalState.green, tracker.SignalState.greenLeft,
                                      tracker.SignalState.left)
+    if (green_confirmed and confirmed_relevant is not None and self.classifier is not None
+        and not self._go_votes_since_resume(confirmed_relevant[0], lamp_state, now)):
+      green_confirmed, lamp_state, machine_conf = False, None, 0.0
     machine_red = self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft)
     release_track = relevant[0] if relevant is not None and machine_red and not green_confirmed else None
     self._update_release(release_track, now, left_intent)
     state, conf = self.machine.update(now, lamp_state, machine_conf)
+    # A held machine colour can outlive the lamp that supplied it. A new
+    # candidate with red history still has to confirm its own green.
+    self.confirmed_go_track_id = (confirmed_relevant[0].track_id
+                                  if green_confirmed and state == lamp_state and confirmed_relevant is not None else -1)
 
     if detect:
       self.last_dets = dets
@@ -734,6 +745,19 @@ class FramePipeline:
       gated=self.last_gated,
     )
 
+  def interrupt_release(self, now: float) -> None:
+    """Keep the red history, but require a new run before either start path."""
+    self._release_after = now
+    self.confirmed_go_track_id = -1
+    self._update_release(None, now, False)
+
+  def _go_votes_since_resume(self, track: tracker.Track, state: tracker.SignalState, now: float) -> bool:
+    if self._release_after <= now - tracker.GREEN_CONFIRM_WINDOW_S:
+      return True
+    group = (tracker.LampClass.LEFT,) if state == tracker.SignalState.left else tracker.GREEN_FAMILY
+    times = [t for t, cls, _ in track.votes if self._release_after < t <= now and cls in group]
+    return len(times) >= tracker.GREEN_CONFIRM_VOTES and times[-1] - times[0] >= tracker.GREEN_CONFIRM_MIN_SPAN_S
+
   def _update_release(self, track: tracker.Track | None, now: float, left_intent: bool) -> None:
     allowed = tracker.LEFT_RELEASE_CLASSES if left_intent else tracker.GREEN_FAMILY
     if track is not None and self.tracker.go_after_red(track.track_id, now):
@@ -741,7 +765,8 @@ class FramePipeline:
           and not track.release_conflict_since(self.release_run_start, allowed)):
         return
       start = track.release_run_start(allowed)
-      if start is not None and now - tracker.GREEN_CONFIRM_WINDOW_S < start <= now:
+      if (start is not None and max(now - tracker.GREEN_CONFIRM_WINDOW_S, self._release_after) < start
+          and 0 <= now - track.votes[-1][0] <= tracker.GREEN_VOTE_MAX_AGE_S):
         self.last_released = True
         self.release_track_id = track.track_id
         self.release_run_start = start
