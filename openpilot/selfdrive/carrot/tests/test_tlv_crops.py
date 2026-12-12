@@ -151,6 +151,32 @@ def test_frame_preprocessor_output_does_not_alias_frame_data():
   assert np.array_equal(out, pre.model_input_from_frame(buf, W, H, stride, uv_offset, geom))
 
 
+@pytest.mark.parametrize("geometry", [crops.far_geometry, crops.near_geometry])
+def test_partial_lamp_conversion_matches_full_frame_across_capture_and_recording(geometry):
+  original, stride, offset = _synthetic_frame(stride_pad=64)
+  geom = geometry(600.0, W, H, 2648.0)
+  pre = crops.FramePreprocessor()
+  partial, full = crops.LampCropBuffer(), crops.LampCropBuffer()
+  # Interior, lower and upper edges, outside the view and an overlapping box.
+  boxes = [crops.map_model_box_to_full(box, geom) for box in (
+    (60, 91.4, 115, 110.3), (620, 305, 650, 330), (-9, -8, 42, 4),
+    (5, -32, 44, -20), (65, 95, 109, 109))]
+  for frame in (original, bytes(len(original))):
+    buf = bytearray(frame)
+    expected = _allocating_reference(buf, stride, offset, geom)
+    pre.capture_nv12(buf, W, H, stride, offset, geom)
+    buf[:] = b'\xff' * len(buf)  # camera buffer is already free to change
+    assert pre._rgb_rows is None
+    partial.build(pre, geom, boxes[:1])
+    lo, hi = pre._rgb_rows
+    assert 0 < lo < hi < crops.MODEL_H and lo % 2 == hi % 2 == 0
+    got, count = partial.build(pre, geom, boxes)
+    ref, _ = full.build(expected, geom, boxes)
+    assert count == 4 and partial.filled_indices == [0, 1, 2, 4]
+    assert np.array_equal(got, ref)
+    assert np.array_equal(pre.model_input, expected)
+
+
 def test_frame_preprocessor_rejects_mismatched_geometry():
   pre = crops.FramePreprocessor()
   geom = crops.ViewGeometry(view="far", x0=0, y0=0, w=64, h=32, scale=1, focal_px=100.0)

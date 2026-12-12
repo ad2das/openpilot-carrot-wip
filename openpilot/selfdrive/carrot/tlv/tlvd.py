@@ -450,7 +450,12 @@ class TlvRunner:
     # (msgq/visionipc/visionipc_client.cc:108) that camerad can reuse as soon as
     # we recv again (msgq/visionipc/visionipc_pyx.pyx:153), so it must never be
     # held across the model call.
-    self.pipeline.prepare(data, width, height, frame.stride, frame.uv_offset, geom)
+    if detect:
+      self.pipeline.prepare(data, width, height, frame.stride, frame.uv_offset, geom)
+    else:
+      # A classify-only frame needs RGB only for verified lamp rows, unless
+      # the recorder accepts it. Copy both NV12 planes while they are valid.
+      self.pipeline.preprocess.capture_nv12(data, width, height, frame.stride, frame.uv_offset, geom)
     # W134 Addendum A: copy the full-resolution luma for NCC template
     # re-localisation before the buffer is dropped (same lifetime rule).
     try:
@@ -482,7 +487,7 @@ class TlvRunner:
       frame_id = int(self.pipeline.frame_idx)
 
     self.recorder.offer(
-      self.pipeline.preprocess.model_input,
+      self.pipeline.preprocess,
       now=time.monotonic(),
       frame_id=frame_id,
       view=out.view,
@@ -501,6 +506,8 @@ class TlvRunner:
       dets=out.dets,
       gated=out.gated,
       tracks=self.pipeline.tracker.tracks,
+      red_vote_boxes=self.pipeline.red_vote_boxes,
+      onset_strict=self.pipeline.red_vote_onset_strict,
       relevant_track_id=int(out.track_id),
       state=int(out.state),
       state_conf=float(out.state_conf),
@@ -743,9 +750,14 @@ class TlvRunner:
     # sustain frames, for the fast-road phantom gate downstream.
     out.relevantDetSupport = int(min(255, max(0, self.pipeline.last_relevant_det_support)))
     out.redSustain = int(self.pipeline.red_sustain_total)
-    # W150: this publish carries a fresh release of a held red. getattr keeps
-    # the many publish-level fakes (SimpleNamespace pipelines) working.
-    out.relevantReleased = bool(getattr(self.pipeline, "last_released", False))
+    # A publish can repeat an earlier inference across a turn-intent change
+    # or the end of the track's red-history window.
+    out.relevantReleased = bool(
+      status == STATUS_RUNNING and getattr(self.pipeline, "last_released", False)
+      and self.pipeline.last_track_id == self.pipeline.release_track_id
+      and self.pipeline.release_left_intent == self._left_intent()
+      and self.pipeline.tracker.go_after_red(self.pipeline.last_track_id, now)
+    )
     # W143 vote telemetry: the relevant track's latest lamp vote at publish.
     vote_cls, vote_prob, vote_age_ms = -1, 0.0, 0
     if self.pipeline.last_track_id >= 0:
@@ -778,6 +790,9 @@ class TlvRunner:
       self._suspend_since = None
       self._suspend_reset_done = False
       return False
+    # A short suspension may retain tracks. Re-evaluate the release on a
+    # new inference before it can be published again.
+    self.pipeline.last_released = False
     if status == "error":
       self._suspend_since = None
       if not getattr(self, "_suspend_reset_done", False):

@@ -37,6 +37,20 @@ def test_baseline_arms_after_min_samples_and_span():
   assert wd.inferring and wd.status == STATUS_RUNNING
 
 
+def test_running_baseline_frozen_then_recomputed_after_suspend():
+  wd, t = armed_watchdog()
+  initial = wd._running_baseline
+  assert initial == pytest.approx((BASE_FD, BASE_EXEC, 0.0))
+  t = feed(wd, t, 2.0, frame_drop=BASE_FD, exec_time=BASE_EXEC * 1.05)
+  assert wd._running_baseline is initial
+  assert not wd.update(t + DT, thermal=1)
+  assert wd.reason == "thermal(1)" and wd._running_baseline is None
+  t = feed(wd, t + DT, 31.0, frame_drop=BASE_FD, exec_time=BASE_EXEC * 1.5, thermal=0)
+  assert wd.inferring and wd._running_baseline == pytest.approx((BASE_FD, BASE_EXEC * 1.5, 0.0))
+  feed(wd, t, 2.0, exec_time=BASE_EXEC * 1.7)
+  assert not wd.inferring and wd.reason == "model_exec_time"
+
+
 def test_frame_drop_suspends_and_30s_clean_resumes():
   wd, t = armed_watchdog()
   t = feed(wd, t, 4.0, frame_drop=1.5, exec_time=BASE_EXEC, thermal=0)

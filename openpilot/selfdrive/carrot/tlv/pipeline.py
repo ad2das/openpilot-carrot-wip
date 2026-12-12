@@ -172,7 +172,7 @@ class FrameOutput:
   infer_ms: float
   proc_ms: float
   red_likely: bool = False
-  # W150: this frame released a held red (state machine went red -> none).
+  # W150: the release flag leaves the held machine colour unchanged.
   released: bool = False
   # Flat-road tail-light gate: detections dropped this frame (below the
   # horizon + margin while calibrated), full-frame boxes like dets.
@@ -211,9 +211,9 @@ class FramePipeline:
     self.last_released = False
     # W150b: sticky release state -- the track it applies to and the first
     # vote of the run that released it.
-    self.release_sticky = False
     self.release_track_id = -1
     self.release_run_start = 0.0
+    self.release_left_intent = False
     # W139c: monotonic time of the last confirmed red-family relevant track, and
     # cumulative frames a confirmed red was sustained by a red vote on the new
     # relevant track (telemetry), and the relevant track's detector support.
@@ -241,6 +241,9 @@ class FramePipeline:
     self._standstill_s = 0.0
     self._stale_box_ids: set[int] = set()
     self.standstill_box_votes = 0
+    # Only current, verified red votes are eligible for the recorder audit.
+    self.red_vote_boxes: dict[int, tuple[float, float, float, float]] = {}
+    self.red_vote_onset_strict = False
 
   def reset(self) -> None:
     """Clear stale tracks and signal-state outputs after camera loss or suspension."""
@@ -256,13 +259,14 @@ class FramePipeline:
     self.last_red_likely = False
     self._last_red_pub_s = None
     self.last_released = False
-    self.release_sticky = False
     self.release_track_id = -1
     self.release_run_start = 0.0
+    self.release_left_intent = False
     self._last_red_confirm_s = None
     self.last_relevant_det_support = 0
     self._verified_ids.clear()
     self._stale_box_ids.clear()
+    self.red_vote_boxes.clear()
     self._standstill_since = None
     self._standstill_s = 0.0
 
@@ -465,6 +469,7 @@ class FramePipeline:
     gets no crop and no vote, so a lamp colour is never read from a box whose
     position was not confirmed this frame.
     """
+    self.red_vote_boxes.clear()
     classifier = self.classifier
     if classifier is None or not self.tracker.tracks:
       return
@@ -472,7 +477,7 @@ class FramePipeline:
     if not ordered:
       return
     boxes = [self._predicted_box(t) for t in ordered]
-    batch, count = self.lamp_crops.build(self.preprocess.model_input, geom, boxes)
+    batch, count = self.lamp_crops.build(self.preprocess, geom, boxes)
     if count == 0:
       return
     logits = classifier.classify(batch)
@@ -498,6 +503,8 @@ class FramePipeline:
         if cls not in tracker.GREEN_RELEASE_CLASSES or prob < STANDSTILL_BOX_VOTE_PROB:
           continue
         self.standstill_box_votes += 1
+      if cls in tracker.RED_FAMILY:
+        self.red_vote_boxes[track.track_id] = boxes[track_idx]
       votes.append((track.track_id, cls, prob))
     self.tracker.record_votes(now, votes)
 
@@ -574,6 +581,7 @@ class FramePipeline:
     # W175: onset-strict red only for a NEW red (machine not red, no red-family
     # publish in the last tracker.ONSET_GATE_S).
     onset_strict = tracker.onset_strict_active(self.machine.state, self._last_red_pub_s, now)
+    self.red_vote_onset_strict = onset_strict
     confirmed_relevant = tracker.select_relevant_tiered(
       self._confirmed(now, onset_strict), self.frame_idx, near_candidates=live,
       image_width=image_width,
@@ -625,30 +633,14 @@ class FramePipeline:
     # out of the deque breaks the GREEN_RELEASE_VOTES-vote run, which used to
     # drop the flag while the machine was still red -- carrotServ then unlatched
     # and the red came back (a start-then-brake jerk). Once a run has been
-    # released it holds until a red-family vote arrives on the same track, the
-    # track changes, the machine leaves red, or a green is confirmed.
+    # released it holds while the movement and red history remain valid.
+    # The published goAfterRed bit only exists on confirmed green. Check the
+    # track itself here, including pending/revoked re-identification credit.
     green_confirmed = lamp_state in (tracker.SignalState.green, tracker.SignalState.greenLeft,
                                      tracker.SignalState.left)
     machine_red = self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft)
-    run_start = relevant[0].release_run_start() if relevant is not None else None
-    if run_start is not None and machine_red and not green_confirmed:
-      if (not getattr(self, "release_sticky", False)
-          or self.release_track_id != relevant[0].track_id):
-        self.release_track_id = relevant[0].track_id
-        self.release_run_start = run_start
-      self.release_sticky = True
-    sticky_ok = bool(
-      getattr(self, "release_sticky", False)
-      and relevant is not None
-      and relevant[0].track_id == self.release_track_id
-      and machine_red
-      and not green_confirmed
-      and not relevant[0].red_vote_since(self.release_run_start))
-    if not sticky_ok:
-      self.release_sticky = False
-      self.release_track_id = -1
-      self.release_run_start = 0.0
-    self.last_released = sticky_ok
+    release_track = relevant[0] if relevant is not None and machine_red and not green_confirmed else None
+    self._update_release(release_track, now, left_intent)
     state, conf = self.machine.update(now, lamp_state, machine_conf)
 
     if detect:
@@ -669,6 +661,23 @@ class FramePipeline:
       released=self.last_released,
       gated=self.last_gated,
     )
+
+  def _update_release(self, track: tracker.Track | None, now: float, left_intent: bool) -> None:
+    allowed = tracker.LEFT_RELEASE_CLASSES if left_intent else tracker.GREEN_FAMILY
+    if track is not None and self.tracker.go_after_red(track.track_id, now):
+      if (self.last_released and self.release_track_id == track.track_id and self.release_left_intent == left_intent
+          and not track.release_conflict_since(self.release_run_start, allowed)):
+        return
+      start = track.release_run_start(allowed)
+      if start is not None and now - tracker.GREEN_CONFIRM_WINDOW_S < start <= now:
+        self.last_released = True
+        self.release_track_id = track.track_id
+        self.release_run_start = start
+        self.release_left_intent = left_intent
+        return
+    self.last_released = False
+    self.release_track_id = -1
+    self.release_run_start = 0.0
 
   def process(self, data, width: int, height: int, stride: int, uv_offset: int, geom: crops.ViewGeometry, **infer_kwargs) -> FrameOutput:
     """prepare() + infer() convenience (tests/soak); tlvd splits them."""

@@ -42,6 +42,9 @@ from datetime import datetime, timedelta
 
 import numpy as np
 
+from openpilot.selfdrive.carrot.tlv.crops import FramePreprocessor
+from openpilot.selfdrive.carrot.tlv.signs import SignAudit
+
 try:
   import cv2
   cv2.setNumThreads(1)
@@ -138,6 +141,7 @@ class TlvRecorder:
     self._last_background = -float("inf")
     self._transition_times: deque[float] = deque(maxlen=TRANSITION_MAX)
     self._next_seq = 0
+    self._sign_audit = SignAudit()
 
     self.saved = 0
     self.dropped_full = 0
@@ -161,7 +165,7 @@ class TlvRecorder:
             horizon_y: float, calib_rpy, v_ego, a_ego, yaw_rate, steering_angle_deg,
             left_blinker, right_blinker, dets, tracks, relevant_track_id: int,
             state: int, state_conf: float, red_likely: bool,
-            gated=(), wall_time_iso: str | None = None) -> bool:
+            gated=(), wall_time_iso: str | None = None, red_vote_boxes=None, onset_strict: bool = False) -> bool:
     """Queue one view crop if the sampling policy allows it. Never raises."""
     slot: int | None = None
     try:
@@ -169,6 +173,12 @@ class TlvRecorder:
       self._prev_state = int(state)
       if not self.active or self._paused is not None:
         return False
+
+      # Audit fresh votes before sampling. A track may change before the
+      # next JPEG, so each observation carries its own timestamp and ID.
+      if red_vote_boxes:
+        rgb = model_input if isinstance(model_input, FramePreprocessor) else model_input[0].transpose(1, 2, 0)
+        self._sign_audit.observe(rgb, _geom_dict(geom), tracks, red_vote_boxes, onset_strict)
 
       light = bool(dets) or bool(tracks) or bool(red_likely) or int(state) != 0
       speed = float(v_ego) if v_ego is not None else 0.0
@@ -190,7 +200,9 @@ class TlvRecorder:
         self.dropped_full += 1
         return False
 
-      plane = model_input[0]
+      # Resolve a partial classify-only frame only after admission. The
+      # background writer must never hold the reusable camera workspace.
+      plane = (model_input.model_input if isinstance(model_input, FramePreprocessor) else model_input)[0]
       dest = self._slots[slot]
       np.copyto(dest[:, :, 0], plane[0])
       np.copyto(dest[:, :, 1], plane[1])
@@ -234,12 +246,15 @@ class TlvRecorder:
         "red_likely": bool(red_likely),
         "reason": reason,
       }
+      if self._sign_audit.pending:
+        meta["sign_audit"] = list(self._sign_audit.pending)
       try:
         self._queue.put_nowait((slot, meta))
       except queue.Full:
         self._busy[slot] = False
         self.dropped_full += 1
         return False
+      self._sign_audit.pending.clear()
       if reason == "transition":
         self._transition_times.append(float(now))
       if reason == "background":

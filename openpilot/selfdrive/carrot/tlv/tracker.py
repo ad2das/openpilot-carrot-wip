@@ -80,6 +80,7 @@ ONSET_GATE_S = 2.0
 GREEN_RELEASE_VOTES = 4
 GREEN_RELEASE_PROB = 0.75
 GREEN_RELEASE_CLASSES = (LampClass.GREEN, LampClass.GREEN_LEFT, LampClass.LEFT)
+LEFT_RELEASE_CLASSES = (LampClass.GREEN_LEFT, LampClass.LEFT)
 # W143: green/go confirmation is vote-based in a longer window. Field classify
 # cadence on route 450 is clsHz 2.6-3.2 (budget-limited), so the old 6-in-1.2 s
 # rule was nearly unreachable and the launch green arrived ~3.5 s late. 4 votes
@@ -424,33 +425,23 @@ class Track:
     still has to pass the W143 confirm before it can start anything, and
     without a model cue the red keeps its normal off_timeout.
     """
-    votes = list(self.votes)
-    if len(votes) < GREEN_RELEASE_VOTES:
-      return False
-    run = votes[-GREEN_RELEASE_VOTES:]
-    run_start = run[0][0]
-    if any(cls not in GREEN_RELEASE_CLASSES or prob < GREEN_RELEASE_PROB
-           for _t, cls, prob in run):
-      return False
-    return not any(cls in RED_FAMILY and t > run_start for t, cls, _p in votes)
+    return self.release_run_start(GREEN_RELEASE_CLASSES) is not None
 
-  def release_run_start(self) -> float | None:
-    """W150b: timestamp of the first vote of the current release run, or None
-    when the newest GREEN_RELEASE_VOTES votes do not form one."""
+  def release_run_start(self, allowed: tuple[LampClass, ...]) -> float | None:
+    """First vote of a complete run for the requested movement, if present."""
     votes = list(self.votes)
     if len(votes) < GREEN_RELEASE_VOTES:
       return None
     run = votes[-GREEN_RELEASE_VOTES:]
-    if any(cls not in GREEN_RELEASE_CLASSES or prob < GREEN_RELEASE_PROB
-           for _t, cls, prob in run):
+    if not all(cls in allowed and prob >= GREEN_RELEASE_PROB for _t, cls, prob in run):
       return None
     if any(cls in RED_FAMILY and t > run[0][0] for t, cls, _p in votes):
       return None
     return run[0][0]
 
-  def red_vote_since(self, t: float) -> bool:
-    """W150b: a red-family vote newer than `t` is on this track."""
-    return any(cls in RED_FAMILY and vt > t for vt, cls, _p in self.votes)
+  def release_conflict_since(self, t: float, allowed: tuple[LampClass, ...]) -> bool:
+    """An unlit lamp or weak compatible vote may bridge a gap. A conflicting colour ends it."""
+    return any(vt > t and cls != LampClass.OFF and cls not in allowed for vt, cls, _p in self.votes)
 
 
 def _most_common(values: list[int]) -> int:

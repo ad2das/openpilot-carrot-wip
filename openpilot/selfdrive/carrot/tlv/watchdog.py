@@ -58,6 +58,8 @@ class SuspendWatchdog:
     self._fd_base: deque[float] = deque(maxlen=self._window)
     self._exec_base: deque[float] = deque(maxlen=self._window)
     self._lag_base: deque[float] = deque(maxlen=self._window)
+    # Only the live windows change while inference is running.
+    self._running_baseline: tuple[float, float, float] | None = None
 
     self._first_sample_t: float | None = None
     self._last_sample_t: float | None = None
@@ -140,6 +142,7 @@ class SuspendWatchdog:
     return (self._last_sample_t - self._first_sample_t) >= self.baseline_min_s
 
   def _arm(self, now: float) -> None:
+    self._running_baseline = self._drop_mean(), self._p95(self._exec_base), self._p99(self._lag_base)
     self._last_resume_t = float(now)
     self._inferring = True
     self._status = STATUS_RUNNING
@@ -169,23 +172,30 @@ class SuspendWatchdog:
     self._fd_base.clear()
     self._exec_base.clear()
     self._lag_base.clear()
+    self._running_baseline = None
+
+  def _drop_mean(self) -> float:
+    if not self._fd_base:
+      return 0.0
+    return float(np.mean(np.fromiter(self._fd_base, dtype=np.float64, count=len(self._fd_base))))
 
   def _trigger_reason(self) -> str | None:
     if self._thermal >= self.thermal_suspend:
       return f"thermal({self._thermal})"
+    baseline = self._running_baseline
     if len(self._fd_live) >= 20 and len(self._fd_base) >= 20:
       live = _recent_mean(self._fd_live, 50)
-      base = float(np.mean(np.fromiter(self._fd_base, dtype=np.float64, count=len(self._fd_base))))
+      base = baseline[0] if baseline is not None else self._drop_mean()
       if live > base + self.frame_drop_delta:
         return "model_frame_drop"
     if len(self._exec_live) >= 20 and len(self._exec_base) >= 20:
       live_p95 = _recent_p95(self._exec_live, 150)
-      base_p95 = self._p95(self._exec_base)
+      base_p95 = baseline[1] if baseline is not None else self._p95(self._exec_base)
       if base_p95 > 0.0 and live_p95 > base_p95 * self.exec_p95_ratio:
         return "model_exec_time"
     if len(self._lag_live) >= 20 and len(self._lag_base) >= 20:
       live_p99 = _recent_p99(self._lag_live, 150)
-      base_p99 = self._p99(self._lag_base)
+      base_p99 = baseline[2] if baseline is not None else self._p99(self._lag_base)
       if base_p99 > 0.0 and live_p99 > base_p99 + self.controls_lag_slack_ms:
         return "controls_jitter"
     return None

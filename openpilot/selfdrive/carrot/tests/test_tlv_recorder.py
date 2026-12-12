@@ -53,7 +53,7 @@ def make_track(vote=None) -> tracker.Track:
 
 
 def offer(rec, now, *, v_ego=10.0, state=0, dets=None, tracks=None, red_likely=False,
-          state_conf=0.0, relevant_track_id=-1, model_input=None, gated=(), view="far") -> bool:
+          state_conf=0.0, relevant_track_id=-1, model_input=None, gated=(), view="far", red_vote_boxes=None) -> bool:
   return rec.offer(
     model_input if model_input is not None else make_input(),
     now=now, frame_id=1, view=view, raised=False, geom=GEOM,
@@ -61,7 +61,7 @@ def offer(rec, now, *, v_ego=10.0, state=0, dets=None, tracks=None, red_likely=F
     v_ego=v_ego, a_ego=0.0, yaw_rate=0.0, steering_angle_deg=0.0,
     left_blinker=False, right_blinker=False,
     dets=list(dets or []), tracks=list(tracks or []),
-    relevant_track_id=relevant_track_id, state=state, state_conf=state_conf,
+    relevant_track_id=relevant_track_id, state=state, state_conf=state_conf, red_vote_boxes=red_vote_boxes,
     red_likely=red_likely, gated=list(gated), wall_time_iso="2026-01-01T00:00:00.000+09:00",
   )
 
@@ -96,6 +96,49 @@ def wait_until(predicate, timeout_s: float = 5.0) -> bool:
 # ---------------------------------------------------------------------------
 # sampling policy
 # ---------------------------------------------------------------------------
+
+def test_only_admitted_frames_finish_rgb_conversion(tmp_path):
+  rec = make_recorder(tmp_path)
+  pre = crops.FramePreprocessor()
+  w, h = crops.REFERENCE_WIDTH, crops.REFERENCE_HEIGHT
+  data = bytes([128]) * (w * h * 3 // 2)
+  try:
+    assert offer(rec, 100.0, dets=[make_det()])
+    pre.capture_nv12(data, w, h, w, w * h, GEOM)
+    assert not offer(rec, 100.1, dets=[make_det()], model_input=pre)
+    assert pre._rgb_rows is None
+    assert offer(rec, 100.6, dets=[make_det()], model_input=pre)
+    assert pre._rgb_rows == (0, crops.MODEL_H)
+    assert rec.wait_idle() and rec.stats()["saved"] == 2
+  finally:
+    rec.close()
+
+
+def test_sign_observations_survive_recording_throttle_and_track_switch(tmp_path):
+  rec = make_recorder(tmp_path)
+  data = make_input()
+  data[0, :, 60:70, 100:123] = np.array([150, 40, 30])[:, None, None]
+  data[0, :, 60:70, 123:136] = np.array([20, 130, 50])[:, None, None]
+  track = make_track()
+  box = crops.map_model_box_to_full((100, 60, 136, 70), GEOM)
+  try:
+    assert offer(rec, 100.0, tracks=[track])
+    for t in (100.1, 100.2, 100.3):
+      track.votes.append((t, 0, 0.95))
+      assert not offer(rec, t, tracks=[track], model_input=data, red_vote_boxes={1: box})
+    assert offer(rec, 100.6, state=1, relevant_track_id=2)
+    assert offer(rec, 101.2, state=1, relevant_track_id=2)
+    assert rec.wait_idle()
+    rows = read_index(str(tmp_path))
+    audit = rows[1]["sign_audit"]
+    assert [row["id"] for row in audit] == [1, 1, 1]
+    assert audit[-1]["red"] and not audit[-1]["shadow_red"]
+    assert audit[-1]["likely"] and not audit[-1]["shadow_likely"]
+    assert "sign_audit" not in rows[2]
+    assert track.classifier_confirmed(100.3)[0] == 0
+  finally:
+    rec.close()
+
 
 def test_light_frames_throttled_to_half_second(tmp_path):
   rec = make_recorder(tmp_path)

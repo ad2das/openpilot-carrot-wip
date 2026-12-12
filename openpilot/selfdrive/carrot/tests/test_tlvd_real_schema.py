@@ -189,6 +189,40 @@ def test_set_process_env_scrubs_gpu_env_and_reenables_backend(monkeypatch):
   assert tlvd_launch.SCRUB_ENV_KEYS  # sanity: the exact-key list stays
 
 
+def test_repeated_publish_rechecks_history_intent_and_suspension(monkeypatch):
+  now = 200.0
+  runner = build_runner()
+  runner.sm = real_services(now)
+  sent = []
+
+  class FakePub:
+    def send(self, service, msg):
+      sent.append(bool(msg.carrotTlv.relevantReleased))
+
+  runner.pub = FakePub()
+  tr = tracker.Track(track_id=8, first_frame=0, last_frame=0, cls=0, score=0.95,
+                     box=(950.0, 260.0, 974.0, 270.0), view="far", focal_px=2648.0)
+  tr.red_confirmed_s = 80.0
+  p = runner.pipeline
+  p.tracker.tracks = [tr]
+  p.last_track_id = p.release_track_id = tr.track_id
+  p.last_released = True
+  p.release_left_intent = True
+  monkeypatch.setattr(tlvd.time, "monotonic", lambda: now)
+  runner._publish("running", "")
+  now += 0.01
+  runner._publish("running", "")
+  tr.red_confirmed_s = now - 1.0
+  p.release_left_intent = False
+  runner._publish("running", "")
+  p.release_left_intent = True
+  runner._update_pipeline_for_status("suspended", now)
+  runner._publish("suspended", "thermal(1)")
+  runner._update_pipeline_for_status("running", now + 0.1)
+  runner._publish("running", "")
+  assert sent == [True, False, False, False, False]
+
+
 def test_publish_populates_fused_relevant_range_and_carrot_man_schema():
   now = time.monotonic()
   runner = build_runner()

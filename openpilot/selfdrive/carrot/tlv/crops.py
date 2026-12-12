@@ -183,7 +183,8 @@ class FramePreprocessor:
     h, w = self.model_h, self.model_w
     self.y_crop = np.empty((h, w), dtype=np.uint8)
     self.uv_pairs = np.empty((h // 2, w // 2, 2), dtype=np.uint8)
-    self.model_input = np.empty((1, 3, h, w), dtype=np.uint8)
+    self._rgb = np.empty((1, 3, h, w), dtype=np.uint8)
+    self._rgb_rows: tuple[int, int] | None = None
     self._yf = np.empty((h, w), dtype=np.float32)
     self._uf = np.empty((h, w), dtype=np.float32)
     self._vf = np.empty((h, w), dtype=np.float32)
@@ -200,12 +201,51 @@ class FramePreprocessor:
     The returned array never references `data`, so the caller can release the
     VisionIPC buffer as soon as this returns (RESOURCE_BUDGET.md: VisionIPC).
     """
+    self.capture_nv12(data, width, height, stride, uv_offset, geom)
+    return self.model_input
+
+  def capture_nv12(self, data, width: int, height: int, stride: int, uv_offset: int, geom: ViewGeometry) -> None:
+    """Own the new frame before releasing VisionIPC. Invalidate all RGB rows."""
+    self._rgb_rows = None
     if geom.model_h != self.model_h or geom.model_w != self.model_w:
       raise ValueError(f"geometry {geom.model_w}x{geom.model_h} does not fit workspace {self.model_w}x{self.model_h}")
     y, uv = nv12_planes(data, width, height, stride, uv_offset)
     self._crop_into(y, uv, geom)
-    self._nv12_to_nchw_into()
-    return self.model_input
+
+  @property
+  def model_input(self) -> np.ndarray:
+    """Detector and recorder always get a complete frame."""
+    self._ensure_rows(0, self.model_h)
+    return self._rgb
+
+  def take_lamp_rows(self, ys: np.ndarray, out: np.ndarray) -> None:
+    # The crop builder samples in ascending order. NV12 chroma covers pairs
+    # of rows, so expand the half-open interval to even boundaries.
+    self._ensure_rows(int(ys[0]) & ~1, (int(ys[-1]) + 2) & ~1)
+    np.take(self._rgb[0], ys, axis=1, out=out)
+
+  def rgb_rows(self, start: int, stop: int) -> np.ndarray:
+    """Current HWC rows for a local inspection before the next capture."""
+    if not 0 <= start < stop <= self.model_h:
+      raise ValueError("invalid RGB row interval")
+    self._ensure_rows(start & ~1, (stop + 1) & ~1)
+    return self._rgb[0, :, start:stop].transpose(1, 2, 0)
+
+  def _ensure_rows(self, start: int, stop: int) -> None:
+    # Keep a single continuous band per frame. Subsequent lights, or an
+    # accepted recording, only pay for the missing rows on either side.
+    if self._rgb_rows is None:
+      self._nv12_to_nchw_into(start, stop)
+      self._rgb_rows = start, stop
+      return
+    lo, hi = self._rgb_rows
+    if start < lo:
+      self._nv12_to_nchw_into(start, lo)
+      lo = start
+    if stop > hi:
+      self._nv12_to_nchw_into(hi, stop)
+      hi = stop
+    self._rgb_rows = lo, hi
 
   def _crop_into(self, y: np.ndarray, uv: np.ndarray, geom: ViewGeometry) -> None:
     h, w = geom.h, geom.w
@@ -222,19 +262,21 @@ class FramePreprocessor:
     else:
       np.copyto(self.uv_pairs, uv3[p0y:p0y + ph:2, p0x:p0x + pw:2, :])
 
-  def _nv12_to_nchw_into(self) -> None:
-    yf, uf, vf, cf = self._yf, self._uf, self._vf, self._cf
-    np.copyto(yf, self.y_crop, casting="unsafe")
+  def _nv12_to_nchw_into(self, start: int, stop: int) -> None:
+    rows = slice(start, stop)
+    yf, uf, vf, cf = self._yf[rows], self._uf[rows], self._vf[rows], self._cf[rows]
+    np.copyto(yf, self.y_crop[rows], casting="unsafe")
     yf -= 16.0
     np.maximum(yf, 0.0, out=yf)
     np.multiply(yf, 1.164383, out=cf)
-    for buf, src in ((uf, self.uv_pairs[:, :, 0]), (vf, self.uv_pairs[:, :, 1])):
+    uv = self.uv_pairs[start // 2:stop // 2]
+    for buf, src in ((uf, uv[:, :, 0]), (vf, uv[:, :, 1])):
       np.copyto(buf[0::2, 0::2], src, casting="unsafe")
       np.copyto(buf[0::2, 1::2], src, casting="unsafe")
       np.copyto(buf[1::2, 0::2], src, casting="unsafe")
       np.copyto(buf[1::2, 1::2], src, casting="unsafe")
       buf -= 128.0
-    rf, gf, bf, tf = self._rf, self._gf, self._bf, self._tf
+    rf, gf, bf, tf = self._rf[rows], self._gf[rows], self._bf[rows], self._tf[rows]
     np.multiply(vf, 1.596027, out=rf)
     np.add(rf, cf, out=rf)
     np.multiply(uf, -0.391762, out=gf)
@@ -246,9 +288,9 @@ class FramePreprocessor:
     np.clip(rf, 0.0, 255.0, out=rf)
     np.clip(gf, 0.0, 255.0, out=gf)
     np.clip(bf, 0.0, 255.0, out=bf)
-    np.copyto(self.model_input[0, 0], rf, casting="unsafe")
-    np.copyto(self.model_input[0, 1], gf, casting="unsafe")
-    np.copyto(self.model_input[0, 2], bf, casting="unsafe")
+    np.copyto(self._rgb[0, 0, rows], rf, casting="unsafe")
+    np.copyto(self._rgb[0, 1, rows], gf, casting="unsafe")
+    np.copyto(self._rgb[0, 2, rows], bf, casting="unsafe")
 
 
 class LampCropBuffer:
@@ -267,22 +309,28 @@ class LampCropBuffer:
     self._xs = np.empty(LAMP_CROP_W, dtype=np.intp)
     self.filled_indices: list[int] = []
 
-  def build(self, model_input: np.ndarray, geom: ViewGeometry,
+  def build(self, model_input: np.ndarray | FramePreprocessor, geom: ViewGeometry,
             boxes) -> tuple[np.ndarray, int]:
     """Write up to max_tracks lamp crops; returns (crops [4,3,32,64], count)."""
-    if model_input.shape != (1, 3, MODEL_H, MODEL_W):
-      raise ValueError(f"unexpected model input shape {model_input.shape}")
+    if isinstance(model_input, FramePreprocessor):
+      if (model_input.model_h, model_input.model_w) != (MODEL_H, MODEL_W):
+        raise ValueError("unexpected lamp workspace dimensions")
+      image = model_input
+    else:
+      if model_input.shape != (1, 3, MODEL_H, MODEL_W):
+        raise ValueError(f"unexpected model input shape {model_input.shape}")
+      image = model_input[0]
     self.filled_indices = []
     count = 0
     for idx, box in enumerate(boxes):
       if count >= self.max_tracks:
         break
-      if self._fill_crop(model_input[0], geom, box, count):
+      if self._fill_crop(image, geom, box, count):
         self.filled_indices.append(idx)
         count += 1
     return self.crops, count
 
-  def _fill_crop(self, image: np.ndarray, geom: ViewGeometry, box, slot: int) -> bool:
+  def _fill_crop(self, image: np.ndarray | FramePreprocessor, geom: ViewGeometry, box, slot: int) -> bool:
     x1 = (box[0] - geom.x0) / geom.scale
     y1 = (box[1] - geom.y0) / geom.scale
     x2 = (box[2] - geom.x0) / geom.scale
@@ -305,7 +353,10 @@ class LampCropBuffer:
       self._ys[i] = min(MODEL_H - 1, int(y1 + (i + 0.5) * (y2 - y1) / LAMP_CROP_H))
     for j in range(LAMP_CROP_W):
       self._xs[j] = min(MODEL_W - 1, int(x1 + (j + 0.5) * (x2 - x1) / LAMP_CROP_W))
-    np.take(image, self._ys, axis=1, out=self._rows)
+    if isinstance(image, FramePreprocessor):
+      image.take_lamp_rows(self._ys, self._rows)
+    else:
+      np.take(image, self._ys, axis=1, out=self._rows)
     np.take(self._rows, self._xs, axis=2, out=self.crops[slot])
     return True
 
