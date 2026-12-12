@@ -75,6 +75,23 @@ def test_nv12_planes_with_padding():
   assert uv_offset == stride * 1208
 
 
+@pytest.mark.parametrize("geometry", [crops.near_geometry, crops.far_geometry])
+@pytest.mark.parametrize("pad, gap", [(0, 0), (120, 4096), (3, 5)])
+def test_owned_planes_match_reference_even_with_unaligned_padding(geometry, pad, gap):
+  stride = W + pad
+  offset = stride * H + gap
+  frame = np.random.default_rng(152).integers(0, 256, offset + stride * H // 2, np.uint8)
+  y, uv = crops.nv12_planes(frame, W, H, stride, offset)
+  p = crops.FramePreprocessor()
+  for horizon in (0, 605, H):
+    g = geometry(horizon, W, H, 2648.)
+    lum, chroma = crops.nv12_crop(y, uv, g)
+    p.capture_nv12(frame, W, H, stride, offset, g)
+    assert np.array_equal(p.y_crop, lum)
+    assert np.array_equal(p.uv_pairs.reshape(chroma.shape), chroma)
+    assert not np.shares_memory(p.uv_pairs, frame)
+
+
 def test_nv12_planes_rejects_short_frames():
   with pytest.raises(ValueError):
     crops.nv12_planes(b"\x00" * 100, 1928, 1208, 1928, 1928 * 1208)

@@ -256,19 +256,13 @@ class FramePreprocessor:
     self._rgb_rows = lo, hi
 
   def _crop_into(self, y: np.ndarray, uv: np.ndarray, geom: ViewGeometry) -> None:
-    h, w = geom.h, geom.w
-    y_roi = y[geom.y0:geom.y0 + h, geom.x0:geom.x0 + w]
-    if geom.scale == 1:
-      np.copyto(self.y_crop, y_roi)
-    else:
-      np.copyto(self.y_crop, y_roi[::2, ::2])
-    uv3 = uv.reshape(uv.shape[0], uv.shape[1] // 2, 2)
-    p0y, p0x = geom.y0 // 2, geom.x0 // 2
-    ph, pw = h // 2, w // 2
-    if geom.scale == 1:
-      np.copyto(self.uv_pairs, uv3[p0y:p0y + ph, p0x:p0x + pw, :])
-    else:
-      np.copyto(self.uv_pairs, uv3[p0y:p0y + ph:2, p0x:p0x + pw:2, :])
+    x, y0, step = geom.x0, geom.y0, geom.scale
+    np.copyto(self.y_crop, y[y0:y0 + geom.h:step, x:x + geom.w:step])
+    # Copy each interleaved U,V pair as one unit. Slice off row padding
+    # before the view so an odd camera stride is also valid. Identical
+    # dtypes on both ends preserve byte order without a conversion.
+    pairs = uv[y0 // 2:(y0 + geom.h) // 2:step, x:x + geom.w].view(np.uint16)
+    np.copyto(self.uv_pairs.view(np.uint16)[:, :, 0], pairs[:, ::step])
 
   def _nv12_to_nchw_into(self, start: int, stop: int) -> None:
     if self._convert_rows is not None:
