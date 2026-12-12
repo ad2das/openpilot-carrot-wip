@@ -37,8 +37,10 @@ def find_openpilot_root(start: Path) -> Path | None:
 
 
 OPENPILOT_ROOT = find_openpilot_root(Path(__file__).resolve().parent)
-if OPENPILOT_ROOT is not None:
-    sys.path.insert(0, str(OPENPILOT_ROOT))
+if OPENPILOT_ROOT is not None and str(OPENPILOT_ROOT.parent) not in sys.path:
+    # Imports below use openpilot.*. Exposing the package itself as a
+    # search root shadows the repository's tools.signal_analysis package.
+    sys.path.insert(0, str(OPENPILOT_ROOT.parent))
 
 from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation, external_navigation_connected
 

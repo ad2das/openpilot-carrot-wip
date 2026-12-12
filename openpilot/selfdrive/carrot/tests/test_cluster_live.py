@@ -1,6 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+import subprocess
 import sys
 
 import pytest
@@ -19,6 +20,13 @@ from cluster_live import (
 )
 import cluster_live
 from cluster_models import ClusterAlert
+
+
+def test_cluster_import_preserves_signal_replay_tools():
+  # Exercise a fresh interpreter so a cached tools module cannot hide a
+  # path collision during collection of the traffic light tests.
+  subprocess.run([sys.executable, "-c", "import cluster_live; import tools.signal_analysis.signal_tracker"],
+                 cwd=CLUSTER_DIR, check=True)
 
 
 @pytest.mark.parametrize(
