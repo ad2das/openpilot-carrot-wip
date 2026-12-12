@@ -845,6 +845,26 @@ class OnnxCpuClassifier(OnnxCpuBackend):
     outs = self.infer(crops_input)
     return outs[0] if outs else None
 
+  def _checked_logits(self, crops_input):
+    logits = self.classify(crops_input)
+    if logits is None or logits.shape != (len(crops_input), 8) or not np.isfinite(logits).all():
+      raise BackendError("invalid bundled lamp logits")
+    return logits
+
+  @staticmethod
+  def _verify_graph(path: str, expected: str) -> None:
+    import hashlib
+    with open(path, "rb") as f:
+      if hashlib.sha256(f.read()).hexdigest() != expected:
+        raise BackendError(f"unexpected bundled lamp graph: {os.path.basename(path)}")
+
+  def _use_session(self, other: OnnxCpuClassifier) -> None:
+    # Do not retain two sets of weights and arenas on the device.
+    self._session = other._session
+    self._input_name = other._input_name
+    self.output_names = other.output_names
+    self.model_path = other.model_path
+
   def warmup(self) -> None:
     if self.model_path != BUNDLED_LAMP:
       self.classify(np.zeros(LAMP_INPUT_SHAPE, dtype=np.uint8))
@@ -853,36 +873,38 @@ class OnnxCpuClassifier(OnnxCpuBackend):
     # or optimizer may produce different results on another device. In that
     # case retain the original four-lamp session without changing thresholds.
     sample = np.random.default_rng(9).integers(0, 256, LAMP_INPUT_SHAPE, dtype=np.uint8)
-    ref = self.classify(sample)
-    if ref is None or ref.shape != (LAMP_INPUT_SHAPE[0], 8) or not np.isfinite(ref).all():
-      raise BackendError("invalid bundled lamp logits")
+    ref = self._checked_logits(sample)
     try:
+      self._verify_graph(BUNDLED_LAMP, BUNDLED_LAMP_SHA256)
+      self._verify_graph(BUNDLED_LAMP_BATCH, BUNDLED_LAMP_BATCH_SHA256)
       candidate = OnnxCpuClassifier(BUNDLED_LAMP_BATCH)
       for count in range(1, LAMP_INPUT_SHAPE[0] + 1):
-        if not np.array_equal(candidate.classify(sample[:count]), ref[:count]):
+        if not np.array_equal(candidate._checked_logits(sample[:count]), ref[:count]):
           raise BackendError(f"different lamp logits for {count} crops")
     except Exception as exc:
       print(f"tlvd: using fixed lamp batch ({exc!r})", flush=True)
       return
-    # Replace the session instead of keeping two sets of weights and arenas.
-    self._session = candidate._session
-    self._input_name = candidate._input_name
-    self.output_names = candidate.output_names
-    self.model_path = candidate.model_path
+    self._use_session(candidate)
     self.variable_batch = True
 
   def classify_active(self, crops_input, count: int):
-    if self.variable_batch and count < LAMP_INPUT_SHAPE[0]:
+    if self.model_path not in (BUNDLED_LAMP, BUNDLED_LAMP_BATCH):
+      return self.classify(crops_input)
+    if self.variable_batch:
       try:
-        logits = self.classify(crops_input[:count])
-        if logits is not None and logits.shape == (count, 8) and np.isfinite(logits).all():
-          return logits
+        return self._checked_logits(crops_input[:count])
       except Exception as exc:
         print(f"tlvd: retrying full lamp batch ({exc!r})", flush=True)
-      # Retry this same frame at the previously verified full size. Avoid
-      # repeatedly attempting an unsupported shape in the driving loop.
+      # Even a four-row call can fail in a dynamic session. Restore the
+      # original graph once and retry the very same pixels. If the file is
+      # no longer available the installed session was also verified at four.
       self.variable_batch = False
-    return self.classify(crops_input)
+      try:
+        self._verify_graph(BUNDLED_LAMP, BUNDLED_LAMP_SHA256)
+        self._use_session(OnnxCpuClassifier(BUNDLED_LAMP))
+      except Exception as exc:
+        print(f"tlvd: fixed lamp session unavailable ({exc!r})", flush=True)
+    return self._checked_logits(crops_input)
 
 
 class TinygradCpuClassifier(TinygradCpuBackend):

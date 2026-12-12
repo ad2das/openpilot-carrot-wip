@@ -79,6 +79,16 @@ def test_startup_checks_each_size_and_custom_models_stay_fixed(provider):
   assert calls[-2:] == [("other", 4)] * 2
 
 
+@pytest.mark.parametrize("attr", ["BUNDLED_LAMP_SHA256", "BUNDLED_LAMP_BATCH_SHA256"])
+def test_unexpected_graph_prevents_session_swap(provider, monkeypatch, attr):
+  calls, _ = provider
+  monkeypatch.setattr(backends, attr, "0" * 64)
+  m = backends.OnnxCpuClassifier(backends.BUNDLED_LAMP)
+  m.warmup()
+  assert not m.variable_batch
+  assert calls == [(backends.BUNDLED_LAMP, 4)]
+
+
 @pytest.mark.parametrize("failure", [RuntimeError("unsupported"), np.full((3, 8), -1., np.float32), None])
 def test_candidate_failure_keeps_original_session(provider, failure):
   calls, errors = provider
@@ -102,3 +112,31 @@ def test_compact_failure_retries_same_frame_and_disables_future_short_batches(pr
   assert not m.variable_batch
   assert m.classify_active(frame, 1).shape == (4, 8)
   assert [n for _, n in calls[-3:]] == [2, 4, 4]
+  assert calls[-2:] == [(backends.BUNDLED_LAMP, 4)] * 2
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("bad graph"), np.full((4, 8), np.inf), np.zeros((3, 8)), None])
+def test_runtime_failure_at_four_also_restores_fixed_session(provider, failure):
+  calls, errors = provider
+  m = backends.OnnxCpuClassifier(backends.BUNDLED_LAMP)
+  m.warmup()
+  errors[4] = failure
+  frame = np.full(backends.LAMP_INPUT_SHAPE, 83, np.uint8)
+  assert np.all(m.classify_active(frame, 4) == 83)
+  assert not m.variable_batch and m.model_path == backends.BUNDLED_LAMP
+  assert calls[-2:] == [(backends.BUNDLED_LAMP_BATCH, 4), (backends.BUNDLED_LAMP, 4)]
+
+
+def test_unavailable_fixed_file_uses_checked_four_row_retry(provider, monkeypatch):
+  calls, errors = provider
+  m = backends.OnnxCpuClassifier(backends.BUNDLED_LAMP)
+  m.warmup()
+  monkeypatch.setattr(backends, "BUNDLED_LAMP_SHA256", "changed")
+  errors[2] = None
+  frame = np.full(backends.LAMP_INPUT_SHAPE, 64, np.uint8)
+  assert np.all(m.classify_active(frame, 2) == 64)
+  assert not m.variable_batch
+  assert calls[-1] == (backends.BUNDLED_LAMP_BATCH, 4)
+  errors[4] = np.full((4, 8), np.nan)
+  with pytest.raises(backends.BackendError, match="invalid bundled"):
+    m.classify_active(frame, 2)

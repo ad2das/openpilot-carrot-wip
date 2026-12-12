@@ -14,8 +14,11 @@ Trained on AI Hub traffic-light data for this device feature; not a general-purp
 Only the leading dimension of the input and output and the final reshape
 target change. The graph comparison in `tests/test_tlv_batch.py` reproduces
 the export and checks the entire graph. The default CPU classifier checks
-one through four crops against the fixed graph on startup. It keeps the
-fixed graph on any mismatch. Custom models retain their configured shapes.
+the SHA-256 of both bundled files and compares one through four crops
+against the fixed graph on startup. It keeps the fixed graph on any
+mismatch. If runtime inference fails or returns invalid scores, it reloads
+the original graph once and retries the same frame at full size. Custom
+models retain their configured shapes.
 
 ## DSP detector DLCs (for the SNPE DSP backend)
 
