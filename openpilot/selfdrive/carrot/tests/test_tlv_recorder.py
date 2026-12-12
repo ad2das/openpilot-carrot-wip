@@ -344,6 +344,53 @@ class FakeParams:
     self._values[key] = value
 
 
+def test_camera_repeated_and_reordered_exposures_are_not_new_votes():
+  runner = tlvd.TlvRunner(FakeParams({"CarrotTlvBackend": "null"}))
+  runner._live_camera = False
+  runner._can_infer = lambda: True
+  packets = []
+  runner.client = SimpleNamespace(recv=lambda timeout_ms: packets.pop(0) if packets else None)
+  for fid, stamp, accept in [(7, 100, True), (7, 100, False), (7, 110, False), (8, 100, False),
+                             (9, 90, False), (10, 150, True), (11, 200, True)]:
+    runner.client.timestamp_sof = stamp
+    runner.client.frame_id = fid
+    packets.append(object())
+    assert (runner._drain_newest_frame() is not None) is accept
+  assert runner.dropped == 4
+
+
+@pytest.mark.parametrize("kind", ["detect", "classify"])
+def test_live_capture_age_uses_camera_clock_and_rejects_recycled_buffer(monkeypatch, kind):
+  runner = tlvd.TlvRunner(FakeParams({"CarrotTlvBackend": "null"}))
+  runner._live_camera = True
+  width, height = crops.REFERENCE_WIDTH, crops.REFERENCE_HEIGHT
+  frame = SimpleNamespace(width=width, height=height, data=bytes(width * height * 3 // 2),
+                          stride=width, uv_offset=width * height, frame_id=610)
+  runner.client = SimpleNamespace(width=width, height=height, frame_id=610, timestamp_sof=99_955_000_000)
+  packets = [frame]
+  runner.client.recv = lambda timeout_ms: packets.pop(0) if packets else None
+  monkeypatch.setattr(tlvd.time, "monotonic", lambda: 20.)
+  monkeypatch.setattr(tlvd.time, "CLOCK_BOOTTIME", 7, raising=False)
+  monkeypatch.setattr(tlvd.time, "clock_gettime_ns", lambda _: 100_000_000_000, raising=False)
+  assert runner._drain_newest_frame() is frame
+  runner._process_frame(frame, kind=kind, v_ego_kph=0.)
+  assert runner._capture_times[-1] == pytest.approx((20., 19.955))
+  for sof in (0, 99_699_000_000, 100_001_000_000):
+    runner.client.timestamp_sof = sof
+    runner.client.frame_id += 1
+    packets.append(frame)
+    runner.pipeline.last_released = True
+    assert runner._drain_newest_frame() is None
+    assert not runner.pipeline.last_released
+  runner.client.timestamp_sof = 99_999_000_000
+  packets.append(frame)
+  assert runner._drain_newest_frame() is frame
+  frame.frame_id = runner.client.frame_id + 1
+  with pytest.raises(ValueError, match="recycled"):
+    runner._process_frame(frame, kind=kind, v_ego_kph=0.)
+  assert runner.processed == 1
+
+
 @pytest.mark.parametrize("kind", ["detect", "classify"])
 def test_publish_precedes_recording_and_charges_the_same_frame(kind):
   runner = tlvd.TlvRunner(FakeParams({"CarrotTlvBackend": "null"}))

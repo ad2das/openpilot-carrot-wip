@@ -222,10 +222,10 @@ class TlvRunner:
     self.runtime_name = ""
     # W129: vision is always on while tlvd runs (gated by TrafficLightDetectMode
     # in the manager); the mode toggle no longer exists.
-    name = resolve_backend_name(_param_text(params, "CarrotTlvBackend", ""), _host_is_tici())
+    is_tici = _host_is_tici()
+    name = resolve_backend_name(_param_text(params, "CarrotTlvBackend", ""), is_tici)
     model_path = _param_text(params, "CarrotTlvModelPath", "") or backends.BUNDLED_DETECTOR
     lamp_path = _param_text(params, "CarrotTlvLampModelPath", "") or backends.BUNDLED_LAMP
-    is_tici = _host_is_tici()
 
     def _build_backend(backend_name: str):
       """Build detector+classifier+warmups for one runtime name; raises on error."""
@@ -337,6 +337,15 @@ class TlvRunner:
     self.client = None
     self.last_connect_try = 0.0
     self.last_frame_mono = 0.0
+    self._last_camera_sof = 0
+    self._last_camera_id: int | None = None
+    # Recorded timestamps on a replay host belong to another boot. On the
+    # device camerad timestamps the start of exposure using CLOCK_BOOTTIME.
+    self._live_camera = is_tici and not os.getenv("REPLAY")
+    self._exposure_time = -math.inf
+    # More than the 300 ms eligibility window at 10 Hz. Repeated publishes
+    # or a switch of relevant track must use the timestamp of its own vote.
+    self._capture_times: deque[tuple[float, float]] = deque(maxlen=16)
 
     self.dropped = 0
     self.processed = 0
@@ -361,7 +370,13 @@ class TlvRunner:
     client = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_ROAD, True)
     if not client.connect(False) or not client.num_buffers:
       return False
+    if self.client is not None:
+      self.pipeline.reset()
     self.client = client
+    self.last_frame_mono = now
+    self._last_camera_sof = 0
+    self._last_camera_id = None
+    self._capture_times.clear()
     print(f"tlvd: connected road stream {client.width}x{client.height}", flush=True)
     return True
 
@@ -382,8 +397,30 @@ class TlvRunner:
       if newest is not None:
         skipped += 1
       newest = frame
-    if newest is not None and self._can_infer():
-      self.dropped += skipped
+    if newest is None:
+      return None
+    # Never count a repeated exposure as another independent lamp vote.
+    # Some synthetic streams omit both identifiers (zero).
+    sof = int(getattr(self.client, "timestamp_sof", 0))
+    fid = getattr(self.client, "frame_id", None)
+    invalid = (sof > 0 and sof <= self._last_camera_sof) or (bool(fid) and fid == self._last_camera_id)
+    if self._live_camera:
+      now = time.monotonic()
+      age = (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - sof) * 1e-9
+      if sof <= 0 or not 0 <= age <= tracker.GREEN_VOTE_MAX_AGE_S:
+        # Bad packets must not keep the stream alive indefinitely. They
+        # follow the same timeout and reconnect path as a missing frame.
+        self.pipeline.interrupt_release(now)
+        invalid = True
+      else:
+        self._exposure_time = now - age
+    if self._can_infer():
+      self.dropped += skipped + int(invalid)
+    if invalid:
+      return None
+    if sof > 0:
+      self._last_camera_sof = sof
+    self._last_camera_id = fid
     return newest
 
   def _update_horizon(self) -> float:
@@ -464,9 +501,16 @@ class TlvRunner:
       self.pipeline.capture_luma(y_plane, width)
     except Exception:
       pass
+    # A shared buffer can be recycled while copying. Check its identity
+    # against the packet after both the ROI and the luma have been copied.
+    packet_id = getattr(self.client, "frame_id", None)
+    if packet_id is not None and getattr(frame, "frame_id", packet_id) != packet_id:
+      raise ValueError("recycled road camera buffer")
     del frame, data
 
     now = time.monotonic()
+    if self._live_camera:
+      self._capture_times.append((now, self._exposure_time))
     out = self.pipeline.infer(
       view, geom, image_width=width, path_x=path_x, path_y=path_y,
       left_intent=self._left_intent(), now=now, detect=detect, stopped=self._stopped(now),
@@ -776,8 +820,13 @@ class TlvRunner:
     track = self.pipeline.tracker.track_by_id(self.pipeline.last_track_id) if self.pipeline.last_track_id >= 0 else None
     if track is not None and track.votes:
       t, vote_cls, vote_prob = track.votes[-1]
-      vote_age_ms = min(65535, max(0, round((now - t) * 1000.0))) if math.isfinite(t) else 65535
-      if out.relevantReleased and self.pipeline.current_release_start(track, now, left_intent) is not None:
+      captured = t
+      if getattr(self, "_live_camera", False):
+        captured = next((c for vote, c in reversed(self._capture_times) if vote == t), -math.inf)
+      vote_age_ms = min(65535, math.ceil((now - captured) * 1000.0)) if math.isfinite(captured) and captured <= now else 65535
+      if vote_age_ms > tracker.GREEN_VOTE_MAX_AGE_S * 1000:
+        confirmed = False
+      elif out.relevantReleased and self.pipeline.current_release_start(track, now, left_intent) is not None:
         out.releaseMovement = "left" if left_intent else "straight"
     # A held state or the red history of a different lamp cannot initiate
     # a start. Detector-only configurations have no classifier telemetry.

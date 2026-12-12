@@ -279,6 +279,41 @@ def test_sticky_release_and_current_permission_are_distinct_on_the_wire(monkeypa
     assert str(msg.carrotTlv.releaseMovement) == "none"
 
 
+@pytest.mark.parametrize("early", [True, False])
+def test_live_green_age_includes_time_before_inference(monkeypatch, early):
+  now = 200.
+  runner = build_runner()
+  runner._live_camera = True
+  runner._left_intent = lambda: False
+  sent = []
+  runner.pub = SimpleNamespace(send=lambda _, m: sent.append(m.to_bytes()))
+  p = runner.pipeline
+  p.classifier = backends.StubClassifier(cls=2, prob=.9)
+  tr = tracker.Track(track_id=8, first_frame=0, last_frame=0, cls=2, score=.95,
+                     box=(950., 260., 974., 270.), view="far", focal_px=2648.)
+  tr.red_confirmed_s = 190.
+  p.tracker.tracks = [tr]
+  p.last_track_id = tr.track_id
+  for delta in (.75, .5, .25, 0.):
+    tr.votes.append((now - delta, tracker.LampClass.GREEN, .99))
+  if early:
+    p.last_state = tracker.SignalState.red
+    p._update_release(tr, now, False)
+  else:
+    p.last_state = tracker.SignalState.green
+    p.confirmed_go_track_id = tr.track_id
+  runner._capture_times.append((now, now - .125))
+  monkeypatch.setattr(tlvd.time, "monotonic", lambda: now)
+  for t, expected_ms, valid in [(200., 125, True), (200.125, 250, True), (200.25, 375, False)]:
+    now = t
+    runner._publish("running", "")
+    with messaging.log.Event.from_bytes(sent[-1]) as msg:
+      out = msg.carrotTlv
+      assert out.relevantVoteAgeMs == expected_ms
+      assert (str(out.releaseMovement) == "straight") == (early and valid)
+      assert bool(out.goAfterRed) == (not early and valid)
+
+
 def test_go_after_red_requires_this_lamps_recent_green(monkeypatch):
   now = 200.
   runner = build_runner()
