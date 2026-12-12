@@ -921,7 +921,8 @@ class TlvRunner:
     if self.classifier_error:
       print(f"tlvd: lamp classifier disabled: {self.classifier_error}", flush=True)
     elif self.classifier.enabled:
-      print("tlvd: lamp classifier ready", flush=True)
+      batch = "variable" if getattr(self.classifier, "variable_batch", False) else "fixed"
+      print(f"tlvd: lamp classifier ready ({batch} batch)", flush=True)
     from openpilot.common.realtime import Ratekeeper
     rk = Ratekeeper(PUBLISH_HZ, print_delay_threshold=None)
 

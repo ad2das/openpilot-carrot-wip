@@ -50,6 +50,16 @@ def _run(p, *, now=1.0, speed=0.06, left=False, detect=False, stopped=True):
   return p.infer("near", GEO, image_width=1928, now=now, detect=detect, v_ego_kph=speed, left_intent=left, stopped=stopped)
 
 
+def test_compact_batch_keeps_the_alternate_crop_in_its_own_slot():
+  p, t = _ready()
+  p.classifier.classify_active = lambda batch, count: p.classifier.classify(batch)[:count]
+  p._classifier_probs.fill(np.nan)
+  assert not _run(p).released
+  assert p.stopped_match_votes == 1
+  assert t.votes[-1] == (1.0, L.GREEN_LEFT, pytest.approx(.99))
+  assert np.isnan(p._classifier_probs[2:]).all()
+
+
 def test_one_new_green_preserves_detector_anchor_and_still_needs_three_more():
   p, t = _ready()
   result = _run(p)

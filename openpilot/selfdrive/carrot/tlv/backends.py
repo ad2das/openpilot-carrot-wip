@@ -34,8 +34,10 @@ _FALSY = ("", "0", "false", "no", "off")
 _BUNDLED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
 BUNDLED_DETECTOR = os.path.join(_BUNDLED_DIR, "tl_detector_r8s50a40.onnx")
 BUNDLED_LAMP = os.path.join(_BUNDLED_DIR, "tl_lamp_r9.onnx")
+BUNDLED_LAMP_BATCH = os.path.join(_BUNDLED_DIR, "tl_lamp_r9_batch.onnx")
 BUNDLED_DETECTOR_SHA256 = "fc895608b547b0224080e0ee9f183bbfa9a5b441ce5ba381e722f4cc28939162"
 BUNDLED_LAMP_SHA256 = "665d3649c0392a6d306a822dfe905070e1149cea68f3e6c5b0cddfbd3dc38be7"
+BUNDLED_LAMP_BATCH_SHA256 = "ab8e860a6b16de2bc3e51f990e9719aa4f486c95e87fe6de4feedf8cc7647ef1"
 
 
 class BackendError(RuntimeError):
@@ -837,13 +839,50 @@ class OnnxCpuClassifier(OnnxCpuBackend):
 
   def __init__(self, model_path: str) -> None:
     super().__init__(model_path, param_name="CarrotTlvLampModelPath")
+    self.variable_batch = False
 
   def classify(self, crops_input):
     outs = self.infer(crops_input)
     return outs[0] if outs else None
 
   def warmup(self) -> None:
-    self.classify(np.zeros(LAMP_INPUT_SHAPE, dtype=np.uint8))
+    if self.model_path != BUNDLED_LAMP:
+      self.classify(np.zeros(LAMP_INPUT_SHAPE, dtype=np.uint8))
+      return
+    # Use distinct crops to catch a batch-order error. A different provider
+    # or optimizer may produce different results on another device. In that
+    # case retain the original four-lamp session without changing thresholds.
+    sample = np.random.default_rng(9).integers(0, 256, LAMP_INPUT_SHAPE, dtype=np.uint8)
+    ref = self.classify(sample)
+    if ref is None or ref.shape != (LAMP_INPUT_SHAPE[0], 8) or not np.isfinite(ref).all():
+      raise BackendError("invalid bundled lamp logits")
+    try:
+      candidate = OnnxCpuClassifier(BUNDLED_LAMP_BATCH)
+      for count in range(1, LAMP_INPUT_SHAPE[0] + 1):
+        if not np.array_equal(candidate.classify(sample[:count]), ref[:count]):
+          raise BackendError(f"different lamp logits for {count} crops")
+    except Exception as exc:
+      print(f"tlvd: using fixed lamp batch ({exc!r})", flush=True)
+      return
+    # Replace the session instead of keeping two sets of weights and arenas.
+    self._session = candidate._session
+    self._input_name = candidate._input_name
+    self.output_names = candidate.output_names
+    self.model_path = candidate.model_path
+    self.variable_batch = True
+
+  def classify_active(self, crops_input, count: int):
+    if self.variable_batch and count < LAMP_INPUT_SHAPE[0]:
+      try:
+        logits = self.classify(crops_input[:count])
+        if logits is not None and logits.shape == (count, 8) and np.isfinite(logits).all():
+          return logits
+      except Exception as exc:
+        print(f"tlvd: retrying full lamp batch ({exc!r})", flush=True)
+      # Retry this same frame at the previously verified full size. Avoid
+      # repeatedly attempting an unsupported shape in the driving loop.
+      self.variable_batch = False
+    return self.classify(crops_input)
 
 
 class TinygradCpuClassifier(TinygradCpuBackend):

@@ -529,10 +529,11 @@ class FramePipeline:
     batch, count = self.lamp_crops.build(self.preprocess, geom, boxes)
     if count == 0:
       return False
-    logits = classifier.classify(batch)
+    classify_active = getattr(classifier, "classify_active", None)
+    logits = classify_active(batch, count) if classify_active is not None else classifier.classify(batch)
     if logits is None:
       return False
-    _softmax_rows_into(self._classifier_probs, logits)
+    _softmax_rows_into(self._classifier_probs[:count], logits[:count])
     votes: list[tuple[int, int, float]] = []
     filled = getattr(self.lamp_crops, "filled_indices", None)
     corrected = False

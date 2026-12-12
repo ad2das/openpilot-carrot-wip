@@ -62,6 +62,7 @@ def test_bundled_models_exist_and_match_hashes():
   assert os.path.isfile(backends.BUNDLED_LAMP)
   assert _sha256(backends.BUNDLED_DETECTOR) == backends.BUNDLED_DETECTOR_SHA256
   assert _sha256(backends.BUNDLED_LAMP) == backends.BUNDLED_LAMP_SHA256
+  assert _sha256(backends.BUNDLED_LAMP_BATCH) == backends.BUNDLED_LAMP_BATCH_SHA256
 
 
 def test_tlvd_empty_params_resolve_to_bundled_paths(monkeypatch):
