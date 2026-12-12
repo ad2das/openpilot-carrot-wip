@@ -22,6 +22,7 @@ suspensions repeat within the re-arm window.
 """
 from __future__ import annotations
 
+import math
 from collections import deque
 
 import numpy as np
@@ -52,9 +53,11 @@ class SuspendWatchdog:
     self.thermal_suspend = int(thermal_suspend)
 
     self._window = int(window)
-    self._fd_live: deque[float] = deque(maxlen=self._window)
-    self._exec_live: deque[float] = deque(maxlen=self._window)
-    self._lag_live: deque[float] = deque(maxlen=self._window)
+    # Keep exactly the samples used by the live tests. Baseline windows
+    # remain independent and can span the entire configured interval.
+    self._fd_live: deque[float] = deque(maxlen=min(self._window, 50))
+    self._exec_live: deque[float] = deque(maxlen=min(self._window, 150))
+    self._lag_live: deque[float] = deque(maxlen=min(self._window, 150))
     self._fd_base: deque[float] = deque(maxlen=self._window)
     self._exec_base: deque[float] = deque(maxlen=self._window)
     self._lag_base: deque[float] = deque(maxlen=self._window)
@@ -95,13 +98,13 @@ class SuspendWatchdog:
     """Feed one loop tick; returns whether inference may run."""
     if frame_drop is not None:
       value = float(frame_drop)
-      if np.isfinite(value):
+      if math.isfinite(value):
         self._fd_live.append(value)
         if not self._inferring:
           self._fd_base.append(value)
     if exec_time is not None:
       value = float(exec_time)
-      if np.isfinite(value) and value > 0.0:
+      if math.isfinite(value) and value > 0.0:
         self._exec_live.append(value)
         if not self._inferring:
           self._exec_base.append(value)
@@ -109,7 +112,7 @@ class SuspendWatchdog:
       self._thermal = int(thermal)
     if controls_lag_ms is not None:
       value = float(controls_lag_ms)
-      if np.isfinite(value) and value > 0.0:
+      if math.isfinite(value) and value > 0.0:
         self._lag_live.append(value)
         if not self._inferring:
           self._lag_base.append(value)
@@ -125,7 +128,13 @@ class SuspendWatchdog:
         self._suspend(now, reason)
     elif self._status == STATUS_BASELINE:
       if self._baseline_ready():
-        self._arm(now)
+        # Never grant one inference between finishing the baseline and
+        # noticing an already hot device or a regressing control loop.
+        reason = self._trigger_reason()
+        if reason is None:
+          self._arm(now)
+        else:
+          self._suspend(now, reason)
     elif self._status == STATUS_SUSPENDED:
       if self._trigger_reason() is None:
         if self._clean_since is None:
@@ -142,7 +151,7 @@ class SuspendWatchdog:
     return (self._last_sample_t - self._first_sample_t) >= self.baseline_min_s
 
   def _arm(self, now: float) -> None:
-    self._running_baseline = self._drop_mean(), self._p95(self._exec_base), self._p99(self._lag_base)
+    self._running_baseline = _mean(self._fd_base), _quantile(self._exec_base, .95), _quantile(self._lag_base, .99)
     self._last_resume_t = float(now)
     self._inferring = True
     self._status = STATUS_RUNNING
@@ -174,60 +183,43 @@ class SuspendWatchdog:
     self._lag_base.clear()
     self._running_baseline = None
 
-  def _drop_mean(self) -> float:
-    if not self._fd_base:
-      return 0.0
-    return float(np.mean(np.fromiter(self._fd_base, dtype=np.float64, count=len(self._fd_base))))
-
   def _trigger_reason(self) -> str | None:
     if self._thermal >= self.thermal_suspend:
       return f"thermal({self._thermal})"
     baseline = self._running_baseline
     if len(self._fd_live) >= 20 and len(self._fd_base) >= 20:
-      live = _recent_mean(self._fd_live, 50)
-      base = baseline[0] if baseline is not None else self._drop_mean()
+      live = _mean(self._fd_live)
+      base = baseline[0] if baseline is not None else _mean(self._fd_base)
       if live > base + self.frame_drop_delta:
         return "model_frame_drop"
     if len(self._exec_live) >= 20 and len(self._exec_base) >= 20:
-      live_p95 = _recent_p95(self._exec_live, 150)
-      base_p95 = baseline[1] if baseline is not None else self._p95(self._exec_base)
+      live_p95 = _quantile(self._exec_live, .95)
+      base_p95 = baseline[1] if baseline is not None else _quantile(self._exec_base, .95)
       if base_p95 > 0.0 and live_p95 > base_p95 * self.exec_p95_ratio:
         return "model_exec_time"
     if len(self._lag_live) >= 20 and len(self._lag_base) >= 20:
-      live_p99 = _recent_p99(self._lag_live, 150)
-      base_p99 = baseline[2] if baseline is not None else self._p99(self._lag_base)
+      live_p99 = _quantile(self._lag_live, .99)
+      base_p99 = baseline[2] if baseline is not None else _quantile(self._lag_base, .99)
       if base_p99 > 0.0 and live_p99 > base_p99 + self.controls_lag_slack_ms:
         return "controls_jitter"
     return None
 
-  @staticmethod
-  def _p95(values: deque[float]) -> float:
-    if not values:
-      return 0.0
-    return float(np.percentile(np.fromiter(values, dtype=np.float64, count=len(values)), 95.0))
 
-  @staticmethod
-  def _p99(values: deque[float]) -> float:
-    if not values:
-      return 0.0
-    return float(np.percentile(np.fromiter(values, dtype=np.float64, count=len(values)), 99.0))
+def _mean(values: deque[float]) -> float:
+  return float(np.mean(np.fromiter(values, dtype=np.float64, count=len(values)))) if values else 0.0
 
 
-def _recent(values: deque[float], n: int) -> list[float]:
-  count = min(len(values), n)
-  return [values[i] for i in range(len(values) - count, len(values))]
-
-
-def _recent_mean(values: deque[float], n: int) -> float:
-  recent = _recent(values, n)
-  return float(np.mean(recent)) if recent else 0.0
-
-
-def _recent_p95(values: deque[float], n: int) -> float:
-  recent = _recent(values, n)
-  return float(np.percentile(recent, 95.0)) if recent else 0.0
-
-
-def _recent_p99(values: deque[float], n: int) -> float:
-  recent = _recent(values, n)
-  return float(np.percentile(recent, 99.0)) if recent else 0.0
+def _quantile(values: deque[float], q: float) -> float:
+  """Linear p95/p99 on small windows of finite positive floats."""
+  if not values:
+    return 0.0
+  ordered = sorted(values)
+  position = (len(ordered) - 1) * q
+  i = int(position)
+  weight = position - i
+  if weight == 0.0:
+    return ordered[i]
+  lo, hi = ordered[i], ordered[i + 1]
+  # Match NumPy's interpolation from the nearer endpoint, including
+  # rounding at the exact suspension boundary.
+  return lo + (hi - lo) * weight if weight < .5 else hi - (hi - lo) * (1.0 - weight)

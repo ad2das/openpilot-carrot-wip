@@ -1,10 +1,12 @@
 """Unit tests for the tlvd self-throttle watchdog (injected clock, pure logic)."""
 import inspect
 import random
+from collections import deque
 
+import numpy as np
 import pytest
 
-from openpilot.selfdrive.carrot.tlv.watchdog import STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, SuspendWatchdog
+from openpilot.selfdrive.carrot.tlv.watchdog import STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, SuspendWatchdog, _quantile
 
 DT = 0.05
 BASE_FD = 0.2
@@ -29,12 +31,52 @@ def armed_watchdog() -> tuple[SuspendWatchdog, float]:
   return wd, t
 
 
+@pytest.mark.parametrize("pct", [95, 99])
+def test_percentiles_match_numpy_at_all_live_and_baseline_lengths(pct):
+  samples: deque[float] = deque()
+  rng = random.Random(501)
+  assert _quantile(samples, pct / 100) == 0.
+  for i in range(600):
+    samples.append(0.031 if i % 3 == 0 else rng.uniform(.01, .15))
+    assert _quantile(samples, pct / 100) == float(np.percentile(list(samples), pct))
+
+
+@pytest.mark.parametrize("window", [30, 150, 600])
+def test_live_windows_advance_only_on_usable_samples(window):
+  wd = SuspendWatchdog(window=window, baseline_min_samples=2000)
+  for i in range(700):
+    wd.update(i / 10, frame_drop=i, exec_time=i + 1, controls_lag_ms=700 - i)
+    wd.update(i / 10, frame_drop=float("nan"), exec_time=float("inf"), controls_lag_ms=-1)
+  assert list(wd._fd_live) == list(range(700 - min(window, 50), 700))
+  assert list(wd._exec_live) == list(range(701 - min(window, 150), 701))
+  assert list(wd._lag_live) == list(range(min(window, 150), 0, -1))
+  assert list(wd._fd_base) == list(range(700 - window, 700))
+  assert len(wd._exec_base) == len(wd._lag_base) == window
+
+
 def test_baseline_arms_after_min_samples_and_span():
   wd = SuspendWatchdog(baseline_min_s=1.0, baseline_min_samples=40)
   t = feed(wd, 0.0, 1.5, frame_drop=BASE_FD, exec_time=BASE_EXEC, thermal=0)
   assert not wd.inferring and wd.status == STATUS_BASELINE
   t = feed(wd, t, 1.2, frame_drop=BASE_FD, exec_time=BASE_EXEC, thermal=0)
   assert wd.inferring and wd.status == STATUS_RUNNING
+
+
+def test_hot_baseline_never_arms_for_one_frame_and_needs_a_clean_recovery():
+  wd = SuspendWatchdog(baseline_min_s=1., baseline_min_samples=20, clean_resume_s=30.)
+  for i in range(21):
+    assert not wd.update(i * DT, frame_drop=BASE_FD, exec_time=BASE_EXEC, thermal=1)
+  assert wd.status == STATUS_SUSPENDED and wd.reason == "thermal(1)"
+  assert not wd.update(1.1, thermal=0)
+  assert not wd.update(31., thermal=0)
+  assert wd.update(31.2, thermal=0)
+
+
+def test_stressed_baseline_honours_the_existing_frame_drop_limit():
+  wd = SuspendWatchdog(baseline_min_s=0., baseline_min_samples=101)
+  for i in range(101):
+    assert not wd.update(i * DT, frame_drop=0. if i < 51 else 4., exec_time=BASE_EXEC, thermal=0)
+  assert wd.status == STATUS_SUSPENDED and wd.reason == "model_frame_drop"
 
 
 def test_running_baseline_frozen_then_recomputed_after_suspend():
