@@ -22,7 +22,11 @@ def _yellow_panel(side: np.ndarray, h: int) -> bool:
   # Require a filled rectangle with clear edges. This rejects an illuminated
   # strip above two actual red lights and the glare from isolated lamps.
   cols = np.flatnonzero(yellow.sum(axis=0) >= 0.3 * h)
-  if len(cols) < 1.3 * h or cols[0] < 0.25 * h or cols[-1] >= side.shape[1] - 1:
+  # Decimation in the near view can leave an 8x3 plaque beside a
+  # seven-row disc. Only allow that rounding loss for a solid panel.
+  small = h <= 7 and len(cols) < 1.3 * h
+  min_width, min_gap, min_fill = (1.1, 0.6, 0.95) if small else (1.3, 0.25, 0.8)
+  if len(cols) < min_width * h or not min_gap * h <= cols[0] <= 2 * h or cols[-1] >= side.shape[1] - 1:
     return False
   band = yellow[:, cols[0]:cols[-1] + 1]
   rows = np.flatnonzero(band.sum(axis=1) >= 0.5 * band.shape[1])
@@ -32,7 +36,7 @@ def _yellow_panel(side: np.ndarray, h: int) -> bool:
   height, width = panel.shape
   return (0.4 * h <= height <= h and 1.9 * height <= width <= 4 * height
           and abs((rows[0] + rows[-1] + 1) - side.shape[0]) <= h * 0.8
-          and np.count_nonzero(panel) >= 0.8 * panel.size)
+          and np.count_nonzero(panel) >= min_fill * panel.size)
 
 
 def _another_red(strip: np.ndarray, h: int) -> bool:
@@ -69,7 +73,8 @@ def sign_pattern(rgb: np.ndarray | FramePreprocessor, box, geom: dict) -> str | 
   if w <= 2.6 * h and np.count_nonzero((r > 215) & (g > 160) & (b > 118)) >= 0.18 * w * h:
     if y >= h // 2 and y2 + h // 2 <= rgb.shape[0] and x2 + 3 * h <= rgb.shape[1]:
       strip = rgb[y - h // 2:y2 + h // 2]
-      if _yellow_panel(strip[:, x2:x2 + 3 * h], h):
+      # Preserve the trailing edge as the gap widens on approach.
+      if _yellow_panel(strip[:, x2:x2 + 4 * h], h):
         if (_another_red(strip[:, max(0, x - 10 * h):max(0, x - h // 2)], h)
             or _another_red(strip[:, x2 + h // 2:x2 + 10 * h], h)):
           return None

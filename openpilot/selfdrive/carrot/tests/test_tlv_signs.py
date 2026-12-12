@@ -34,6 +34,23 @@ def test_speed_sign_needs_detached_panel_and_never_masks_neighbour():
   assert signs.sign_pattern(image, sign, GEOM) is None
 
 
+@pytest.mark.parametrize(("height", "gap", "panel_h", "panel_w"), [(7, 6, 3, 8), (18, 18, 12, 36), (11, 18, 6, 21)])
+def test_complete_panel_at_different_view_scales(height, gap, panel_h, panel_w):
+  image = np.zeros((320, 640, 3), np.uint8)
+  x, y, h = 220, 100, height
+  candidate = box(x, y, 2 * h, h)
+  image[y:y + h, x:x + 2 * h] = (235, 31, 44)
+  image[y + h // 4:y + h - h // 4, x + h // 3:x + 2 * h - h // 3] = (255, 230, 201)
+  side = x + 2 * h + gap
+  top = y + (h - panel_h) // 2
+  image[top:top + panel_h, side:side + panel_w] = (240, 180, 30)
+  assert signs.sign_pattern(image, candidate, GEOM) == "disc_panel"
+  # A partial panel and a companion red each independently disqualify it.
+  assert signs.sign_pattern(image[:, :side + panel_w - 1], candidate, GEOM) is None
+  image[y:y + h, x - 5 * h:x - 4 * h] = (235, 31, 44)
+  assert signs.sign_pattern(image, candidate, GEOM) is None
+
+
 @pytest.mark.parametrize("scale", [1, 2])
 def test_display_bands_and_red_with_turn_arrow(scale):
   geom = dict(GEOM, scale=scale)
