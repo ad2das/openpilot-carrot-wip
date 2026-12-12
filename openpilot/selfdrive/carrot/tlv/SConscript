@@ -1,0 +1,5 @@
+Import('envCython')
+
+colors_env = envCython.Clone()
+colors_env.Append(CCFLAGS=['-fno-fast-math', '-ffp-contract=off'])
+colors_env.Program('_colors_native.so', '_colors_native.pyx')

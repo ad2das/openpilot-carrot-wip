@@ -294,6 +294,7 @@ SConscript([
   'openpilot/system/ui/lib/native/SConscript',
   'openpilot/selfdrive/carrot/realtime/SConscript',
   'openpilot/selfdrive/carrot/radar_motion/SConscript',
+  'openpilot/selfdrive/carrot/tlv/SConscript',
   'opendbc_repo/opendbc/can/SConscript',
 ])
 

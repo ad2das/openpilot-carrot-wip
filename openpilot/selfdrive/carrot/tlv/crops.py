@@ -1,6 +1,6 @@
 """Road-camera crop geometry and NV12 -> RGB conversion for the TLV detector.
 
-Pure numpy (no messaging imports), unit-testable on a PC. All public coordinates
+Optional compiled conversion with a NumPy fallback. All public coordinates
 are full-frame road-camera pixels; the model input is a 320x640 (H x W) RGB
 uint8 NCHW tensor per CONTRACT.md.
 
@@ -17,6 +17,11 @@ from dataclasses import dataclass
 import numpy as np
 
 from openpilot.common.transformations.camera import get_view_frame_from_calib_frame
+
+try:
+  from openpilot.selfdrive.carrot.tlv._colors_native import convert_rows as _convert_rows
+except ImportError:  # PC tools and checkouts without a native build
+  _convert_rows = None
 
 REFERENCE_WIDTH = 1928
 REFERENCE_HEIGHT = 1208
@@ -185,6 +190,9 @@ class FramePreprocessor:
     self.uv_pairs = np.empty((h // 2, w // 2, 2), dtype=np.uint8)
     self._rgb = np.empty((1, 3, h, w), dtype=np.uint8)
     self._rgb_rows: tuple[int, int] | None = None
+    self._convert_rows = _convert_rows if w % 4 == 0 else None
+    if self._convert_rows is not None:
+      return
     self._yf = np.empty((h, w), dtype=np.float32)
     self._uf = np.empty((h, w), dtype=np.float32)
     self._vf = np.empty((h, w), dtype=np.float32)
@@ -263,6 +271,9 @@ class FramePreprocessor:
       np.copyto(self.uv_pairs, uv3[p0y:p0y + ph:2, p0x:p0x + pw:2, :])
 
   def _nv12_to_nchw_into(self, start: int, stop: int) -> None:
+    if self._convert_rows is not None:
+      self._convert_rows(self.y_crop, self.uv_pairs, self._rgb, start, stop)
+      return
     rows = slice(start, stop)
     yf, uf, vf, cf = self._yf[rows], self._uf[rows], self._vf[rows], self._cf[rows]
     np.copyto(yf, self.y_crop[rows], casting="unsafe")
