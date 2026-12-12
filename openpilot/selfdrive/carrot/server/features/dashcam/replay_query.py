@@ -449,6 +449,9 @@ def query_field_events(
   extracted_value_count = 0
   invalid_event_count = 0
   missing_value_count = 0
+  # The field path defines cardinality. A single detection at the end
+  # of a run cannot turn dets[].score into a scalar series.
+  list_path = "[]" in path
   list_lengths: list[int] = []
   value_lengths: list[int] = []
   nonfinite_count = 0
@@ -513,21 +516,21 @@ def query_field_events(
     except Exception:
       values = []
     if not values:
-      if "[]" in path:
+      if list_path:
         list_lengths.append(0)
       missing_value_count += 1
       continue
-    if "[]" in path:
+    if list_path:
       list_lengths.append(len(values))
     extracted_value_count += len(values)
     if exact_integer and all(isinstance(value, int) and not isinstance(value, bool) for value in values):
       integers = [int(value) for value in values]
-      value_kind = "integer64-list" if len(integers) > 1 else "integer64"
+      value_kind = "integer64-list" if list_path else "integer64"
       for value in integers:
         integer64.observe(value, valid)
       if redact:
         continue
-      if len(integers) == 1:
+      if not list_path:
         current = integers[0]
         if last_integer_value is not None:
           integer_duplicate_count += int(current == last_integer_value)
@@ -551,7 +554,7 @@ def query_field_events(
     normalized = [_scalar(value) for value in values]
     kinds = {kind for kind, _value in normalized}
     if kinds <= {"number", "nonfinite"}:
-      value_kind = "number-list" if len(values) > 1 else "number"
+      value_kind = "number-list" if list_path else "number"
       finite = [float(value) for kind, value in normalized if kind == "number"]
       nonfinite_count += sum(1 for kind, _value in normalized if kind == "nonfinite")
       for value in finite:
@@ -574,7 +577,7 @@ def query_field_events(
         last_numeric_time_ms = time_ms
         last_numeric_value = representative
       if finite and not redact:
-        if len(finite) == 1:
+        if not list_path:
           raw_numeric_points.append({"timeMs": round(time_ms, 3), "value": finite[0], "valid": valid})
         else:
           raw_numeric_points.append({

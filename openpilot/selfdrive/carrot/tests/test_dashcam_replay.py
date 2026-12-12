@@ -219,6 +219,32 @@ def test_raw_query_extracts_nested_lists_and_state_transitions():
   assert state_result["stats"]["stateTransitions"][0]["count"] == 1
 
 
+def test_traffic_light_detection_series_keeps_list_shape():
+  path = "carrotTlv.dets[].score"
+  for frames in (((0.8, 0.9), (), (0.7,)), ((0.7,),)):
+    events = [FakeEvent("carrotTlv", 10_000_000 * i, payload=SimpleNamespace(
+      dets=[SimpleNamespace(score=s) for s in values])) for i, values in enumerate(frames)]
+    result = query_field_events(events, service="carrotTlv", path=path, base_mono_ns=0,
+                                field_meta={"path": path, "type": "float32", "privacy": "driving"})
+    assert result["kind"] == "number-list"
+    assert result["stats"]["listLength"]["count"] == len(frames)
+    assert result["stats"]["listLength"]["min"] == min(map(len, frames))
+    last = result["series"][-1]
+    assert last["length"] == 1
+    assert last["min"] == last["max"] == last["value"] == 0.7
+
+
+def test_replay_list_of_ticks_keeps_precision_when_one_value_remains():
+  key = "samples[].tick"
+  tick = 2**55 + 1
+  events = [FakeEvent("samples", 10_000_000 * i, payload=[SimpleNamespace(tick=t) for t in values])
+            for i, values in enumerate(((tick, tick + 1), (tick + 2,)))]
+  result = query_field_events(events, service="samples", path=key, base_mono_ns=0,
+                              field_meta={"path": key, "type": "uint64", "privacy": "driving"})
+  assert result["kind"] == "integer64-list"
+  assert result["series"][-1]["value"] == {"length": 1, "min": str(tick + 2), "max": str(tick + 2)}
+
+
 def test_raw_query_honors_cancellation_before_scanning():
   try:
     query_field_events(
