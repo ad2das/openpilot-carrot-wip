@@ -10,6 +10,7 @@ build REAL messages with cereal.messaging.new_message and run the runner
 helpers the way the device loop does, plus the launcher env scrub.
 """
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -180,6 +181,9 @@ def test_offer_recorder_accepts_real_cereal_messages():
   assert len(offers) == 1
   _model_input, kw = offers[0]
   assert kw["frame_id"] == 123  # roadCameraState.frameId, the real UInt32
+  runner.client = SimpleNamespace(frame_id=124)
+  runner._offer_recorder(out, geom, "far", False, horizon)
+  assert offers[-1][1]["frame_id"] == 124
   assert kw["v_ego"] == pytest.approx(10.0)
   assert kw["left_blinker"] is True
 

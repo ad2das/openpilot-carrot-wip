@@ -282,7 +282,8 @@ class TlvRecorder:
       "last_frame": int(track.last_frame),
     }
     if track.votes:
-      _, vote_cls, vote_prob = track.votes[-1]
+      vote_t, vote_cls, vote_prob = track.votes[-1]
+      meta["vote_t_mono"] = float(vote_t)
       meta["vote_cls"] = int(vote_cls)
       meta["vote_prob"] = float(vote_prob)
     return meta

@@ -417,7 +417,7 @@ class TlvRunner:
             and self._cpu_reason is None
             and self._mem.suspend_reason is None)
 
-  def _process_frame(self, frame, *, kind: str, v_ego_kph: float) -> None:
+  def _process_frame(self, frame, *, kind: str, v_ego_kph: float) -> tuple[pipeline.FrameOutput, crops.ViewGeometry, str, bool, float] | None:
     detect = kind == "detect"
     width, height = frame.width, frame.height
     focal = crops.focal_px_for_width(width)
@@ -474,16 +474,17 @@ class TlvRunner:
     )
     self.last_view = out.view
     self.processed += 1
-    if self.recorder is not None:
-      try:
-        self._offer_recorder(out, geom, view, raised, horizon)
-      except Exception as exc:
-        self._log_error(f"tlvd: recorder offer error: {exc!r}", time.monotonic())
+    return (out, geom, view, raised, horizon) if self.recorder is not None else None
 
   def _offer_recorder(self, out, geom: crops.ViewGeometry, view: str, raised: bool, horizon: float) -> None:
     """Hand this frame's crop + metadata to the shadow-mode recorder (hot path)."""
     car = self.sm["carState"] if self.sm is not None and self.sm.seen["carState"] else None
-    if self.sm is not None and self.sm.seen["roadCameraState"]:
+    # The drained VisionIPC packet identifies the actual pixels. The last
+    # roadCameraState received by the separate service can be a frame behind.
+    packet_id = getattr(self.client, "frame_id", None)
+    if packet_id is not None:
+      frame_id = int(packet_id)
+    elif self.sm is not None and self.sm.seen["roadCameraState"]:
       frame_id = int(self.sm["roadCameraState"].frameId)
     else:
       frame_id = int(self.pipeline.frame_idx)
@@ -905,6 +906,40 @@ class TlvRunner:
 
   # -- main loop ------------------------------------------------------------
 
+  def _publish_tick(self, now: float, frame, kind: str | None) -> None:
+    """Publish before the recorder can request the remaining RGB rows.
+
+    The recorder still copies the current workspace before the next recv.
+    All work, including publication and recording, stays on the CPU budget.
+    """
+    record = None
+    if kind is not None:
+      self.budget.begin(kind, now)
+    try:
+      if kind is not None:
+        try:
+          record = self._process_frame(frame, kind=kind, v_ego_kph=self._v_ego_kph())
+        except Exception as exc:
+          # An incomplete frame must not publish a previous green release.
+          self.pipeline.interrupt_release(time.monotonic())
+          self._log_error(f"tlvd: frame processing error: {exc!r}", now)
+        self._frame_times[kind].append(now)
+        if kind == "detect":
+          self.last_detect = now
+        self.last_classify = now  # detect also classifies the tracked lights
+        self.budget.tick(now)
+      status, reason = self._status()
+      reset = self._update_pipeline_for_status(status, now)
+      self._publish(status, reason)
+      if record is not None and not reset:
+        try:
+          self._offer_recorder(*record)
+        except Exception as exc:
+          self._log_error(f"tlvd: recorder offer error: {exc!r}", time.monotonic())
+    finally:
+      if kind is not None:
+        self.budget.end(now)
+
   def run(self) -> None:
     from openpilot.cereal import messaging
 
@@ -938,6 +973,7 @@ class TlvRunner:
         self._handle_hard_exit()
         return  # exit code 0; the CarrotTlvDisabled latch keeps the manager from restarting tlvd
 
+      frame = kind = None
       if self.client is None or not self.client.is_connected():
         self._connect()
       if self.client is not None:
@@ -952,27 +988,10 @@ class TlvRunner:
             )
             if kind is None:
               self.skipped_budget += 1  # budget/schedule skip, NOT a dropped frame
-            else:
-              self.budget.begin(kind, now)
-              try:
-                self._process_frame(frame, kind=kind, v_ego_kph=self._v_ego_kph())
-              except Exception as exc:
-                self._log_error(f"tlvd: frame processing error: {exc!r}", now)
-              finally:
-                self._frame_times[kind].append(now)
-                if kind == "detect":
-                  # A detect frame also classifies the tracked lights.
-                  self.last_detect = now
-                  self.last_classify = now
-                else:
-                  self.last_classify = now
-                self.budget.end(now)
         elif self.last_frame_mono > 0.0 and now - self.last_frame_mono > FRAME_STALE_S:
           self._disconnect()
 
-      status, reason = self._status()
-      self._update_pipeline_for_status(status, now)
-      self._publish(status, reason)
+      self._publish_tick(now, frame, kind)
       self._maybe_log_stats(now)
       rk.keep_time()
 

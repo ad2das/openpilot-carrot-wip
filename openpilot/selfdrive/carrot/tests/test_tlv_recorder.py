@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import cv2
 import numpy as np
+import pytest
 
 from openpilot.selfdrive.carrot.tlv import crops, recorder, tlvd, tracker
 
@@ -343,6 +344,69 @@ class FakeParams:
     self._values[key] = value
 
 
+@pytest.mark.parametrize("kind", ["detect", "classify"])
+def test_publish_precedes_recording_and_charges_the_same_frame(kind):
+  runner = tlvd.TlvRunner(FakeParams({"CarrotTlvBackend": "null"}))
+  width, height = crops.REFERENCE_WIDTH, crops.REFERENCE_HEIGHT
+  buf = bytes((width * height * 3) // 2)
+  frame = SimpleNamespace(width=width, height=height, data=buf, stride=width, uv_offset=width * height)
+  runner.client = SimpleNamespace(frame_id=607, width=width, height=height)
+  cpu = [0.]
+  calls = []
+  runner.budget = tlvd.resources.CpuCreditBudget(clock=lambda: 20., cpu_clock=lambda: cpu[0])
+  initial = runner.budget.credit
+
+  def publish(status, reason):
+    calls.append(("send", status))
+    cpu[0] += .001
+
+  def offer(model_input, **kw):
+    calls.append(("record", kw["frame_id"], model_input is runner.pipeline.preprocess))
+    cpu[0] += .004
+    raise RuntimeError("recorder unavailable")
+
+  runner._status = lambda: ("running", "")
+  runner._publish = publish
+  runner.recorder = SimpleNamespace(offer=offer)
+  runner._publish_tick(20., frame, kind)
+  assert calls == [("send", "running"), ("record", 607, True)]
+  assert runner.processed == 1 and runner.last_classify == 20.
+  assert (runner.last_detect == 20.) == (kind == "detect")
+  assert runner.budget.credit == pytest.approx(initial - .005)
+  assert runner.budget._frame is None
+  runner._publish_tick(20.1, None, None)
+  assert calls[-1] == ("send", "running") and len(calls) == 3
+  assert runner.last_classify == 20.
+
+
+def test_inference_error_clears_previous_go_before_publication():
+  runner = tlvd.TlvRunner(FakeParams({"CarrotTlvBackend": "null"}))
+  runner._status = lambda: ("running", "")
+  runner.pipeline.last_released = True
+  runner.pipeline.confirmed_go_track_id = 17
+  sent = []
+  runner._publish = lambda *_: sent.append((runner.pipeline.last_released, runner.pipeline.confirmed_go_track_id))
+  runner._publish_tick(20., object(), "classify")  # incomplete frame
+  assert sent == [(False, -1)]
+  assert runner.processed == 0 and runner.budget._frame is None
+
+
+def test_bus_error_closes_cpu_accounting_without_recording_an_outdated_frame():
+  runner = tlvd.TlvRunner(FakeParams({"CarrotTlvBackend": "null"}))
+  runner._status = lambda: ("running", "")
+  runner._process_frame = lambda *args, **kw: (1,)
+  offers = []
+  runner._offer_recorder = offers.append
+
+  def fail(*_):
+    raise RuntimeError("unavailable bus")
+
+  runner._publish = fail
+  with pytest.raises(RuntimeError, match="unavailable bus"):
+    runner._publish_tick(20., None, "detect")
+  assert not offers and runner.budget._frame is None
+
+
 def test_recorder_constructs_with_injected_root(tmp_path):
   runner = tlvd.TlvRunner(FakeParams({"CarrotTlvBackend": "null"}),
                           recorder_root=str(tmp_path))
@@ -416,6 +480,7 @@ def test_jpeg_and_index_metadata(tmp_path):
   assert meta["dets"] == [{"cls": 3, "score": 0.75, "x1": 300.0, "y1": 200.0, "x2": 340.0, "y2": 240.0}]
   assert meta["tracks"][0]["id"] == 1
   assert meta["tracks"][0]["vote_cls"] == 0
+  assert meta["tracks"][0]["vote_t_mono"] == 123.0
   assert abs(meta["tracks"][0]["vote_prob"] - 0.8) < 1e-6
   assert meta["left_blinker"] is False and meta["right_blinker"] is False
 
