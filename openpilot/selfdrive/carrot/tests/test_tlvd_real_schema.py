@@ -103,6 +103,27 @@ def real_services(now: float):
   }, now)
 
 
+def test_stopped_match_requires_fresh_valid_standstill_without_a_turn_signal():
+  runner = build_runner()
+  now = time.monotonic()
+  runner.sm = real_services(now)
+  car = runner.sm["carState"]
+  car.vEgo = 0.0
+  car.leftBlinker = False
+  assert not runner._stopped(now)
+  car.standstill = True
+  assert runner._stopped(now)
+  assert not runner._stopped(now + 0.25)
+  assert not runner._stopped(now - 1.)
+  car.rightBlinker = True
+  assert not runner._stopped(now)
+  car.rightBlinker = False
+  runner.sm.valid["carState"] = False
+  assert not runner._stopped(now)
+  runner.sm = None
+  assert not runner._stopped(now)
+
+
 def test_runner_helpers_accept_real_cereal_messages(monkeypatch):
   runner = build_runner()
   now = time.monotonic()

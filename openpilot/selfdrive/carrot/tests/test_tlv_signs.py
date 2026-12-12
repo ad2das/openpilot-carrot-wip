@@ -22,6 +22,13 @@ def test_speed_sign_needs_detached_panel_and_never_masks_neighbour():
   image[101:107, 149:166] = (255, 198, 35)
   assert signs.sign_pattern(image, sign, GEOM) == "disc_panel"
   assert signs.sign_pattern(image, box(290, 100, 20, 10), GEOM) is None
+  # One of a pair of real lamps can have an adjacent yellow panel. Its
+  # companion may be outside the detector's track list on either side.
+  for col in (80, 185):
+    image[101:108, col:col + 7] = (240, 70, 40)
+    assert signs.sign_pattern(image, sign, GEOM) is None
+    image[101:108, col:col + 7] = 0
+  assert signs.sign_pattern(image, sign, GEOM) == "disc_panel"
   image[101:107, 149:166] = 0
   image[96:98, 140:170] = (255, 198, 35)
   assert signs.sign_pattern(image, sign, GEOM) is None

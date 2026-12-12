@@ -50,6 +50,7 @@ SUSPEND_PIPELINE_RESET_S = 4.0
 PUBLISH_HZ = 10.0
 MODEL_FRESH_S = 0.5
 LIVEPOSE_MAX_AGE_S = 0.5
+STOPPED_STATE_MAX_AGE_S = 0.2
 LEFT_INTENT_ATCTYPES = ("turn left", "atc left")
 PROC_POLL_S = 1.0
 STATS_INTERVAL_S = 10.0
@@ -465,9 +466,10 @@ class TlvRunner:
       pass
     del frame, data
 
+    now = time.monotonic()
     out = self.pipeline.infer(
       view, geom, image_width=width, path_x=path_x, path_y=path_y,
-      left_intent=self._left_intent(), now=time.monotonic(), detect=detect,
+      left_intent=self._left_intent(), now=now, detect=detect, stopped=self._stopped(now),
       horizon_y=horizon, gate_enabled=self._gate_enabled, v_ego_kph=v_ego_kph,
     )
     self.last_view = out.view
@@ -507,6 +509,7 @@ class TlvRunner:
       gated=out.gated,
       tracks=self.pipeline.tracker.tracks,
       red_vote_boxes=self.pipeline.red_vote_boxes,
+      stopped_match=self.pipeline.stopped_match,
       onset_strict=self.pipeline.red_vote_onset_strict,
       relevant_track_id=int(out.track_id),
       state=int(out.state),
@@ -541,6 +544,16 @@ class TlvRunner:
     if self.sm.seen["carrotMan"] and str(self.sm["carrotMan"].atcType) in LEFT_INTENT_ATCTYPES:
       return True
     return False
+
+  def _stopped(self, now: float) -> bool:
+    # The scheduling speed defaults to zero without carState. A missing
+    # speed must never qualify an image for the stopped-lamp comparison.
+    sm = self.sm
+    if (sm is None or not sm.seen.get("carState") or not sm.valid.get("carState")
+        or not 0.0 <= now - sm.recv_time.get("carState", -math.inf) <= STOPPED_STATE_MAX_AGE_S):
+      return False
+    car = sm["carState"]
+    return bool(car.standstill and not car.leftBlinker and not car.rightBlinker)
 
   def _v_ego_kph(self) -> float:
     if self.sm is not None and self.sm.seen["carState"]:

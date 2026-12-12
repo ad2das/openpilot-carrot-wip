@@ -11,8 +11,8 @@ Sampling (decided on the hot path with cheap comparisons only):
   light      >=1 det OR >=1 track OR red_likely OR state != none:
              at most 1 per 0.5 s while v_ego >= 1 m/s, 1 per 3 s below;
   background none of the above: at most 1 per 5 s while v_ego >= 3, or 1 per 1 s on the FAR view while v_ego >= 8;
-  transition machine state changed vs the previous processed frame: saved
-             immediately (bypasses the intervals), at most 4 per 10 s.
+  transition machine state changed vs the previous processed frame, or a
+             stopped-lamp correction: shared maximum of 4 per 10 s.
 
 Storage: root <= 1.0 GB (oldest session dirs deleted first, never the current
 one; a current session over 1.0 GB stops recording), and a pause below 5 GB
@@ -165,7 +165,8 @@ class TlvRecorder:
             horizon_y: float, calib_rpy, v_ego, a_ego, yaw_rate, steering_angle_deg,
             left_blinker, right_blinker, dets, tracks, relevant_track_id: int,
             state: int, state_conf: float, red_likely: bool,
-            gated=(), wall_time_iso: str | None = None, red_vote_boxes=None, onset_strict: bool = False) -> bool:
+            gated=(), wall_time_iso: str | None = None, red_vote_boxes=None, onset_strict: bool = False,
+            stopped_match: dict | None = None) -> bool:
     """Queue one view crop if the sampling policy allows it. Never raises."""
     slot: int | None = None
     try:
@@ -178,12 +179,13 @@ class TlvRecorder:
       # next JPEG, so each observation carries its own timestamp and ID.
       if red_vote_boxes:
         rgb = model_input if isinstance(model_input, FramePreprocessor) else model_input[0].transpose(1, 2, 0)
-        self._sign_audit.observe(rgb, _geom_dict(geom), tracks, red_vote_boxes, onset_strict)
+        self._sign_audit.observe(rgb, _geom_dict(geom), tracks, red_vote_boxes, onset_strict,
+                                 relevant_track_id=relevant_track_id, state=state)
 
       light = bool(dets) or bool(tracks) or bool(red_likely) or int(state) != 0
       speed = float(v_ego) if v_ego is not None else 0.0
       reason = None
-      if int(state) != prev_state and self._transition_due(now):
+      if (int(state) != prev_state or stopped_match is not None) and self._transition_due(now):
         reason = "transition"
       elif light and now - self._last_light >= (LIGHT_INTERVAL_S if speed >= STANDSTILL_V_MS else STANDSTILL_INTERVAL_S):
         reason = "light"
@@ -248,6 +250,8 @@ class TlvRecorder:
       }
       if self._sign_audit.pending:
         meta["sign_audit"] = list(self._sign_audit.pending)
+      if stopped_match is not None:
+        meta["stopped_match"] = stopped_match
       try:
         self._queue.put_nowait((slot, meta))
       except queue.Full:

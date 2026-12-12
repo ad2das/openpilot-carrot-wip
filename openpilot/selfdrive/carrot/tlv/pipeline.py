@@ -38,6 +38,11 @@ MAX_CLASSIFY_TRACKS = crops.MAX_LAMP_CROPS
 STANDSTILL_BOX_KEEP_S = 3.0
 STANDSTILL_BOX_MIN_S = 0.5
 STANDSTILL_BOX_VOTE_PROB = 0.80
+# At a stop the template can follow the lit spot from left to right inside
+# a fixed housing. Check the last detector position on the SAME image.
+STOPPED_MATCH_MAX_KPH = 0.3
+STOPPED_MATCH_MAX_AGE_S = 0.3
+STOPPED_MATCH_MIN_PROB = 0.95
 # W134 Addendum C: the real-frame device CPU estimate for 4 refines (~12.9 ms)
 # exceeds the 12 ms budget, so refine only the 2 relevance-first tracks.
 REFINE_TRACKS_2 = True
@@ -239,6 +244,9 @@ class FramePipeline:
     # the tracks voting on a stale box this frame (non-green votes discarded).
     self._standstill_since: float | None = None
     self._standstill_s = 0.0
+    self._stopped_since: float | None = None
+    self.stopped_match_votes = 0
+    self.stopped_match: dict | None = None
     self._stale_box_ids: set[int] = set()
     self.standstill_box_votes = 0
     # Only current, verified red votes are eligible for the recorder audit.
@@ -269,6 +277,8 @@ class FramePipeline:
     self.red_vote_boxes.clear()
     self._standstill_since = None
     self._standstill_s = 0.0
+    self._stopped_since = None
+    self.stopped_match = None
 
   def capture_luma(self, y, width: int) -> None:
     """Copy the full-resolution luma of this frame (y is [height, stride])."""
@@ -287,7 +297,30 @@ class FramePipeline:
       track.anchor_t = float(now)
     track.last_verified_s = float(now)
 
-  def _relocalize(self, now: float, detect: bool) -> None:
+  def _check_stopped_match(self, track: tracker.Track, pred, match, now: float) -> bool:
+    """Only the first refinement after a recent, directly confirmed red."""
+    if (track.track_id != self.last_track_id or track.last_frame != self.frame_idx - 1
+        or track.red_hops or track.inherit_pending_since is not None or not track.votes
+        or track.det_support(now, STANDSTILL_BOX_MIN_S) < 2):
+      return False
+    t, cls, _ = track.votes[-1]
+    if (cls not in tracker.RED_FAMILY or t != track.det_times[-1] or track.red_confirmed_s != t
+        or not 0.0 < now - t <= STOPPED_MATCH_MAX_AGE_S):
+      return False
+    x, y, x2, y2 = pred
+    w, h = x2 - x, y2 - y
+    return (h >= 12.0 and w >= 2 * h and 0.5 * w <= match[0] - x <= w and abs(match[1] - y) <= 0.25 * h
+            and abs(x - track.box[0]) <= 0.1 * w and abs(y - track.box[1]) <= 0.1 * h)
+
+  def _isolated_crop(self, track: tracker.Track, box, geom: crops.ViewGeometry) -> bool:
+    x, y, x2, y2 = box
+    dx, dy = (x2 - x) * crops.LAMP_PAD_FRACTION, (y2 - y) * crops.LAMP_PAD_FRACTION
+    padded = (x - dx, y - dy, x2 + dx, y2 + dy)
+    return (geom.x0 <= padded[0] < padded[2] <= geom.x0 + geom.w
+            and geom.y0 <= padded[1] < padded[3] <= geom.y0 + geom.h
+            and all(t is track or tracker.iou(padded, self._predicted_box(t)) == 0.0 for t in self.tracker.tracks))
+
+  def _relocalize(self, now: float, detect: bool, *, check_jump: bool = False):
     """NCC template re-localisation (W134 Addendum A 2A).
 
     Detect frames: refresh the template of every matched/created track from its
@@ -303,6 +336,7 @@ class FramePipeline:
     # the classify-only frames depend on an accepted refine.
     matched_ids = {tid for _det, tid in self.tracker.last_matches} if detect else set()
     self._verified_ids = set(matched_ids)
+    pending = None
     self.refine_locks = 0
     if rel.enabled and self.luma is not None and self.tracker.tracks:
       rel.prune([t.track_id for t in self.tracker.tracks])
@@ -317,9 +351,14 @@ class FramePipeline:
           break
         if track.track_id in matched_ids:
           continue
-        new_box = rel.refine(self.luma, track, self._predicted_box(track))
+        pred = self._predicted_box(track)
+        new_box = rel.refine(self.luma, track, pred)
         if new_box is not None:
-          self._apply_refined(track, new_box, now)
+          if check_jump and self._check_stopped_match(track, pred, new_box, now):
+            # Defer re-anchoring until both crops have been classified.
+            pending = (track, new_box)
+          else:
+            self._apply_refined(track, new_box, now)
           self._verified_ids.add(track.track_id)
           locks += 1
       self.refine_locks = locks
@@ -338,6 +377,7 @@ class FramePipeline:
           and now - track.last_verified_s <= STANDSTILL_BOX_KEEP_S):
         self._verified_ids.add(track.track_id)
         self._stale_box_ids.add(track.track_id)
+    return pending
 
   @staticmethod
   def geometry(view: str, horizon_y: float, width: int, height: int, focal_px: float,
@@ -461,31 +501,37 @@ class FramePipeline:
               and x2 <= far_geom.x0 + far_geom.w and y2 <= far_geom.y0 + far_geom.h)
     return "far" if inside else "near"
 
-  def _classify_tracks(self, now: float, geom: crops.ViewGeometry) -> None:
+  def _classify_tracks(self, now: float, geom: crops.ViewGeometry, pending=None) -> bool:
     """Re-classify up to 4 tracked lights from THIS frame, any view.
 
-    W134 Addendum C (safety): a track is classified ONLY if its box is verified
-    on this frame (detector match OR accepted refine). A rejected/skipped refine
-    gets no crop and no vote, so a lamp colour is never read from a box whose
-    position was not confirmed this frame.
+    Use detector matches, accepted refinements and the bounded standstill
+    fallback. Return True only if a pending refinement was rejected.
     """
     self.red_vote_boxes.clear()
+    self.stopped_match = None
     classifier = self.classifier
     if classifier is None or not self.tracker.tracks:
-      return
+      return False
     ordered = [t for t in self._classify_order() if t.track_id in self._verified_ids]
     if not ordered:
-      return
+      return False
     boxes = [self._predicted_box(t) for t in ordered]
+    if pending is not None and ordered[0] is pending[0]:
+      original = boxes[0]
+      boxes[0] = pending[1]
+      # Never displace a real track, borrow another lamp or schedule a second pass.
+      if len(boxes) < MAX_CLASSIFY_TRACKS and all(self._isolated_crop(ordered[0], b, geom) for b in (original, boxes[0])):
+        boxes.append(original)
     batch, count = self.lamp_crops.build(self.preprocess, geom, boxes)
     if count == 0:
-      return
+      return False
     logits = classifier.classify(batch)
     if logits is None:
-      return
+      return False
     _softmax_rows_into(self._classifier_probs, logits)
     votes: list[tuple[int, int, float]] = []
     filled = getattr(self.lamp_crops, "filled_indices", None)
+    corrected = False
     for i in range(min(count, len(ordered))):
       track_idx = filled[i] if filled is not None and i < len(filled) else i
       if track_idx >= len(ordered):
@@ -494,6 +540,18 @@ class FramePipeline:
       row = self._classifier_probs[i]
       cls = vote_class(row)
       prob = float(row[cls])
+      if (track_idx == 0 and cls == tracker.LampClass.OFF and len(boxes) > len(ordered)
+          and filled and filled[-1] == len(ordered)):
+        # OFF is the only replaceable result. Keep every red, yellow, arrow
+        # and green from the matched box, even when its confidence is low.
+        prior = self._classifier_probs[count - 1]
+        alt = vote_class(prior)
+        if alt in tracker.GREEN_FAMILY and prior[alt] >= STOPPED_MATCH_MIN_PROB:
+          self.stopped_match = {"id": track.track_id, "t_mono": float(now), "match_box": boxes[0],
+                                "off_prob": prob, "box": boxes[-1], "cls": int(alt), "prob": float(prior[alt])}
+          cls, prob = alt, float(prior[alt])
+          corrected = True
+          self.stopped_match_votes += 1
       if track.track_id in self._stale_box_ids:
         # W153: a standstill stale-box vote is recorded ONLY when it is a
         # confident green. Red/yellow/OFF/low-p votes are dropped: a stale red
@@ -507,11 +565,12 @@ class FramePipeline:
         self.red_vote_boxes[track.track_id] = boxes[track_idx]
       votes.append((track.track_id, cls, prob))
     self.tracker.record_votes(now, votes)
+    return corrected
 
   def infer(self, view: str, geom: crops.ViewGeometry, *, image_width: int, path_x=(), path_y=(),
             left_intent: bool = False, now: float | None = None, detect: bool = True,
             horizon_y: float | None = None, gate_enabled: bool = False,
-            v_ego_kph: float | None = None) -> FrameOutput:
+            v_ego_kph: float | None = None, stopped: bool = False) -> FrameOutput:
     started = time.perf_counter()
     infer_started = time.perf_counter()
     raw = self.backend.infer(self.preprocess.model_input) if detect else []
@@ -567,10 +626,23 @@ class FramePipeline:
       # crop's model-space focal (geom.focal_px = focal / geom.scale).
       self.tracker.update(self.frame_idx, dets, view, geom.focal_px * geom.scale, now=now, predict=predict,
                           anchor=anchor, crop_box=crop_box, frame_box=frame_box)
-    # W134 Addendum A: re-locate tracks between detects (and refine un-matched
-    # tracks on a detect) BEFORE the lamp crops so _classify_tracks uses them.
-    self._relocalize(now, detect)
-    self._classify_tracks(now, geom)
+    # This narrower check requires a current standstill indication in addition
+    # to the speed bound. It never changes the existing W153 fallback.
+    if stopped and v_ego_kph is not None and abs(float(v_ego_kph)) <= STOPPED_MATCH_MAX_KPH:
+      if self._stopped_since is None:
+        self._stopped_since = now
+    else:
+      self._stopped_since = None
+    check_jump = (not detect and not left_intent and self._stopped_since is not None
+                  and now - self._stopped_since >= STANDSTILL_BOX_MIN_S
+                  and self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft))
+    pending = self._relocalize(now, detect, check_jump=check_jump)
+    corrected = self._classify_tracks(now, geom, pending)
+    if pending is not None:
+      if corrected:
+        self.refine_locks -= 1
+      else:
+        self._apply_refined(*pending, now)
 
     live = [(t, int(t.cls), float(t.score)) for t in self.tracker.tracks
             if int(t.cls) != int(tracker.LampClass.OFF)]

@@ -35,6 +35,14 @@ def _yellow_panel(side: np.ndarray, h: int) -> bool:
           and np.count_nonzero(panel) >= 0.8 * panel.size)
 
 
+def _another_red(strip: np.ndarray, h: int) -> bool:
+  """Keep a possible paired signal even if the second head was never tracked."""
+  r, g, b = strip.astype(np.int16).transpose(2, 0, 1)
+  # Strong red excludes the amber panel itself. Err toward retaining the
+  # candidate when a separate patch of red lies on the same horizontal bar.
+  return np.count_nonzero((r >= 140) & (r >= 2 * g) & (2 * r >= 3 * b)) >= 0.1 * h * h
+
+
 def sign_pattern(rgb: np.ndarray | FramePreprocessor, box, geom: dict) -> str | None:
   """Map one full-frame track to a complete patch in the current recorder view."""
   scale = geom["scale"]
@@ -60,7 +68,11 @@ def sign_pattern(rgb: np.ndarray | FramePreprocessor, box, geom: dict) -> str | 
   # A saturated red lamp by itself can also have a large white core.
   if w <= 2.6 * h and np.count_nonzero((r > 215) & (g > 160) & (b > 118)) >= 0.18 * w * h:
     if y >= h // 2 and y2 + h // 2 <= rgb.shape[0] and x2 + 3 * h <= rgb.shape[1]:
-      if _yellow_panel(rgb[y - h // 2:y2 + h // 2, x2:x2 + 3 * h], h):
+      strip = rgb[y - h // 2:y2 + h // 2]
+      if _yellow_panel(strip[:, x2:x2 + 3 * h], h):
+        if (_another_red(strip[:, max(0, x - 10 * h):max(0, x - h // 2)], h)
+            or _another_red(strip[:, x2 + h // 2:x2 + 10 * h], h)):
+          return None
         return "disc_panel"
 
   # Broad, adjacent colour bands on a text board. Require more than a
@@ -102,7 +114,8 @@ class SignAudit:
     self.hits: deque[tuple[int, float]] = deque(maxlen=128)
     self.pending: deque[dict] = deque(maxlen=128)
 
-  def observe(self, rgb, geom: dict, tracks, boxes: dict, onset_strict: bool) -> None:
+  def observe(self, rgb, geom: dict, tracks, boxes: dict, onset_strict: bool, *,
+              relevant_track_id: int = -1, state: int = 0) -> None:
     for track in tracks:
       box = boxes.get(track.track_id)
       if box is None or not track.votes:
@@ -124,8 +137,13 @@ class SignAudit:
       shadow = replace(track, votes=votes)
       before = track.classifier_confirmed(now, onset_strict)
       after = shadow.classifier_confirmed(now, onset_strict)
+      # The next admitted image may belong to a different track. Include
+      # the actual selection and the evidence window at the time of the vote.
+      evidence = [(float(t), int(c), float(p), t in times) for t, c, p in track.votes
+                  if now - tracker.CLASSIFIER_RED_CONFIRM_WINDOW_S < t <= now]
       self.pending.append({
         "id": int(track.track_id), "t_mono": float(now), "box": list(box),
+        "relevant_track_id": int(relevant_track_id), "state": int(state), "votes": evidence,
         "cls": int(cls), "prob": float(prob), "pattern": pattern, "onset_strict": bool(onset_strict),
         "red": before is not None and before[0] in tracker.RED_FAMILY,
         "shadow_red": after is not None and after[0] in tracker.RED_FAMILY,

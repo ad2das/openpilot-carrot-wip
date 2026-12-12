@@ -53,7 +53,8 @@ def make_track(vote=None) -> tracker.Track:
 
 
 def offer(rec, now, *, v_ego=10.0, state=0, dets=None, tracks=None, red_likely=False,
-          state_conf=0.0, relevant_track_id=-1, model_input=None, gated=(), view="far", red_vote_boxes=None) -> bool:
+          state_conf=0.0, relevant_track_id=-1, model_input=None, gated=(), view="far", red_vote_boxes=None,
+          stopped_match=None) -> bool:
   return rec.offer(
     model_input if model_input is not None else make_input(),
     now=now, frame_id=1, view=view, raised=False, geom=GEOM,
@@ -61,7 +62,7 @@ def offer(rec, now, *, v_ego=10.0, state=0, dets=None, tracks=None, red_likely=F
     v_ego=v_ego, a_ego=0.0, yaw_rate=0.0, steering_angle_deg=0.0,
     left_blinker=False, right_blinker=False,
     dets=list(dets or []), tracks=list(tracks or []),
-    relevant_track_id=relevant_track_id, state=state, state_conf=state_conf, red_vote_boxes=red_vote_boxes,
+    relevant_track_id=relevant_track_id, state=state, state_conf=state_conf, red_vote_boxes=red_vote_boxes, stopped_match=stopped_match,
     red_likely=red_likely, gated=list(gated), wall_time_iso="2026-01-01T00:00:00.000+09:00",
   )
 
@@ -125,17 +126,37 @@ def test_sign_observations_survive_recording_throttle_and_track_switch(tmp_path)
     assert offer(rec, 100.0, tracks=[track])
     for t in (100.1, 100.2, 100.3):
       track.votes.append((t, 0, 0.95))
-      assert not offer(rec, t, tracks=[track], model_input=data, red_vote_boxes={1: box})
+      assert not offer(rec, t, tracks=[track], model_input=data, red_vote_boxes={1: box}, relevant_track_id=1)
     assert offer(rec, 100.6, state=1, relevant_track_id=2)
     assert offer(rec, 101.2, state=1, relevant_track_id=2)
     assert rec.wait_idle()
     rows = read_index(str(tmp_path))
     audit = rows[1]["sign_audit"]
     assert [row["id"] for row in audit] == [1, 1, 1]
+    assert audit[-1]["relevant_track_id"] == 1 and audit[-1]["state"] == 0
+    assert rows[1]["relevant_track_id"] == 2 and rows[1]["state"] == 1
+    assert audit[-1]["votes"] == [[t, 0, 0.95, True] for t in (100.1, 100.2, 100.3)]
     assert audit[-1]["red"] and not audit[-1]["shadow_red"]
     assert audit[-1]["likely"] and not audit[-1]["shadow_likely"]
     assert "sign_audit" not in rows[2]
     assert track.classifier_confirmed(100.3)[0] == 0
+  finally:
+    rec.close()
+
+
+def test_stopped_match_is_saved_on_its_own_image_within_transition_budget(tmp_path):
+  rec = make_recorder(tmp_path)
+  try:
+    assert offer(rec, 100., state=1, v_ego=0.)
+    for n in range(1, recorder.TRANSITION_MAX + 1):
+      saved = offer(rec, 100. + n * .1, state=1, v_ego=0., stopped_match={"id": n})
+      assert saved == (n < recorder.TRANSITION_MAX)
+      assert rec.wait_idle()
+    assert offer(rec, 104., state=1, v_ego=0.)
+    assert rec.wait_idle()
+    rows = read_index(str(tmp_path))
+    assert [row["stopped_match"]["id"] for row in rows[1:-1]] == list(range(1, recorder.TRANSITION_MAX))
+    assert "stopped_match" not in rows[-1]
   finally:
     rec.close()
 
