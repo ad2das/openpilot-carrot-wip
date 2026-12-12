@@ -162,6 +162,7 @@ class FakeSM(dict):
     self.alive = dict.fromkeys(services, True)
     self.updated = dict.fromkeys(services, True)
     self.recv_time = dict.fromkeys(services, 100.0)
+    self.logMonoTime = dict.fromkeys(services, int(time.monotonic() * 1e9))
 
 
 def tlv_message(state: str = "green", conf: float = 0.75, status: str = "running", box=BOX,

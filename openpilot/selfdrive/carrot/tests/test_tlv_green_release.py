@@ -342,6 +342,7 @@ def make_serv(detect_mode: int = 2) -> CarrotServ:
 def released_message(*args, **kw):
   msg = tlv_message(*args, **kw)
   msg.relevantReleased = True
+  msg.releaseMovement = "straight"
   msg.relevantVoteCls = GREEN
   msg.relevantVoteProb = 0.9
   msg.relevantVoteAgeMs = 60
@@ -485,6 +486,24 @@ def test_highway_gate_still_wins_over_a_release(monkeypatch):
   assert serv.tlv_release_clears == 0
 
 
+@pytest.mark.parametrize("state,left", [("green", False), ("greenLeft", True)])
+def test_confirmed_green_expires_in_transit(monkeypatch, state, left):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = make_serv(2)
+  for _ in range(2):
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("red")))
+  msg = tlv_message(state, go_after_red=True)
+  msg.relevantVoteAgeMs = 190
+  sm = FakeSM(carrotTlv=msg, carState=SimpleNamespace(leftBlinker=left))
+  clock[0] += .12
+  serv._update_tlv_fusion(sm)
+  assert serv.traffic_state == 1
+  sm.logMonoTime["carrotTlv"] = int(clock[0] * 1e9)
+  serv._update_tlv_fusion(sm)
+  assert serv.traffic_state == (3 if left else 2)
+
+
 def test_w143_green_confirm_is_unchanged(monkeypatch):
   """The existing 4-vote green confirm must still work through the same path."""
   clock = [100.0]
@@ -615,6 +634,8 @@ def test_no_cue_never_latches(monkeypatch):
 
 def _voted(msg, cls, prob=0.86):
   """Release vote telemetry as tlvd publishes it (relevantVoteCls/Prob)."""
+  if cls == LEFT:
+    msg.releaseMovement = "left"
   msg.relevantVoteCls = int(cls)
   msg.relevantVoteProb = float(prob)
   return msg
@@ -726,6 +747,66 @@ def test_fast_go_still_needs_the_model_cue(monkeypatch):
   assert serv.tlv_fast_go_count == 0
 
 
+def test_delayed_cue_cannot_borrow_a_sticky_release(monkeypatch):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = _armed(_fast_serv(), clock)
+  _fast_publish(serv, clock, _released(), ts=0)
+  msg = _released()
+  msg.releaseMovement = "none"  # No complete run, or an older producer.
+  _fast_publish(serv, clock, msg, ts=2)
+  assert not serv.tlv_release_latched
+  assert (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+  _fast_publish(serv, clock, _released(), ts=2)
+  assert serv.tlv_release_latched
+  _fast_publish(serv, clock, msg, ts=0)
+  assert serv.tlv_release_latched and serv.traffic_state == 2
+  assert serv.tlv_fast_go_count == 1
+
+
+@pytest.mark.parametrize("left", [True, False])
+def test_combined_green_cannot_change_movement_during_delivery(monkeypatch, left):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = _armed(_fast_serv(), clock)
+  msg = _voted(_released(), GREEN_LEFT)
+  msg.releaseMovement = "straight" if left else "left"
+  _fast_publish(serv, clock, msg, ts=2, left=left)
+  assert serv.traffic_state == 1 and not serv.tlv_release_latched
+
+
+@pytest.mark.parametrize("failure", ["suspended", "invalid", "lost", "box", "intent", "timeout", "disabled"])
+def test_interruption_cancels_fast_go_and_cannot_reuse_the_latch(monkeypatch, failure):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = _armed(_fast_serv(), clock)
+  _fast_publish(serv, clock, _released())
+  assert serv.tlv_release_latched and serv.traffic_state == 2
+  sm = _fast_sm(_released(), ts=0)
+  if failure == "suspended":
+    sm["carrotTlv"].status = "suspended"
+  elif failure == "invalid":
+    sm.valid["carrotTlv"] = False
+  elif failure == "lost":
+    sm["carrotTlv"].relevantTrackId = -1
+  elif failure == "box":
+    sm["carrotTlv"].relevantBox.x2 = 0
+  elif failure == "intent":
+    sm["carState"].leftBlinker = True
+  elif failure == "timeout":
+    clock[0] += .4
+    sm.updated["carrotTlv"] = False
+  else:
+    serv.tlv_detect_mode = 0
+    serv.tlv_detect_mode_poll = clock[0]
+  serv._update_tlv_fusion(sm)
+  assert not serv.tlv_release_latched and serv.traffic_state != 2
+  serv.tlv_detect_mode = 2
+  _fast_publish(serv, clock, _released(), ts=0)
+  _fast_publish(serv, clock, _released(), ts=0)
+  assert (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+
+
 def test_fast_go_unlatches_on_a_new_red_vote(monkeypatch):
   clock = [100.0]
   monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
@@ -819,6 +900,14 @@ def test_lead_or_noncruise_transition_is_not_a_model_start(other):
   serv = make_serv()
   assert not serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=5))
   assert not serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=other))
+
+
+@pytest.mark.parametrize("next_state", [0, 3, 5])
+def test_leaving_cruise_revokes_an_unconsumed_start_edge(next_state):
+  serv = make_serv()
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=5))
+  assert serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=2))
+  assert not serv._tlv_model_start_cue(sm_with_cue(ts=0, xstate=next_state))
 
 
 def test_invalid_plan_breaks_continuity():

@@ -248,6 +248,37 @@ def test_repeated_publish_rechecks_history_intent_and_suspension(monkeypatch):
   assert sent == [True, False, False, False, False]
 
 
+@pytest.mark.parametrize("left", [False, True])
+def test_sticky_release_and_current_permission_are_distinct_on_the_wire(monkeypatch, left):
+  now = 200.
+  runner = build_runner()
+  runner._left_intent = lambda: left
+  sent = []
+  runner.pub = SimpleNamespace(send=lambda _, msg: sent.append(msg.to_bytes()))
+  p = runner.pipeline
+  tr = tracker.Track(track_id=8, first_frame=0, last_frame=0, cls=0, score=.95,
+                     box=(950., 260., 974., 270.), view="far", focal_px=2648.)
+  tr.red_confirmed_s = 190.
+  p.tracker.tracks = [tr]
+  p.last_track_id = tr.track_id
+  p.last_state = tracker.SignalState.red
+  monkeypatch.setattr(tlvd.time, "monotonic", lambda: now)
+  direction = "left" if left else "straight"
+  for i in range(9):
+    now += .15
+    tr.votes.append((now, tracker.LampClass.GREEN_LEFT, .6 if i == 4 else .9))
+    p._update_release(tr, now, left)
+    runner._publish("running", "")
+    with messaging.log.Event.from_bytes(sent[-1]) as msg:
+      assert msg.carrotTlv.relevantReleased == (i >= 3)
+      assert str(msg.carrotTlv.releaseMovement) == (direction if i in (3, 8) else "none")
+  now += .31
+  runner._publish("running", "")
+  with messaging.log.Event.from_bytes(sent[-1]) as msg:
+    assert msg.carrotTlv.relevantReleased
+    assert str(msg.carrotTlv.releaseMovement) == "none"
+
+
 def test_go_after_red_requires_this_lamps_recent_green(monkeypatch):
   now = 200.
   runner = build_runner()
@@ -267,7 +298,8 @@ def test_go_after_red_requires_this_lamps_recent_green(monkeypatch):
   p.tracker.tracks = [tr]
   p.last_track_id = p.confirmed_go_track_id = tr.track_id
   p.last_state = tracker.SignalState.greenLeft
-  tr.votes.append((now, tracker.LampClass.GREEN_LEFT, .9))
+  for delta in (.75, .5, .25, 0.):
+    tr.votes.append((now - delta, tracker.LampClass.GREEN_LEFT, .9))
   monkeypatch.setattr(tlvd.time, "monotonic", lambda: now)
   runner._publish("running", "")
   p.confirmed_go_track_id = 7

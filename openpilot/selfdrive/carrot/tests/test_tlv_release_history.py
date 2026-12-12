@@ -116,6 +116,33 @@ def test_bad_probability_cannot_lift_the_hold(bad_prob):
   assert not out.released
 
 
+@pytest.mark.parametrize("classes,state,straight,left", [
+  ((GREEN, GREEN, GREEN_LEFT, GREEN_LEFT), SignalState.greenLeft, True, False),
+  ((GREEN, GREEN, GREEN, GREEN_LEFT), SignalState.green, True, False),
+  ((GREEN_LEFT,) * 4, SignalState.greenLeft, True, True),
+  ((LEFT,) * 4, SignalState.left, False, True),
+  ((GREEN_LEFT, LEFT, LEFT, GREEN_LEFT), SignalState.greenLeft, False, True),
+  ((GREEN, GREEN, GREEN, LampClass.YELLOW), SignalState.green, False, False),
+])
+def test_normal_go_needs_the_confirmed_movement(classes, state, straight, left):
+  votes = [(t, cls, .9) for t, cls in zip((99., 99.3, 99.7, 100.), classes, strict=True)]
+  pipe, _ = _release_pipe(100., votes)
+  pipe.last_state = state
+  tr = pipe.tracker.tracks[0]
+  assert pipe.current_go_evidence(tr, 100., False) is straight
+  assert pipe.current_go_evidence(tr, 100., True) is left
+  pipe.interrupt_release(100.)
+  assert not pipe.current_go_evidence(tr, 100., left)
+
+
+def test_normal_go_rechecks_the_oldest_vote_between_publications():
+  pipe, _ = _release_pipe(100., [(t, GREEN, .9) for t in (98.45, 99., 99.5, 100.)])
+  tr = pipe.tracker.tracks[0]
+  pipe.last_state = SignalState.green
+  assert pipe.current_go_evidence(tr, 100., False)
+  assert not pipe.current_go_evidence(tr, 100.1, False)
+
+
 def test_short_interruption_requires_four_new_greens_without_forgetting_red():
   pipe, out = _release_pipe(100.0, green_run(100.0), red_time=99.0)
   assert out.released

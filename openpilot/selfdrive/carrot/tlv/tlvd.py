@@ -760,31 +760,29 @@ class TlvRunner:
     out.redSustain = int(self.pipeline.red_sustain_total)
     # A publish can repeat an earlier inference across a turn-intent change
     # or the end of the track's red-history window.
+    left_intent = self._left_intent()
     out.relevantReleased = bool(
       status == STATUS_RUNNING and getattr(self.pipeline, "last_released", False)
       and self.pipeline.last_track_id == self.pipeline.release_track_id
-      and self.pipeline.release_left_intent == self._left_intent()
+      and self.pipeline.release_left_intent == left_intent
       and self.pipeline.tracker.go_after_red(self.pipeline.last_track_id, now)
     )
-    # W143 vote telemetry: the relevant track's latest lamp vote at publish.
+    # W150b may bridge an OFF or a weak green to prevent re-braking. A
+    # consumer still waiting for a cue must check the current votes afresh.
+    out.releaseMovement = "none"
     vote_cls, vote_prob, vote_age_ms = -1, 0.0, 0
-    confirmed_go = (status == STATUS_RUNNING
-                    and self.pipeline.last_state in (tracker.SignalState.green, tracker.SignalState.greenLeft, tracker.SignalState.left)
-                    and self.pipeline.last_track_id >= 0 and self.pipeline.last_track_id == self.pipeline.confirmed_go_track_id)
-    fresh_go = False
-    if self.pipeline.last_track_id >= 0:
-      track = self.pipeline.tracker.track_by_id(self.pipeline.last_track_id)
-      if track is not None and track.votes:
-        t, vote_cls, vote_prob = track.votes[-1]
-        vote_age_ms = int(min(65535, max(0, int(round((now - t) * 1000.0)))))
-        if confirmed_go:
-          allowed = tracker.LEFT_RELEASE_CLASSES if self._left_intent() else tracker.GREEN_FAMILY
-          fresh_go = 0 <= now - t <= tracker.GREEN_VOTE_MAX_AGE_S and vote_cls in allowed
+    track = self.pipeline.tracker.track_by_id(self.pipeline.last_track_id) if self.pipeline.last_track_id >= 0 else None
+    if track is not None and track.votes:
+      t, vote_cls, vote_prob = track.votes[-1]
+      vote_age_ms = min(65535, max(0, round((now - t) * 1000.0))) if math.isfinite(t) else 65535
+      if out.relevantReleased and self.pipeline.current_release_start(track, now, left_intent) is not None:
+        out.releaseMovement = "left" if left_intent else "straight"
     # A held state or the red history of a different lamp cannot initiate
     # a start. Detector-only configurations have no classifier telemetry.
     out.goAfterRed = bool(
-      confirmed_go and (fresh_go or self.pipeline.classifier is None)
-      and self.pipeline.tracker.go_after_red(self.pipeline.last_track_id, now)
+      status == STATUS_RUNNING and track is not None and track.track_id == self.pipeline.confirmed_go_track_id
+      and self.pipeline.current_go_evidence(track, now, left_intent)
+      and self.pipeline.tracker.go_after_red(track.track_id, now)
     )
     out.relevantVoteCls = int(vote_cls)
     out.relevantVoteProb = float(vote_prob)

@@ -184,6 +184,7 @@ class CarrotServ:
   # W150: release-latch defaults, so a CarrotServ built with __new__ by tests
   # and tools (which skips __init__) reads a defined value.
   tlv_release_latched = False
+  tlv_release_left = False
   tlv_release_track_id = -1
   tlv_release_clears = 0
   tlv_stop_go = 0
@@ -588,12 +589,14 @@ class CarrotServ:
       except Exception:
         self.tlv_stop_go = 0
     if self.tlv_detect_mode < 1:
+      self._release_unlatch()
       self.tlv_det_support = 0
       return
     # W148: on an expressway the TLV feeds nothing. Clear a held src-1 state so
     # the coast cap, red stop/hold, starts and the green chime all turn off
     # together; navi-sourced (src 0) states are not touched.
     if self._update_tlv_highway_gate(now):
+      self._release_unlatch()
       self.tlv_top_exit = None
       self.tlv_det_support = 0
       if self.traffic_state_src == 1:
@@ -604,13 +607,18 @@ class CarrotServ:
         self.traffic_light_count = -1
       return
     if not (sm.seen['carrotTlv'] and sm.alive['carrotTlv'] and sm.valid['carrotTlv']):
+      self._release_unlatch()
       self.tlv_det_support = 0
       return
+    if self.tlv_release_latched and (not self._tlv_fresh_source(sm, 'carrotTlv', now)
+                                     or self.tlv_release_left != self._tlv_left_intent(sm)):
+      self._release_unlatch()
     if not sm.updated['carrotTlv']:
       return
     msg = sm['carrotTlv']
     status_raw = int(msg.status.raw)
     if status_raw != 1:  # Status.running only
+      self._release_unlatch()
       # WHOLE1: tlvd suspends itself (status 2) on CPU contention for 1.1-1.2 s
       # and publishes status=suspended (no detections) every loop, so the last
       # accepted red never reaches this branch and used to fall out of
@@ -632,6 +640,7 @@ class CarrotServ:
     # W138: require the relevant track and a non-degenerate relevantBox; dets[0]
     # is no longer a fallback (it may be an unrelated light).
     if int(msg.relevantTrackId) < 0:
+      self._release_unlatch()
       self.tlv_range_m = 0.0
       self._tlv_rel_loss_hold(sm, msg, now)
       self._tlv_top_exit_hold(sm, now)
@@ -640,6 +649,7 @@ class CarrotServ:
       return
     rb = msg.relevantBox
     if not (float(rb.x2) > float(rb.x1) and float(rb.y2) > float(rb.y1)):
+      self._release_unlatch()
       self.tlv_range_m = 0.0
       self._tlv_rel_loss_hold(sm, msg, now)
       self._tlv_top_exit_hold(sm, now)
@@ -666,6 +676,7 @@ class CarrotServ:
       was_fast_go = keep_latch and (self.traffic_state, self.traffic_state_src) == (2, 1)
       self._clear_tlv_red()
       self.tlv_release_latched = True
+      self.tlv_release_left = self._tlv_left_intent(sm)
       self.tlv_release_track_id = track_id
       if not keep_latch:
         self.tlv_release_clears += 1
@@ -714,7 +725,8 @@ class CarrotServ:
     # 120 s (goAfterRed). Otherwise keep the PREVIOUS traffic_state: storing 0
     # would erase a confirmed red and kill the later red->green/left edge,
     # while holding the previous value can never create a start edge.
-    if color in (TLV_COLOR_GREEN, TLV_COLOR_LEFT) and not bool(msg.goAfterRed):
+    if color in (TLV_COLOR_GREEN, TLV_COLOR_LEFT) and (
+        not bool(msg.goAfterRed) or not self._tlv_fresh_source(sm, 'carrotTlv', now, msg.relevantVoteAgeMs * 0.001)):
       if self.traffic_state_src != 1:
         self.tlv_det_support = 0
       return
@@ -824,7 +836,10 @@ class CarrotServ:
     # itself initiate a release when a model cue arrives much later.
     if not self._tlv_fresh_source(sm, 'carState', now) or sm['carState'].gasPressed or sm['carState'].brakePressed:
       return False
-    allowed = LEFT_RELEASE_CLASSES if self._tlv_left_intent(sm) else TLV_FAST_GO_VOTE_CLASSES
+    left = self._tlv_left_intent(sm)
+    if str(getattr(msg, "releaseMovement", "none")) != ("left" if left else "straight"):
+      return False
+    allowed = LEFT_RELEASE_CLASSES if left else TLV_FAST_GO_VOTE_CLASSES
     return (int(msg.relevantVoteCls) in allowed
             and GREEN_RELEASE_PROB <= float(msg.relevantVoteProb) <= 1.0
             and self._tlv_fresh_source(sm, 'carrotTlv', now, msg.relevantVoteAgeMs * 0.001))
@@ -856,6 +871,8 @@ class CarrotServ:
       state = int(xs.raw if hasattr(xs, "raw") else xs)
       if self.tlv_last_stopped is True and state == TLV_XCRUISE:
         self.tlv_xstate_left_at = sm.logMonoTime['longitudinalPlan'] / 1e9
+      elif state != TLV_XCRUISE:
+        self.tlv_xstate_left_at = -1e9
       self.tlv_last_stopped = state == TLV_XSTOPPED
     if traffic not in (0, 2):
       self.tlv_xstate_left_at = self.tlv_green_event_at = -1e9
@@ -887,7 +904,14 @@ class CarrotServ:
 
   def _release_unlatch(self) -> None:
     """W150: end a cue-gated release; the red is accepted again as today."""
+    if self.tlv_release_latched and (self.traffic_state, self.traffic_state_src) == (2, 1):
+      # Do not carry an early GO through a suspension, missing track or
+      # movement change. A normal confirmation can take over on this tick.
+      self.traffic_state = self.traffic_state_src = 0
+      self.tlv_hold_until = self.tlv_range_m = 0.0
+      self.traffic_light_count = -1
     self.tlv_release_latched = False
+    self.tlv_release_left = False
     self.tlv_release_track_id = -1
 
   def calculate_current_speed(self, left_dist, safe_speed_kph, safe_time, safe_decel_rate):

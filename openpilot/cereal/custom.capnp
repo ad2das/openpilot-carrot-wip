@@ -310,16 +310,24 @@ struct CarrotTlv @0xa4f1eb3323f5f582 {
 	relevantDetSupport @20 :UInt8;
 	# W139c cumulative frames an already-confirmed red was sustained by a red vote on the relevant track.
 	redSustain @21 :UInt32;
-	# W143 latest lamp vote of the relevant track at publish time (telemetry only).
+	# Latest lamp vote of the relevant track at publish time.
 	relevantVoteCls @22 :Int8;
 	relevantVoteProb @23 :Float32;
 	relevantVoteAgeMs @24 :UInt16;
-	# W150: the relevant track's newest 3 votes were all green-family/left at
-	# prob >= 0.80 with no newer red vote, so a held red was released this frame.
-	# A release only lifts the red (state -> none); it never starts the car.
+	# Maintains a release already accepted by the consumer across weak
+	# compatible votes. This flag alone cannot initiate a new release.
 	relevantReleased @25 :Bool;
 	# Fused monocular range (metres) to the relevant track (width + calibrated grade-compensated elevation; 0 when unknown).
 	relevantRangeM @26 :Float32;
+	# Only a current run of four matching votes at >= 0.75 can supply a
+	# movement. A held indication or an older producer defaults to none.
+	releaseMovement @27 :ReleaseMovement;
+
+	enum ReleaseMovement {
+		none @0;
+		straight @1;
+		left @2;
+	}
 
 	enum Status {
 		off @0;

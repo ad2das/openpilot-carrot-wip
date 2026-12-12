@@ -756,8 +756,37 @@ class FramePipeline:
     if self._release_after <= now - tracker.GREEN_CONFIRM_WINDOW_S:
       return True
     group = (tracker.LampClass.LEFT,) if state == tracker.SignalState.left else tracker.GREEN_FAMILY
-    times = [t for t, cls, _ in track.votes if self._release_after < t <= now and cls in group]
-    return len(times) >= tracker.GREEN_CONFIRM_VOTES and times[-1] - times[0] >= tracker.GREEN_CONFIRM_MIN_SPAN_S
+    return self._has_go_votes(track, group, now)
+
+  def _has_go_votes(self, track: tracker.Track, group: tuple, now: float) -> bool:
+    after = max(self._release_after, now - tracker.GREEN_CONFIRM_WINDOW_S)
+    times = [t for t, cls, p in track.votes if after < t <= now and cls in group and 0 < p <= 1.]
+    return (len(times) >= tracker.GREEN_CONFIRM_VOTES and times[-1] - times[0] >= tracker.GREEN_CONFIRM_MIN_SPAN_S
+            and all(a < b for a, b in zip(times, times[1:], strict=False)))
+
+  def current_go_evidence(self, track: tracker.Track, now: float, left_intent: bool) -> bool:
+    """A combined green may pool straight votes for colour, but a left turn needs arrows."""
+    states = (tracker.SignalState.left, tracker.SignalState.greenLeft) if left_intent else (
+      tracker.SignalState.green, tracker.SignalState.greenLeft)
+    if self.last_state not in states or self.last_red_likely:
+      return False
+    if self.classifier is None:
+      return True  # detector-only configuration
+    if not track.votes:
+      return False
+    t, cls, p = track.votes[-1]
+    allowed = tracker.LEFT_RELEASE_CLASSES if left_intent else tracker.GREEN_FAMILY
+    return (0 <= now - t <= tracker.GREEN_VOTE_MAX_AGE_S and cls in allowed and 0 < p <= 1.
+            and self._has_go_votes(track, allowed, now))
+
+  def current_release_start(self, track: tracker.Track, now: float, left_intent: bool) -> float | None:
+    """A new release needs a complete, recent run even when the flag is held."""
+    allowed = tracker.LEFT_RELEASE_CLASSES if left_intent else tracker.GREEN_FAMILY
+    start = track.release_run_start(allowed)
+    if (start is not None and max(now - tracker.GREEN_CONFIRM_WINDOW_S, self._release_after) < start
+        and 0 <= now - track.votes[-1][0] <= tracker.GREEN_VOTE_MAX_AGE_S):
+      return start
+    return None
 
   def _update_release(self, track: tracker.Track | None, now: float, left_intent: bool) -> None:
     allowed = tracker.LEFT_RELEASE_CLASSES if left_intent else tracker.GREEN_FAMILY
@@ -765,9 +794,8 @@ class FramePipeline:
       if (self.last_released and self.release_track_id == track.track_id and self.release_left_intent == left_intent
           and not track.release_conflict_since(self.release_run_start, allowed)):
         return
-      start = track.release_run_start(allowed)
-      if (start is not None and max(now - tracker.GREEN_CONFIRM_WINDOW_S, self._release_after) < start
-          and 0 <= now - track.votes[-1][0] <= tracker.GREEN_VOTE_MAX_AGE_S):
+      start = self.current_release_start(track, now, left_intent)
+      if start is not None:
         self.last_released = True
         self.release_track_id = track.track_id
         self.release_run_start = start
