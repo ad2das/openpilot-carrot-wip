@@ -760,10 +760,12 @@ class TlvRunner:
     out.redSustain = int(self.pipeline.red_sustain_total)
     # A publish can repeat an earlier inference across a turn-intent change
     # or the end of the track's red-history window.
-    left_intent = self._left_intent()
+    released = status == STATUS_RUNNING and getattr(self.pipeline, "last_released", False)
+    confirmed = (status == STATUS_RUNNING and self.pipeline.last_track_id >= 0
+                 and self.pipeline.last_track_id == getattr(self.pipeline, "confirmed_go_track_id", -1))
+    left_intent = self._left_intent() if released or confirmed else False
     out.relevantReleased = bool(
-      status == STATUS_RUNNING and getattr(self.pipeline, "last_released", False)
-      and self.pipeline.last_track_id == self.pipeline.release_track_id
+      released and self.pipeline.last_track_id == self.pipeline.release_track_id
       and self.pipeline.release_left_intent == left_intent
       and self.pipeline.tracker.go_after_red(self.pipeline.last_track_id, now)
     )
@@ -780,7 +782,7 @@ class TlvRunner:
     # A held state or the red history of a different lamp cannot initiate
     # a start. Detector-only configurations have no classifier telemetry.
     out.goAfterRed = bool(
-      status == STATUS_RUNNING and track is not None and track.track_id == self.pipeline.confirmed_go_track_id
+      confirmed and track is not None and track.track_id == self.pipeline.last_track_id
       and self.pipeline.current_go_evidence(track, now, left_intent)
       and self.pipeline.tracker.go_after_red(track.track_id, now)
     )
