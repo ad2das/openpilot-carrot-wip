@@ -106,3 +106,151 @@ def test_shadow_does_not_transfer_votes_or_touch_live_confirmation():
   tracks[0].votes.append((12.0, 0, 0.9))
   a.observe(image, GEOM, tracks, {1: tracks[0].box}, True)
   assert len(a.pending) == 3 and not a.hits
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_red_rim_and_digit_texture_with_a_real_lamp_on_the_same_gantry(scale):
+  geom = dict(GEOM, scale=scale)
+  image = np.zeros((320, 640, 3), np.uint8)
+  sign = box(120, 100, 24, 12, geom)
+  lamp = box(167, 100, 24, 12, geom)
+  for x in (130, 178):
+    y, xx = np.ogrid[:320, :640]
+    image[(y - 106)**2 + (xx - x)**2 < 9**2] = (242, 16, 22)
+  image[102:110, 125:135] = (185, 176, 187)
+  image[103:109, 127:133:2] = (132, 128, 125)
+  image[102:110, 174:182] = (255, 255, 245)
+  assert signs.sign_pattern(image, sign, geom) == "outlined_disc"
+  for factor in (1., .87, .72):
+    assert signs.sign_pattern((image * factor).astype(np.uint8), lamp, geom) is None
+  # If the outer contour is cut or open, the centre alone is inconclusive.
+  assert signs.sign_pattern(image[100:], box(120, 0, 24, 12, geom), geom) is None
+  image[96:103, 127:134] = 0
+  assert signs.sign_pattern(image, sign, geom) is None
+
+
+def test_stacked_lettering_requires_distinct_green_and_vertical_overlap():
+  image = np.zeros((320, 640, 3), np.uint8)
+  candidate = box(120, 100, 26, 12)
+  area = image[100:112, 120:146]
+  area[:5] = (222, 30, 12)
+  area[5:8] = (244, 164, 25)
+  area[8:] = (34, 206, 42)
+  assert signs.sign_pattern(image, candidate, GEOM) == "stacked_text"
+  area[8:] = (55, 203, 186)  # cyan arrow below red glare
+  assert signs.sign_pattern(image, candidate, GEOM) is None
+  area[:] = (241, 118, 49)  # motion-blurred orange lamp
+  assert signs.sign_pattern(image, candidate, GEOM) is None
+  area[:, :13] = (205, 41, 35)
+  area[:, 13:] = (34, 196, 50)
+  assert signs.sign_pattern(image, candidate, GEOM) is None
+  area[4:7] = (245, 170, 35)
+  assert signs.sign_pattern(image, candidate, GEOM) is None
+
+  # A green road sign that extends below a head can resemble a text row.
+  area[:5] = (222, 30, 12)
+  area[5:8] = (244, 164, 25)
+  image[108:124, 120:146] = (34, 206, 42)
+  assert signs.sign_pattern(image, candidate, GEOM) is None
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_dim_sign_needs_both_complete_rim_and_separate_plaque(scale):
+  geom = dict(GEOM, scale=scale)
+  image = np.full((320, 640, 3), 40, np.uint8)
+  yy, xx = np.ogrid[:320, :640]
+  d2 = (yy - 108)**2 + (xx - 128)**2
+  image[d2 <= 8**2] = (99, 66, 61)
+  image[d2 <= 4**2] = (79, 81, 75)
+  candidate = box(120, 100, 16, 16, geom)
+  head = box(175, 123, 28, 11, geom)
+  image[123:134, 175:186] = (235, 33, 25)
+  assert signs.sign_pattern(image, candidate, geom) is None
+  image[104:112, 139:168] = (133, 85, 30)
+  assert signs.sign_pattern(image, candidate, geom) == "rim_plaque"
+  assert signs.sign_pattern(image, head, geom) is None
+  for x in (68, 180):
+    image[104:112, x:x + 8] = (238, 25, 30)
+    assert signs.sign_pattern(image, candidate, geom) is None
+    image[104:112, x:x + 8] = 40
+  image[d2 < 4**2] = (100, 99, 99)  # relatively white lamp centre
+  assert signs.sign_pattern(image, candidate, geom) is None
+  image[d2 < 4**2] = (79, 81, 75)
+  for blue in (10, 200):
+    image[102:114, 140:148] = (30, 191, blue)
+    assert signs.sign_pattern(image, box(120, 100, 32, 16, geom), geom) is None
+
+
+@pytest.mark.parametrize("h", [10, 17, 30, 38, 48])
+def test_rim_fitting_the_last_row_in_both_directions(h):
+  # Ring radius and centre are independently rounded. The grey centre
+  # has enough green variation for the outline test but flat red, so
+  # the digit texture fallback cannot conceal an incorrect rejection.
+  frame = np.zeros((h + 2*(h // 2), 4*h, 3), np.uint8)
+  y, x = np.ogrid[:len(frame), :4*h]
+  cy = round(.85 * h)
+  frame[(x - 2*h)**2 + (y - cy)**2 <= (.7*h)**2] = (246, 10, 4)
+  n = h // 4
+  frame[cy-n:cy+n+1, 2*h-n:2*h+n+1] = (146, 125, 145)
+  frame[cy-n:cy+n+1, 2*h-n:2*h+n+1:2] = (146, 165, 145)
+  candidate = box(h, h // 2, 2*h, h)
+  for view in (frame, frame[::-1]):
+    assert signs.sign_pattern(view, candidate, GEOM) == "outlined_disc"
+
+
+@pytest.mark.parametrize("gain", [.55, .60, 1., 1.2, 1.28])
+def test_digits_at_different_gains_need_texture_and_a_closed_contour(gain):
+  image = np.zeros((140, 280, 3), np.uint8)
+  y, x = np.ogrid[:140, :280]
+  image[(x - 130)**2 + (y - 60)**2 < 13**2] = (246, 0, 4)
+  image[54:66, 122:138] = (232, 232, 235)
+  image[54:66, 123:138:2] = (162, 172, 164)
+  frame = np.clip(image * gain, 0, 255).astype(np.uint8)
+  candidate = box(117, 50, 40, 20)
+  assert signs.sign_pattern(frame, candidate, GEOM) == "outlined_disc"
+  lamp = frame.copy()
+  lamp[54:66, 122:138] = min(round(254 * gain), 255)
+  assert signs.sign_pattern(lamp, candidate, GEOM) is None
+  frame[43:55, 125:135] = 0
+  assert signs.sign_pattern(frame, candidate, GEOM) is None
+
+
+@pytest.mark.skipif(signs._sign_possible is None, reason="requires compiled recorder prefilter")
+def test_native_prefilter_parity_across_colour_boundaries_and_layouts(monkeypatch):
+  gate = signs._sign_possible
+  rng = np.random.default_rng(541)
+  palette = np.asarray([[0, 0, 0], [186, 21, 25], [250, 240, 240], [245, 155, 20],
+                        [50, 205, 35], [60, 15, 176], [185, 40, 154]], np.uint8)
+  hits = misses = 0
+  for i in range(240):
+    h = 6 + i % 43
+    w = round((.8, 1.6, 2., 2.8, 3.2, 5.)[i % 6] * h)
+    image = palette[rng.integers(0, len(palette), (h * 2, 3 * w))]
+    if i % 3:
+      image[:, :w] = (239, 25, 220)
+      image[:, w:2*w] = (190, 20, 23)
+    else:
+      image.fill(i)
+    candidate = box(w, h // 2, w, h)
+    monkeypatch.setattr(signs, "_sign_possible", None)
+    expected = signs.sign_pattern(image, candidate, GEOM)
+    hits += expected is not None
+    misses += expected is None
+    monkeypatch.setattr(signs, "_sign_possible", gate)
+    for view in (image, image.transpose(2, 0, 1).copy().transpose(1, 2, 0)):
+      assert signs.sign_pattern(view, candidate, GEOM) == expected
+  assert hits and misses
+
+
+@pytest.mark.skipif(signs._sign_possible is None, reason="requires compiled recorder prefilter")
+def test_native_bounds_defer_unsupported_views_and_handle_edges():
+  image = np.zeros((96, 640, 3), np.uint8)
+  gate = signs._sign_possible
+  for bad in [(-1, 0, 8, 8), (0, -1, 8, 8), (635, 0, 8, 8), (0, 90, 8, 8), (0, 0, 0, 8),
+              (0, 0, 10, 0), (0, 0, 241, 48), (0, 0, 10, 49)]:
+    assert gate(image, *bad)
+  assert gate(image[:, :, :2], 0, 0, 8, 8)
+  assert gate(np.zeros((97, 640, 3), np.uint8), 0, 0, 8, 8)
+  for a in (image, image[::-1, ::-1, ::-1]):
+    for ok in [(0, 0, 240, 48), (400, 48, 240, 48), (610, 84, 30, 12)]:
+      assert not gate(a, *ok)
