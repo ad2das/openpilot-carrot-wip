@@ -38,7 +38,7 @@ from collections import deque
 # spawn child before importing this module; the module level must stay free of
 # os.environ writes so the manager's preimport (process.py:181-187) leaks
 # nothing. main() re-applies setdefaults for direct runs.
-from openpilot.selfdrive.carrot.tlv import backends, crops, pipeline, range_est, recorder, resources, tracker
+from openpilot.selfdrive.carrot.tlv import backends, crops, observations, pipeline, range_est, recorder, resources, signs, tracker
 from openpilot.selfdrive.carrot.tlv.watchdog import STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, SuspendWatchdog
 
 CONNECT_RETRY_S = 0.5
@@ -320,6 +320,7 @@ class TlvRunner:
     self.last_detect = -float("inf")
     self.last_classify = -float("inf")
     self.skipped_budget = 0
+    self._interruptions = observations.Interruptions()
     self._frame_times: dict[str, deque[float]] = {"detect": deque(maxlen=256), "classify": deque(maxlen=256)}
     self.cpu_guard = resources.CpuContentionGuard()
     self.mem_guard = resources.MemoryGuard()
@@ -511,14 +512,21 @@ class TlvRunner:
     now = time.monotonic()
     if self._live_camera:
       self._capture_times.append((now, self._exposure_time))
+    observe = self.recorder is not None
+    if isinstance(self.recorder, recorder.TlvRecorder):
+      try:
+        observe = self.recorder.begin_frame()
+      except Exception:
+        observe = False
     out = self.pipeline.infer(
       view, geom, image_width=width, path_x=path_x, path_y=path_y,
       left_intent=self._left_intent(), now=now, detect=detect, stopped=self._stopped(now),
+      observe=observe,
       horizon_y=horizon, gate_enabled=self._gate_enabled, v_ego_kph=v_ego_kph,
     )
     self.last_view = out.view
     self.processed += 1
-    return (out, geom, view, raised, horizon) if self.recorder is not None else None
+    return (out, geom, view, raised, horizon) if observe else None
 
   def _offer_recorder(self, out, geom: crops.ViewGeometry, view: str, raised: bool, horizon: float) -> None:
     """Hand this frame's crop + metadata to the shadow-mode recorder (hot path)."""
@@ -528,15 +536,19 @@ class TlvRunner:
     packet_id = getattr(self.client, "frame_id", None)
     if packet_id is not None:
       frame_id = int(packet_id)
+      frame_source = "packet"
     elif self.sm is not None and self.sm.seen["roadCameraState"]:
       frame_id = int(self.sm["roadCameraState"].frameId)
+      frame_source = "camera"
     else:
-      frame_id = int(self.pipeline.frame_idx)
+      frame_id = self.pipeline.probe.index if self.pipeline.probe is not None else int(self.pipeline.frame_idx) - 1
+      frame_source = "step"
 
     self.recorder.offer(
       self.pipeline.preprocess,
       now=time.monotonic(),
       frame_id=frame_id,
+      frame_source=frame_source,
       view=out.view,
       raised=bool(raised),
       geom=geom,
@@ -555,6 +567,12 @@ class TlvRunner:
       tracks=self.pipeline.tracker.tracks,
       red_vote_boxes=self.pipeline.red_vote_boxes,
       stopped_match=self.pipeline.stopped_match,
+      probe=self.pipeline.probe,
+      exposure=self._exposure_time if self._live_camera else None,
+      skipped=self.skipped_budget, dropped=self.dropped,
+      interruptions=self._interruptions,
+      spare=(self.pipeline.probe is not None and self.pipeline.probe.detect
+             and self.budget.credit_now() >= self.budget.estimate("detect") + self.budget.estimate("classify")),
       onset_strict=self.pipeline.red_vote_onset_strict,
       relevant_track_id=int(out.track_id),
       state=int(out.state),
@@ -839,6 +857,20 @@ class TlvRunner:
     out.relevantVoteProb = float(vote_prob)
     out.relevantVoteAgeMs = int(vote_age_ms)
     self.pub.send("carrotTlv", msg)
+    # Record only the first publish for this inference. Repeated publishes
+    # may legitimately change the release flags as votes expire.
+    probe = getattr(self.pipeline, "probe", None)
+    if probe is not None and probe.publication is None:
+      try:
+        probe.publication = {
+          "t": now, "status": status, "id": int(out.relevantTrackId), "state": str(out.state),
+          "released": bool(out.relevantReleased), "movement": str(out.releaseMovement), "go_after_red": bool(out.goAfterRed),
+          "vote_age_ms": int(vote_age_ms), "range_m": float(out.relevantRangeM),
+          "det_hz": float(out.detHz), "cls_hz": float(out.clsHz), "cpu_duty": float(out.cpuDuty), "proc_ms": float(out.procMs),
+        }
+      except Exception:
+        # This diagnostic is optional on old replay schemas.
+        pass
 
   def _ordered_dets(self) -> list[tracker.Detection]:
     last_track_id = self.pipeline.last_track_id
@@ -980,9 +1012,14 @@ class TlvRunner:
       status, reason = self._status()
       reset = self._update_pipeline_for_status(status, now)
       self._publish(status, reason)
-      if record is not None and not reset:
+      if self.recorder is not None:
         try:
-          self._offer_recorder(*record)
+          # Backend error strings can contain paths. Close each interval on
+          # the first running tick even when no picture is due on that tick.
+          tag = None if status == STATUS_RUNNING else (status, str(reason)[:64] if status == STATUS_SUSPENDED else "error")
+          self._interruptions.tick(now, tag)
+          if record is not None and not reset:
+            self._offer_recorder(*record)
         except Exception as exc:
           self._log_error(f"tlvd: recorder offer error: {exc!r}", time.monotonic())
     finally:
@@ -996,7 +1033,7 @@ class TlvRunner:
     self.pub = messaging.PubMaster(["carrotTlv"])
     # carrotTlv has no free text/enum field for the runtime, so it is printed
     # once here and repeated in the periodic stats line.
-    print(f"tlvd: runtime={self.runtime_name or 'none'}", flush=True)
+    print(f"tlvd: runtime={self.runtime_name or 'none'} sign_native={int(signs.NATIVE_PREFILTER)}", flush=True)
     if not self.pipeline.relocalizer.enabled:
       # cv2 (opencv-python-headless) is an optional wheel; without it template
       # re-localisation is disabled and behaviour is exactly the pre-W134 path

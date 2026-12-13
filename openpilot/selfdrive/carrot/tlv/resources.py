@@ -275,6 +275,14 @@ class CpuCreditBudget:
   def credit(self) -> float:
     return self._credit
 
+  def credit_now(self) -> float:
+    """Estimate post-publication headroom without moving the scheduling clock."""
+    if self._last_now is None or self._last_cpu is None:
+      return self._credit
+    elapsed = max(0., float(self._clock()) - self._last_now)
+    cost = max(0., float(self._cpu_clock()) - self._last_cpu)
+    return min(self.cap_s, self._credit + elapsed * self.budget - cost)
+
   @property
   def duty(self) -> float | None:
     """Process CPU seconds per wall second over DUTY_WINDOW_S, None until spanned."""

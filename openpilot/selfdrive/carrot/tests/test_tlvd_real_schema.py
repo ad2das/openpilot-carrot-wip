@@ -376,3 +376,35 @@ def test_publish_populates_fused_relevant_range_and_carrot_man_schema():
   cm = messaging.new_message("carrotMan")
   cm.carrotMan.tlvRangeM = 142.5
   assert float(cm.carrotMan.tlvRangeM) == pytest.approx(142.5)
+
+
+@pytest.mark.parametrize("red_time,interrupted,status,allow", [(98., False, "running", True), (None, False, "running", False),
+                                                              (98., True, "running", False), (98., False, "suspended", False)])
+def test_recorder_does_not_change_published_lamp_or_release(monkeypatch, red_time, interrupted, status, allow):
+  from openpilot.selfdrive.carrot.tests import test_tlv_release_history as history
+  now = 100.
+  monkeypatch.setattr(tlvd.time, "monotonic", lambda: now)
+  sent = []
+  for enabled in (False, True):
+    runner = build_runner()
+    runner.pub = SimpleNamespace(send=lambda service, msg: sent.append(msg.carrotTlv.to_dict()))
+    p, _ = history._release_pipe(now, history.green_run(now), red_time=red_time)
+    runner.pipeline = p
+    if interrupted:
+      p.interrupt_release(now)
+    p.infer("far", history.GEOM, image_width=1928, now=now, detect=False, observe=enabled)
+    assert (p.probe is not None) == enabled
+    p.infer_ms, p.proc_ms = .1, .5  # hold the wall-clock readings constant
+    runner._publish(status, "")
+    if enabled:
+      report = p.probe.publication
+      assert report["released"] == allow and report["status"] == status
+      assert report["movement"] == sent[-1]["releaseMovement"]
+      assert report["state"] == sent[-1]["state"] and report["id"] == sent[-1]["relevantTrackId"]
+      assert report["go_after_red"] == sent[-1]["goAfterRed"]
+      # A later publish of the same inference must not rewrite history.
+      runner._publish("suspended", "thermal")
+      assert p.probe.publication == report and report["status"] == status
+      sent.pop()
+  assert sent[0] == sent[1]
+  assert sent[0]["relevantReleased"] == allow

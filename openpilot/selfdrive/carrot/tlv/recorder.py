@@ -13,6 +13,9 @@ Sampling (decided on the hot path with cheap comparisons only):
   background none of the above: at most 1 per 5 s while v_ego >= 3, or 1 per 1 s on the FAR view while v_ego >= 8;
   transition machine state changed vs the previous processed frame, or a
              stopped-lamp correction: shared maximum of 4 per 10 s.
+  evidence   separate allowance of 2 per 10 s for a current observation,
+             only with spare processing credit and a completely idle ring.
+             Does not reset transition, light or background sampling.
 
 Storage: root <= 1.0 GB (oldest session dirs deleted first, never the current
 one; a current session over 1.0 GB stops recording), and a pause below 5 GB
@@ -31,6 +34,7 @@ No GPS or location data of any kind is recorded.
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
@@ -42,6 +46,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 
+from openpilot.selfdrive.carrot.tlv import observations
 from openpilot.selfdrive.carrot.tlv.crops import FramePreprocessor
 from openpilot.selfdrive.carrot.tlv.signs import SignAudit
 
@@ -109,6 +114,57 @@ def _geom_dict(geom) -> dict:
   }
 
 
+def _finite_json(value):
+  """Slow-path repair for invalid telemetry. Do not turn a NaN into zero."""
+  if isinstance(value, np.bool_):
+    return bool(value)
+  if isinstance(value, np.integer):
+    return int(value)
+  if isinstance(value, np.floating):
+    value = float(value)
+  if isinstance(value, tuple):
+    return tuple(_finite_json(v) for v in value)
+  if isinstance(value, list):
+    return [_finite_json(v) for v in value]
+  if isinstance(value, dict):
+    return {key: _finite_json(v) for key, v in value.items()}
+  if isinstance(value, (str, int, bool)) or (isinstance(value, float) and math.isfinite(value)):
+    return value
+  return None
+
+
+def _metadata_line(record: dict) -> tuple[str, bool]:
+  """Serialize intact measurements and report whether the image link survived."""
+  try:
+    return json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n", True
+  except (TypeError, ValueError, OverflowError):
+    repaired = _finite_json(record)
+    repaired["invalid_metadata"] = True
+    # Votes require complete, finite coordinates and scores. If one frame
+    # is bad, keep the other frames and their original image identities.
+    if "observations" in record:
+      snap = repaired["observations"]
+      valid = []
+      for raw, row in zip(record["observations"]["frames"], snap["frames"], strict=True):
+        if raw == row:
+          valid.append(row)
+        else:
+          snap["errors"] += 1
+          snap["lost"] += 1
+          if row["jpeg"]:
+            snap.pop("image", None)
+      snap["frames"] = valid
+    if "sign_audit" in record and repaired["sign_audit"] != record["sign_audit"]:
+      repaired.pop("sign_audit")
+    if "interruptions" in record:
+      gaps = repaired["interruptions"]
+      valid = [span for span in gaps["spans"] if None not in span[:2]]
+      gaps["lost"] += len(gaps["spans"]) - len(valid)
+      gaps["spans"] = valid
+    linked = "image" in repaired.get("observations", {})
+    return json.dumps(repaired, separators=(",", ":"), allow_nan=False) + "\n", linked
+
+
 class TlvRecorder:
   """One recorder instance per tlvd process; active whenever tlvd runs."""
 
@@ -142,10 +198,20 @@ class TlvRecorder:
     self._transition_times: deque[float] = deque(maxlen=TRANSITION_MAX)
     self._next_seq = 0
     self._sign_audit = SignAudit()
+    self._sign_epoch: int | None = None
+    self._history = observations.History()
+    # The writer may finish all existing slots after begin_frame() drains
+    # the feedback, then finish the newly admitted image before the next call.
+    self._results: deque[tuple[bool, dict]] = deque(maxlen=RING_SLOTS + 1)
+    self._pause_count = self._seen_pause = 0
 
     self.saved = 0
     self.dropped_full = 0
     self.dropped_rate = 0
+    self.dropped_write = 0
+    self._unsaved_frames = 0
+    self._unsaved_images = 0
+    self._unsaved_gaps = 0
     self._paused: str | None = None
     self._bytes = 0
     self._sizes: dict[str, int] = {}
@@ -161,26 +227,69 @@ class TlvRecorder:
 
   # -- hot path ---------------------------------------------------------------
 
+  @property
+  def observing(self) -> bool:
+    return self.active and self._paused is None and not self._stop.is_set()
+
+  def begin_frame(self) -> bool:
+    """Check the writer's pause generation on the producer thread only."""
+    active = self.observing
+    generation = self._pause_count
+    if not active or generation != self._seen_pause:
+      self._history.interrupt()
+      self._sign_audit.hits.clear()
+      self._sign_audit.pending.clear()
+      self._sign_epoch = None
+      self._seen_pause = generation
+    while self._results:
+      saved, row = self._results.popleft()
+      if saved:
+        self._history.saved(row)
+      else:
+        self._history.failed(row)
+    return active
+
   def offer(self, model_input, *, now: float, frame_id: int, view: str, raised: bool, geom,
             horizon_y: float, calib_rpy, v_ego, a_ego, yaw_rate, steering_angle_deg,
             left_blinker, right_blinker, dets, tracks, relevant_track_id: int,
             state: int, state_conf: float, red_likely: bool,
             gated=(), wall_time_iso: str | None = None, red_vote_boxes=None, onset_strict: bool = False,
-            stopped_match: dict | None = None) -> bool:
+            stopped_match: dict | None = None, probe: observations.Probe | None = None,
+            exposure: float | None = None, skipped: int = 0, dropped: int = 0,
+            interruptions: observations.Interruptions | None = None, spare: bool = False, frame_source: str = "packet") -> bool:
     """Queue one view crop if the sampling policy allows it. Never raises."""
     slot: int | None = None
     try:
       prev_state = self._prev_state
       self._prev_state = int(state)
-      if not self.active or self._paused is not None:
+      if not self.begin_frame():
         return False
 
       # Audit fresh votes before sampling. A track may change before the
       # next JPEG, so each observation carries its own timestamp and ID.
+      if (probe.epoch if probe is not None else None) != self._sign_epoch:
+        self._sign_audit.hits.clear()
+        self._sign_audit.pending.clear()
+        self._sign_epoch = probe.epoch if probe is not None else None
+      checks = None
       if red_vote_boxes:
-        rgb = model_input if isinstance(model_input, FramePreprocessor) else model_input[0].transpose(1, 2, 0)
-        self._sign_audit.observe(rgb, _geom_dict(geom), tracks, red_vote_boxes, onset_strict,
-                                 relevant_track_id=relevant_track_id, state=state)
+        try:
+          rgb = model_input if isinstance(model_input, FramePreprocessor) else model_input[0].transpose(1, 2, 0)
+          checks = self._sign_audit.observe(rgb, _geom_dict(geom), tracks, red_vote_boxes, onset_strict,
+                                            relevant_track_id=relevant_track_id, state=state)
+        except Exception:
+          self._history.errors += 1
+
+      # No pixels or references to the camera workspace enter History. An
+      # unavailable observation must not prevent the normal photo from saving.
+      current = None
+      if probe is not None:
+        try:
+          current = self._history.observe(probe, frame_id=frame_id, tracks=tracks, geom=geom,
+                                          selected=relevant_track_id, state=state, strict=onset_strict,
+                                          exposure=exposure, skipped=skipped, dropped=dropped, checks=checks)
+        except Exception:
+          self._history.errors += 1
 
       light = bool(dets) or bool(tracks) or bool(red_likely) or int(state) != 0
       speed = float(v_ego) if v_ego is not None else 0.0
@@ -192,6 +301,8 @@ class TlvRecorder:
       elif (not light) and speed >= BACKGROUND_MIN_V_MS and now - self._last_background >= (
           FAR_BACKGROUND_INTERVAL_S if (view == "far" and speed >= FAR_BACKGROUND_MIN_V_MS) else BACKGROUND_INTERVAL_S):
         reason = "background"
+      elif current is not None and self._history.wants_image(current, now, spare=spare, busy=any(self._busy)):
+        reason = "evidence"
       if reason is None:
         if light or speed >= BACKGROUND_MIN_V_MS:
           self.dropped_rate += 1
@@ -199,6 +310,8 @@ class TlvRecorder:
 
       slot = self._take_slot()
       if slot is None:
+        if current is not None:
+          current["deferred"] = "full"
         self.dropped_full += 1
         return False
 
@@ -218,6 +331,7 @@ class TlvRecorder:
         "t_mono": float(now),
         "wall_time_iso": wall_time_iso,
         "frame_id": int(frame_id),
+        "frame_source": frame_source,
         "view": str(view),
         "raised": bool(raised),
         "geom": _geom_dict(geom),
@@ -252,20 +366,35 @@ class TlvRecorder:
         meta["sign_audit"] = list(self._sign_audit.pending)
       if stopped_match is not None:
         meta["stopped_match"] = stopped_match
+      if self._history.frames or self._history.errors or self._history.lost:
+        try:
+          meta["observations"] = self._history.snapshot(current)
+        except Exception:
+          self._history.errors += 1
+      if interruptions is not None and interruptions.finished:
+        meta["interruptions"] = {"spans": list(interruptions.finished), "lost": interruptions.lost}
       try:
         self._queue.put_nowait((slot, meta))
       except queue.Full:
+        if current is not None:
+          current["deferred"] = "full"
         self._busy[slot] = False
         self.dropped_full += 1
         return False
+      slot = None  # exclusively owned by the writer after admission
       self._sign_audit.pending.clear()
+      if "interruptions" in meta:
+        interruptions.committed()
+      if "observations" in meta:
+        self._history.committed(now, reason == "evidence", matched=current is not None)
+      elif reason == "evidence":
+        self._history.extra.append(now)
       if reason == "transition":
         self._transition_times.append(float(now))
       if reason == "background":
         self._last_background = float(now)
-      # Any saved unit resets the light cadence, so a transition burst cannot be
-      # followed by an immediate "light" duplicate save.
-      self._last_light = float(now)
+      if reason != "evidence":
+        self._last_light = float(now)
       return True
     except Exception:
       if slot is not None:
@@ -321,18 +450,28 @@ class TlvRecorder:
 
   def _handle(self, item) -> None:
     slot, meta = item
+    pending_path = None
+    written_ok = linked = False
     try:
       if self._paused is None:
         self._ensure_session()
+        # Only the writer knows which offers reached both files. Distinguish
+        # queue admission from a successful save in the next valid record.
+        record = dict(meta)
+        if self._unsaved_images:
+          record["write_loss"] = {"images": self._unsaved_images, "frames": self._unsaved_frames, "gaps": self._unsaved_gaps}
+        line, linked = _metadata_line(record)
         jpeg = self._encode(self._slots[slot])
         if not jpeg:
           raise RuntimeError("jpeg encode failed")
         path = os.path.join(self.root, self._session_name, meta["file"])
-        with open(path, "wb") as f:
+        with open(path, "xb") as f:
+          pending_path = path
           f.write(jpeg)
-        line = json.dumps(meta, separators=(",", ":")) + "\n"
         with open(os.path.join(self.root, self._session_name, "index.jsonl"), "a", encoding="utf-8") as f:
           f.write(line)
+        written_ok = True
+        self._unsaved_images = self._unsaved_frames = self._unsaved_gaps = 0
         written = len(jpeg) + len(line)
         self._sizes[self._session_name] = self._sizes.get(self._session_name, 0) + written
         self._bytes += written
@@ -340,10 +479,26 @@ class TlvRecorder:
     except Exception as exc:
       self._log_error(exc)
     finally:
+      obs = meta.get("observations", {})
+      if obs.get("image") and obs.get("frames"):
+        self._results.append((written_ok and linked, obs["frames"][-1]))
+      if not written_ok:
+        self.dropped_write += 1
+        self._unsaved_images += 1
+        gaps = meta.get("interruptions", {})
+        self._unsaved_frames += len(obs.get("frames", ())) + obs.get("lost", 0)
+        self._unsaved_gaps += len(gaps.get("spans", ())) + gaps.get("lost", 0)
+        if pending_path is not None:
+          try:
+            os.unlink(pending_path)
+          except OSError as exc:
+            self._log_error(exc)
       # Caps are enforced before the slot is released, so a drained queue
       # always has its storage state observed (tests rely on this order).
-      self._poll_storage()
-      self._busy[slot] = False
+      try:
+        self._poll_storage()
+      finally:
+        self._busy[slot] = False
 
   def _ensure_session(self) -> None:
     name = self._session_name
@@ -399,6 +554,7 @@ class TlvRecorder:
         if free >= self._disk_rearm_free_bytes:
           self._paused = None
       elif free < self._disk_min_free_bytes:
+        self._pause_count += 1
         self._paused = "disk_low"
     if now - self._last_scan >= self._rescan_interval_s:
       self._last_scan = now
@@ -460,6 +616,8 @@ class TlvRecorder:
       shutil.rmtree(os.path.join(self.root, name), ignore_errors=True)
       self._bytes = max(0, self._bytes - freed)
     if current is not None and self._sizes.get(current, 0) > self._max_root_bytes:
+      if self._paused != "size_cap":
+        self._pause_count += 1
       self._paused = "size_cap"
 
   # -- lifecycle / introspection ----------------------------------------------
@@ -469,6 +627,7 @@ class TlvRecorder:
       "saved": self.saved,
       "dropped_full": self.dropped_full,
       "dropped_rate": self.dropped_rate,
+      "dropped_write": self.dropped_write,
       "bytes": self._bytes,
       "paused": self._paused,
       "session": self._session_name,
@@ -493,6 +652,8 @@ class TlvRecorder:
     thread = self._thread
     if thread is not None and thread.is_alive():
       thread.join(timeout_s)
+    if self._unsaved_images:
+      print(f"tlvrec: unsaved images={self._unsaved_images} frames={self._unsaved_frames} gaps={self._unsaved_gaps}", flush=True)
     name = self._session_name
     if name is None:
       return

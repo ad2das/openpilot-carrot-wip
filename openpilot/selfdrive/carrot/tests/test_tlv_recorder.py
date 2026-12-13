@@ -55,7 +55,7 @@ def make_track(vote=None) -> tracker.Track:
 
 def offer(rec, now, *, v_ego=10.0, state=0, dets=None, tracks=None, red_likely=False,
           state_conf=0.0, relevant_track_id=-1, model_input=None, gated=(), view="far", red_vote_boxes=None,
-          stopped_match=None) -> bool:
+          stopped_match=None, **kwargs) -> bool:
   return rec.offer(
     model_input if model_input is not None else make_input(),
     now=now, frame_id=1, view=view, raised=False, geom=GEOM,
@@ -64,7 +64,7 @@ def offer(rec, now, *, v_ego=10.0, state=0, dets=None, tracks=None, red_likely=F
     left_blinker=False, right_blinker=False,
     dets=list(dets or []), tracks=list(tracks or []),
     relevant_track_id=relevant_track_id, state=state, state_conf=state_conf, red_vote_boxes=red_vote_boxes, stopped_match=stopped_match,
-    red_likely=red_likely, gated=list(gated), wall_time_iso="2026-01-01T00:00:00.000+09:00",
+    red_likely=red_likely, gated=list(gated), wall_time_iso="2026-01-01T00:00:00.000+09:00", **kwargs,
   )
 
 

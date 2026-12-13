@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from openpilot.selfdrive.carrot.tlv import crops, refine, tracker
+from openpilot.selfdrive.carrot.tlv import crops, observations, refine, tracker
 
 # CONTRACT.md "High-speed approach" view scheduling thresholds (km/h).
 FAR_RATE_V_KPH = 50.0
@@ -195,6 +195,7 @@ class FramePipeline:
     self.machine = tracker.SignalStateMachine()
     self.scheduler = ViewScheduler()
     self.frame_idx = 0
+    self.observation_epoch = 0
     self.infer_ms = 0.0
     self.proc_ms = 0.0
     self.last_dets: list[tracker.Detection] = []
@@ -254,9 +255,12 @@ class FramePipeline:
     # Only current, verified red votes are eligible for the recorder audit.
     self.red_vote_boxes: dict[int, tuple[float, float, float, float]] = {}
     self.red_vote_onset_strict = False
+    self.probe: observations.Probe | None = None
 
   def reset(self) -> None:
     """Clear stale tracks and signal-state outputs after camera loss or suspension."""
+    self.observation_epoch += 1
+    self.probe = None
     self.tracker = tracker.TrafficLightTracker()
     self.machine = tracker.SignalStateMachine()
     self.relocalizer = refine.TemplateRelocalizer()
@@ -358,6 +362,8 @@ class FramePipeline:
         pred = self._predicted_box(track)
         new_box = rel.refine(self.luma, track, pred)
         if new_box is not None:
+          if self.probe is not None:
+            self.probe.refinements[track.track_id] = (pred, new_box)
           if check_jump and self._check_stopped_match(track, pred, new_box, now):
             # Defer re-anchoring until both crops have been classified.
             pending = (track, new_box)
@@ -545,6 +551,15 @@ class FramePipeline:
       row = self._classifier_probs[i]
       cls = vote_class(row)
       prob = float(row[cls])
+      if self.probe is not None and track_idx == 0 and len(boxes) > len(ordered):
+        # The optional comparison must never interrupt the release decision.
+        try:
+          if filled is not None and len(filled) and filled[-1] == len(ordered):
+            other = self._classifier_probs[count - 1]
+            other_cls = vote_class(other)
+            self.probe.comparison = (track.track_id, boxes[0], cls, prob, boxes[-1], other_cls, float(other[other_cls]))
+        except Exception:
+          self.probe = None
       if (track_idx == 0 and cls == tracker.LampClass.OFF and len(boxes) > len(ordered)
           and filled and filled[-1] == len(ordered)):
         # OFF is the only replaceable result. Keep every red, yellow, arrow
@@ -557,6 +572,13 @@ class FramePipeline:
           cls, prob = alt, float(prior[alt])
           corrected = True
           self.stopped_match_votes += 1
+      if self.probe is not None:
+        stale = track.track_id in self._stale_box_ids
+        source = "stale" if stale else "refine" if track.track_id in self.probe.refinements else "detect"
+        accepted = not stale or (cls in tracker.GREEN_RELEASE_CLASSES and prob >= STANDSTILL_BOX_VOTE_PROB)
+        use_original = corrected and track_idx == 0
+        used = boxes[-1] if use_original else boxes[track_idx]
+        self.probe.votes.append((track, used, cls, prob, "original" if use_original else source, accepted))
       if track.track_id in self._stale_box_ids:
         # W153: a standstill stale-box vote is recorded ONLY when it is a
         # confident green. Red/yellow/OFF/low-p votes are dropped: a stale red
@@ -575,7 +597,7 @@ class FramePipeline:
   def infer(self, view: str, geom: crops.ViewGeometry, *, image_width: int, path_x=(), path_y=(),
             left_intent: bool = False, now: float | None = None, detect: bool = True,
             horizon_y: float | None = None, gate_enabled: bool = False,
-            v_ego_kph: float | None = None, stopped: bool = False) -> FrameOutput:
+            v_ego_kph: float | None = None, stopped: bool = False, observe: bool = False) -> FrameOutput:
     started = time.perf_counter()
     infer_started = time.perf_counter()
     raw = self.backend.infer(self.preprocess.model_input) if detect else []
@@ -605,6 +627,14 @@ class FramePipeline:
 
     if now is None:
       now = time.monotonic()
+    self.probe = None
+    if observe:
+      try:
+        self.probe = observations.Probe(now, self.frame_idx, detect, stopped, left_intent, self.last_track_id,
+                                        epoch=self.observation_epoch)
+      except Exception:
+        # Diagnostics are optional even when the recorder is active.
+        self.probe = None
     # W153: how long the ego has been continuously at standstill (unknown speed
     # is never standstill). Only the classify-only stale-box vote uses this.
     if v_ego_kph is not None and float(v_ego_kph) < STANDSTILL_V_KPH:
@@ -659,8 +689,9 @@ class FramePipeline:
     # publish in the last tracker.ONSET_GATE_S).
     onset_strict = tracker.onset_strict_active(self.machine.state, self._last_red_pub_s, now)
     self.red_vote_onset_strict = onset_strict
+    confirmed = self._confirmed(now, onset_strict)
     confirmed_relevant = tracker.select_relevant_tiered(
-      self._confirmed(now, onset_strict), self.frame_idx, near_candidates=live,
+      confirmed, self.frame_idx, near_candidates=live,
       image_width=image_width,
       path_x=path_x, path_y=path_y, left_intent=left_intent,
       odo=self.ego.odo if self.ego is not None else None,
@@ -684,6 +715,15 @@ class FramePipeline:
         if candidate is not None:
           relevant = candidate
           red_likely = candidate[0].classifier_red_likely(now, onset_strict=onset_strict)
+
+    if self.probe is not None:
+      if confirmed_relevant is not None:
+        self.probe.confirmed_id = confirmed_relevant[0].track_id
+        if len(confirmed) > 1:
+          self.probe.competitors = confirmed
+      elif relevant is not None and confirmed:
+        self.probe.selection = (relevant[0], confirmed, image_width, path_x, path_y,
+                                self.ego.odo if self.ego is not None else None)
 
     # W139c red continuity: remember when the relevant track last confirmed red.
     if confirmed_relevant is not None and int(confirmed_relevant[1]) in tracker.RED_FAMILY:
@@ -718,6 +758,8 @@ class FramePipeline:
     if (green_confirmed and confirmed_relevant is not None and self.classifier is not None
         and not self._go_votes_since_resume(confirmed_relevant[0], lamp_state, now)):
       green_confirmed, lamp_state, machine_conf = False, None, 0.0
+      if self.probe is not None:
+        self.probe.vetoed_id, self.probe.confirmed_id = self.probe.confirmed_id, -1
     machine_red = self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft)
     release_track = relevant[0] if relevant is not None and machine_red and not green_confirmed else None
     self._update_release(release_track, now, left_intent)
