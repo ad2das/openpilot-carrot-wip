@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from openpilot.tools.lane_center.experiment import preview
+from openpilot.tools.lane_center.experiment import motion, preview
 from openpilot.tools.lane_center.experiment.dynamics import applied, desired, njit, path_acceleration, rack, torque
 from openpilot.tools.lane_center.experiment.policy import HERMITE, RESERVE, SMOOTH, STOCK, TRACK, State, advance
 from openpilot.tools.lane_center.records import MS
@@ -67,19 +67,38 @@ def trial(timeline, start, steps, condition, policy, log_target=False, condition
 
 
 @njit
-def preview_trial(timeline, start, steps, condition, schedule, intervention_steps=-1, plant=DEFAULT_PLANT):
-  """The standard paired plant with the preview controller in the second arm."""
+def _check_schedule(timeline, schedule):
   if len(schedule.allowed) != len(timeline.ticks) or len(schedule.urgent) != len(timeline.plans) or len(schedule.credit) != len(timeline.plans):
     raise ValueError('Mismatched control timeline')
   if len(schedule.anchors) and len(schedule.anchors) != len(timeline.ticks):
     raise ValueError('Mismatched anchor history')
+
+
+@njit
+def preview_trial(timeline, start, steps, condition, schedule, intervention_steps=-1, plant=DEFAULT_PLANT):
+  """The standard paired plant with the preview controller in the second arm."""
+  _check_schedule(timeline, schedule)
   if not (0.8 <= plant.gain <= 1.2 and 0.5 <= plant.lag <= 1.5):
     raise ValueError('Invalid response assumptions')
   return _simulate(timeline, start, steps, condition, STOCK, False, False, intervention_steps, schedule, plant)
 
 
 @njit
-def _simulate(timeline, start, steps, condition, policy, log_target, conditioned, intervention_steps, schedule, plant):
+def motion_trial(timeline, start, schedule, response, recorded_disturbance):
+  """Two-second sensitivity with a common pre-fork state and separate delivery histories."""
+  if len(response.carry) != motion.STEPS or len(response.weights) != len(motion.WIDTHS):
+    raise ValueError('Motion horizon mismatch')
+  if not np.isfinite(response.carry).all() or not np.isfinite(response.weights).all():
+    raise ValueError('Invalid motion parameters')
+  if np.any(response.weights < 0) or response.weights.sum() > motion.MAX_GAIN + 1e-10:
+    raise ValueError('Invalid response weights')
+  _check_schedule(timeline, schedule)
+  plant = Plant(1.0, 1.0, recorded_disturbance, False)
+  return _simulate(timeline, start, motion.STEPS, CONDITIONS[0], STOCK, False, False, -1, schedule, plant, response)
+
+
+@njit
+def _simulate(timeline, start, steps, condition, policy, log_target, conditioned, intervention_steps, schedule, plant, fitted=None):
   """Interleave events. log_target and conditioned are stock diagnostics only.
 
   A finite intervention_steps removes only the proposed input after a pulse.
@@ -143,6 +162,7 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
   g, j, k = 0, start, k0 + 1
   actual[0, :] = accel
   recorded_wheel, recorded_rate = ticks[start].actual, 0.0
+  prefix = np.zeros((3, steps + 1)) if fitted is not None else None
   while g < steps or j < stop or k < k1:
     nxt_ctrl = ticks[j].time if j < stop else end + STEP
     nxt_out = published[k].ns if k < k1 else end + STEP
@@ -175,13 +195,21 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
       # Add the same measurement disturbance to both feedback signals.
       # Never use it as physical motion or a label in the pose comparison.
       if plant.measured_noise:
-        recorded_wheel, recorded_rate = rack(
-          recorded_wheel, recorded_rate, published[k - 1].torque, tick.roll, factor, tick.offset, condition.friction_ratio, plant.lag
-        )
+        if fitted is None:
+          recorded_wheel, recorded_rate = rack(
+            recorded_wheel, recorded_rate, published[k - 1].torque, tick.roll, factor, tick.offset, condition.friction_ratio, plant.lag
+          )
+        else:
+          reference = (published[k0].torque - published[k - 1].torque) * ticks[start].factor
+          recorded_wheel = ticks[start].actual + motion.update(fitted.carry, fitted.weights, prefix[2], g, reference)
       for arm in range(2):
-        accel[arm], velocity[arm] = rack(
-          accel[arm], velocity[arm], outputs[k - k0 - 1, arm], tick.roll, factor, tick.offset, condition.friction_ratio, plant.lag
-        )
+        if fitted is None:
+          accel[arm], velocity[arm] = rack(
+            accel[arm], velocity[arm], outputs[k - k0 - 1, arm], tick.roll, factor, tick.offset, condition.friction_ratio, plant.lag
+          )
+        else:
+          effort = (published[k0].torque - outputs[k - k0 - 1, arm]) * ticks[start].factor
+          accel[arm] = ticks[start].actual + motion.update(fitted.carry, fitted.weights, prefix[arm], g, effort)
         actual[g, arm] = tick.actual + (accel[arm] - recorded_wheel) if plant.measured_noise else accel[arm]
         # Absolute residual against IMU is only a fidelity diagnostic.
         diff = path_acceleration(accel[arm]) - tick.imu

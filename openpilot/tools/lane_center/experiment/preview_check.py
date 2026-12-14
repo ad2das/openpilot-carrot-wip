@@ -10,15 +10,18 @@ def main(argv=None):
   replay = commands.add_parser('replay', help='read an existing Palisade rlog and test local changes in pose')
   forecast = commands.add_parser('forecast', help='score 1.5 s camera-relative forecasts with delayed updates')
   response = commands.add_parser('response', help='measure steering response error using recorded outputs only')
-  for command in (replay, forecast, response):
+  motion = commands.add_parser('motion', help='time the paired response using a model fitted on other drives')
+  motion.add_argument('--reference', action='append', nargs=2, required=True, metavar=('DRIVE', 'LAST'), help='supply at least two different reference drives')
+  for command in (replay, forecast, response, motion):
     command.add_argument('root', type=Path, help='directory containing ROUTE--segment folders')
     command.add_argument('route', help='route number or complete prefix')
     command.add_argument('--last', type=int, help='last segment to read, inclusive')
   replay.add_argument('--stress', action='store_true', help='also vary steering response and add common recorded measurement disturbances')
   replay.add_argument('--stress-all', action='store_true', help='include --stress and repeat the recorded disturbance test at every valid start phase')
-  replay.add_argument('--forecast-return', action='store_true', help='test a bounded correction when delayed forecasts predict persistent drift')
+  for command in (replay, motion):
+    command.add_argument('--forecast-return', action='store_true', help='test a bounded correction when delayed forecasts predict persistent drift')
+    command.add_argument('--anchor-history', action='store_true', help='also preserve a possible stationary position from before the replay window')
   replay.add_argument('--exposure', action='store_true', help='also measure drift during each overlap with an observed episode')
-  replay.add_argument('--anchor-history', action='store_true', help='also preserve a possible stationary position from before the replay window')
   simulate = commands.add_parser('simulate', help='exercise both controllers in generated closed-loop scenarios')
   simulate.add_argument('--mixed', action='store_true', help='also run the seeded combinations of load, delay, sensor error and intervention')
   challenge = commands.add_parser('challenge', help='compare ordinary preview and handover in mirrored generated scenes')
@@ -26,7 +29,7 @@ def main(argv=None):
   challenge.add_argument('--seed', type=int, default=0, help='nonnegative generator seed')
   for command in (replay, simulate):
     command.add_argument('--handover', action='store_true', help='try earlier feasible release of residual effort during driver contact')
-  for command in (replay, simulate, challenge, forecast, response):
+  for command in (replay, simulate, challenge, forecast, response, motion):
     command.add_argument('--out', type=Path, required=True, help='a new local output directory')
   args = parser.parse_args(argv)
   if args.out.exists():
@@ -35,7 +38,17 @@ def main(argv=None):
 
   design = preview.HANDOVER if getattr(args, 'handover', False) else preview.BOTH
   try:
-    if args.command == 'response':
+    if args.command == 'motion':
+      from openpilot.tools.lane_center.experiment import motion_check
+
+      report = motion_check.analyze(
+        args.root, args.route, args.last, args.reference, args.out, anchor_history=args.anchor_history, forecast_return=args.forecast_return
+      )
+      print(report['scope'])
+      print('Simulated starts', report['compared'], 'of', report['total'])
+      print(args.out / 'fidelity.csv')
+      print(args.out / 'timing.csv')
+    elif args.command == 'response':
       from openpilot.tools.lane_center.experiment import response_check
       from openpilot.tools.lane_center.experiment.samples import read_route
 
