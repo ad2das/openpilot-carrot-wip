@@ -12,6 +12,7 @@ def main(argv=None):
   replay.add_argument('route', help='route number or complete prefix')
   replay.add_argument('--last', type=int, help='last segment to read, inclusive')
   replay.add_argument('--stress', action='store_true', help='also vary steering response and add common recorded measurement disturbances')
+  replay.add_argument('--stress-all', action='store_true', help='include --stress and repeat the recorded disturbance test at every valid start phase')
   simulate = commands.add_parser('simulate', help='exercise both controllers in generated closed-loop scenarios')
   simulate.add_argument('--mixed', action='store_true', help='also run the seeded combinations of load, delay, sensor error and intervention')
   for command in (replay, simulate):
@@ -32,12 +33,12 @@ def main(argv=None):
 
       samples = read_route(args.root, args.route, args.last)
       print(f'Read {len(samples.recording.segments)} segments. Checking the reference.', flush=True)
-      report = analyze(samples, args.out, stress=args.stress)
+      report = analyze(samples, args.out, stress=args.stress, stress_all=args.stress_all)
       print(report['scope'])
       print('Eligible starts before scoring', report['common'])
       for name in ('extra_clip', 'freeze', 'saturation', 'critical', 'negative'):
         print('All start phases', name, report['dense'][name])
-      if args.stress:
+      if args.stress or args.stress_all:
         for name, check in report['stress'].items():
           varied = check['varied']
           print(name, 'starts with additional clips or freezes during 2 s', varied['extra_clip'], varied['freeze'])

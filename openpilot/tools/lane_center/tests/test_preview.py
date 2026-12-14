@@ -9,6 +9,7 @@ from openpilot.tools.lane_center.experiment.policy import CURVE, STOCK, STRAIGHT
 from openpilot.tools.lane_center.experiment.preview_eval import (
   FIELDS,
   Labels,
+  check_shared_starts,
   diagnostics,
   gains,
   possible,
@@ -494,15 +495,15 @@ def test_response_matrix_tracks_partial_and_complete_followup(tmp_path):
   labels = Labels(f.ns, np.full(len(f), 0.20), missing, missing, missing, missing)
   index, length, pos = np.array([115, 215, 315]), np.array([1000, 500, 200]), np.array([62, 82, 102])
   s = schedule(c)
-  for name in ('recorded', 'response_dense', 'fixed'):
-    duration = length if name == 'recorded' else np.full(len(length), 200)
+  for name in ('recorded', 'response_dense', 'fixed', 'recorded_dense'):
+    duration = length if name in ('recorded', 'recorded_dense') else np.full(len(length), 200)
     info = stress_check([c, c], [s, s], labels, index, duration, pos, 3, name, tmp_path)
     assert info['varied']['changed'] == 3
     assert len(info['conditions']) == 9
     with np.load(tmp_path / f'stress_{name}.npz', allow_pickle=False) as data:
       assert data['metrics'].shape == (3, 2, 9)
       np.testing.assert_array_equal(data['reference_ns'], f.ns[pos])
-      if name == 'recorded':
+      if name in ('recorded', 'recorded_dense'):
         assert info['followup']['varied']['complete_active'] == 1
         assert info['followup']['varied']['short_active'] == 2
         assert not data['tails']['output'][1:, :, :, 1:].any()
@@ -510,3 +511,91 @@ def test_response_matrix_tracks_partial_and_complete_followup(tmp_path):
         assert 'tails' not in data and 'followup' not in info
     with pytest.raises(ValueError):
       stress_check([c], [s], labels, index, duration, pos, 0, name, tmp_path)
+  check_shared_starts(tmp_path, index, index)
+  with pytest.raises(ValueError, match='start indices'):
+    check_shared_starts(tmp_path, index[::-1], index)
+  dense = tmp_path / 'stress_recorded_dense.npz'
+  with np.load(dense, allow_pickle=False) as inp:
+    saved = {k: inp[k] for k in inp.files}
+  saved['tails']['output'][0, 0, 0, 1] += 1
+  np.savez(dense, **saved)
+  with pytest.raises(ValueError, match='tails'):
+    check_shared_starts(tmp_path, index, index)
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+def test_straight_requires_two_successive_observations(side):
+  c = case(side)
+  f = c.plans
+  f.error[35] = side * preview.BOTH.straight_min
+  allowed = schedule(c).allowed
+  assert allowed[170:175].all()
+  assert not allowed[175:185].any()
+  assert allowed[185:190].all()
+  ahead = np.zeros((len(f), 3))
+  for j in (34, 35, 36, 37):
+    assert scenes.moving_clear(scenes.Scene(), j, f, preview.BOTH, ahead) == allowed[5 * j]
+  f.error[36:] = -side * 0.25
+  np.testing.assert_array_equal(allowed[:180], schedule(c).allowed[:180])
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+def test_sustained_bend_return_needs_no_extra_support(side):
+  c = case(side, side * 0.35)
+  f = c.plans
+  # A 6 cm residual clears the existing quarter-distance check at
+  # 1.5 s. One quick prediction is insufficient to cancel the pulse.
+  f.future[35:38, 2] = side * 0.06
+  allowed = schedule(c).allowed
+  assert allowed[175:180].all()
+  assert not allowed[185:190].any()
+  assert allowed[195:200].all()
+  ahead = np.tile(f.road[:, None], (1, 3))
+  for j in range(34, 40):
+    assert scenes.moving_clear(scenes.Scene(), j, f, preview.BOTH, ahead) == allowed[5 * j]
+  f.future[:, 2] = side * 0.06
+  stock_checks(run(c)[0])
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+def test_static_hypothesis_uses_only_deliveries_and_current_load(side):
+  # The same observation could be motion or a disturbance in the
+  # wheel signal. A nominally stuck rack is a veto, never authority.
+  anchored = preview.static_anchor(np.nan, True, side * 0.65, side * 0.50, 0.0, 2.6, 0.0, 0.0)
+  assert anchored == side * 0.65
+  assert preview.static_anchor(anchored, False, side * 0.50, side * 0.20, 0.0, 2.6, 0.0, 0.0) == anchored
+  assert np.isnan(preview.static_anchor(anchored, False, 0.50, 0.20, side * 0.05, 2.6, 0.0, 0.0))
+  assert np.isnan(preview.static_anchor(anchored, False, 0.50, 0.20, 0.0, 2.6, side * 0.10, 0.0))
+  assert np.isnan(preview.static_anchor(np.nan, False, side * 0.65, side * 0.5, 0.0, 2.6, 0.0, 0.0))
+  assert preview.static_anchor(np.nan, False, side * 0.65, side * 0.65, 0.0, 2.6, 0.0, 0.0) == anchored
+
+
+def test_heavy_load_before_the_fork_and_after_an_unknown_input():
+  c = case()
+  t = c.ticks
+  assert preview.prior_recovery(t, 115) == 0
+  t.actual[110] = -0.68
+  deadline = t.time[110] + preview.RECOVERY
+  assert preview.prior_recovery(t, 115) == deadline
+  a, _ = run(c)
+  early = t.time[115 : 115 + len(a.delta)] < deadline
+  assert not a.delta[early].any() and a.delta[~early].any()
+  assert preview.prior_recovery(t, 164) == 0
+  t.actual[110] = np.nan
+  assert preview.prior_recovery(t, 115) == deadline
+  assert preview.recovery_deadline(0, t.time[110], np.nan, 0.0) == deadline
+  t.ok[112] = False
+  assert preview.prior_recovery(t, 115) == t.time[112] + preview.RECOVERY
+  t.actual[150] = 0.99
+  assert preview.prior_recovery(t, 115) == t.time[112] + preview.RECOVERY
+
+
+def test_recorded_guard_survives_fit_reset_and_releases_after_evidence():
+  c = case()
+  t = c.ticks
+  t.actual[150:154] = 0.65
+  c.outputs.torque[240] = 0.10
+  signal, _ = recorded_requests(c, schedule(c))
+  assert signal[130:150].any()
+  assert not signal[150:241].any()
+  assert signal[245:260].any()

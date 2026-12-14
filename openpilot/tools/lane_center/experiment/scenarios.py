@@ -81,7 +81,9 @@ def moving_clear(scene, row, frames, design, ahead):
   for k, fraction in enumerate(preview.REMAINING):
     if sign * f.future[k] < (fraction - band) * abs(f.error):
       return False
-  if not (f.zone & design.roads) or (f.zone == STRAIGHT and abs(f.error) <= design.straight_min):
+  if not (f.zone & design.roads):
+    return False
+  if f.zone == STRAIGHT and min(abs(f.error), sign * frames[row - 1].error) <= design.straight_min:
     return False
   total = 0.0
   for j in range(row - 20, row + 1):
@@ -90,9 +92,10 @@ def moving_clear(scene, row, frames, design, ahead):
     total += frames[j].error
   if sign * total / 21 < design.persistent:
     return False
-  crosses = 0
+  crosses, excess = 0, 0.0
   for j in range(row - 2, row + 1):
     prior = frames[j]
+    excess += sign * prior.future[2] - preview.RETURN_FRACTION * abs(prior.error)
     if f.zone == CURVE and (np.min(sign * prior.future[3:]) <= 0.0):
       crosses += 1
       if crosses >= 2:
@@ -104,6 +107,8 @@ def moving_clear(scene, row, frames, design, ahead):
       return False
     if abs(prior.road - scene.bank) > design.reserve:
       return False
+  if f.zone == CURVE and not excess >= 0.0:
+    return False
   for j in (row - 1, row):
     near, far = ahead[j, 0], ahead[j, 2]
     if frames[j].zone == CURVE and np.sign(near) * far < design.bend_ratio * abs(near):
@@ -133,6 +138,7 @@ def loop(scene, design, ticks, frames):
   correction = preview.Memory(0.0, 0.0)
   estimate, slope, integral = 0.0, 0.0, 0.0
   dynamics = preview.observer()
+  anchor, recovery = np.nan, 0
   last_a = a
   frozen, held = False, False
   goal = nominal
@@ -154,6 +160,7 @@ def loop(scene, design, ticks, frames):
         preview.receive(log, i, src, ticks[src].driver, out[i], out[i - 1], request[src])
       else:
         log.normal[i] = seed
+      anchor = preview.static_anchor(anchor, i == 1, last_a, a, out[i - 1], tick.factor, scene.bank, 0.0)
       dynamics = preview.measure(dynamics, design, last_a, a, out[i - 1], tick.factor, scene.bank, 0.0)
       last_a = a
       estimate, slope = preview.observe_change(estimate, slope, out[i - 1] - log.normal[i - 1], tick.factor, dynamics.response)
@@ -206,7 +213,9 @@ def loop(scene, design, ticks, frames):
 
     tick.nominal = goal
     tick.inhibit = frame.veto != 0 or tick.contact
-    eligible = dynamics.settled >= design.settle_ticks and safe and abs(goal * v * v - scene.bank) <= design.reserve
+    recovery = preview.recovery_deadline(recovery, tick.time, a, scene.bank)
+    ready = np.isnan(anchor) and tick.time >= recovery and dynamics.settled >= design.settle_ticks
+    eligible = ready and safe and abs(goal * v * v - scene.bank) <= design.reserve
     correction, blocked = preview.propose(design, correction, tick, frame, fresh, eligible, frame.error, frame.velocity, a, out[i])
     if blocked and correction.amount != 0.0:
       raise ValueError('New movement under veto')

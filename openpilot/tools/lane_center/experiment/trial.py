@@ -124,6 +124,8 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
   evidence = None
   if schedule is not None:
     evidence = preview.trace(n, k1 - k0, published[k0].torque)
+    anchor = np.nan
+    recovery = preview.prior_recovery(ticks, start)
     estimate, slope = 0.0, 0.0
     dynamics = preview.observer()
     nominal = ticks[start - 1].desired
@@ -184,6 +186,7 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
         # primary control loop continues to use its own recorded input IDs.
         observed = k - k0 - 1
         diff = outputs[observed, 1] - evidence.normal[observed]
+        anchor = preview.static_anchor(anchor, g == 1, actual[g - 1, 1], actual[g, 1], outputs[observed, 1], tick.factor, tick.roll, tick.offset)
         dynamics = preview.measure(dynamics, schedule.design, actual[g - 1, 1], actual[g, 1], outputs[observed, 1], tick.factor, tick.roll, tick.offset)
         response = preview.NOMINAL if plant.fixed_observer else dynamics.response
         estimate, slope = preview.observe_change(estimate, slope, diff, tick.factor, response)
@@ -213,7 +216,9 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
         # the reference branch nor an inertial-position label is passed in.
         error, speed, returning = preview.observation(plans, tick.frame, t0, lateral, STEP)
         urgent = schedule.urgent[tick.frame]
-        permitted = dynamics.settled >= schedule.design.settle_ticks and schedule.allowed[j] and not disabled and returning and not urgent
+        recovery = preview.recovery_deadline(recovery, tick.time, measured, tick.roll)
+        ready = np.isnan(anchor) and tick.time >= recovery and dynamics.settled >= schedule.design.settle_ticks
+        permitted = ready and schedule.allowed[j] and not disabled and returning and not urgent
         movement, blocked[row] = preview.propose(schedule.design, movement, tick, frame, tick.frame != last, permitted, error, speed, measured, sensed)
         change = movement.amount / (tick.speed * tick.speed)
       elif disabled:

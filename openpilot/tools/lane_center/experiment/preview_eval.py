@@ -122,6 +122,7 @@ def recorded_requests(clock, schedule):
   dynamics = preview.observer()
   fixed_pose = np.zeros(1)
   calm, last = 0, -1
+  anchor, recovery, fresh = np.nan, 0, True
   for i in range(len(ticks)):
     tick = ticks[i]
     if i % STEPS == 0:
@@ -129,18 +130,27 @@ def recorded_requests(clock, schedule):
     if not tick.ok or not (0 <= tick.frame < len(plans) and 0 <= tick.output < len(outputs)):
       state = preview.Memory(0.0, 0.0)
       calm, last = 0, -1
+      anchor, recovery, fresh = np.nan, tick.time + preview.RECOVERY, True
       dynamics = preview.observer()
       continue
-    if i % STEPS and ticks[i - 1].ok:
+    # Periodic fit resets are diagnostic only. Carry the load guard
+    # across those boundaries on this continuous recording.
+    if i and ticks[i - 1].ok:
       old = ticks[i - 1]
       if 0 <= old.output < len(outputs):
-        dynamics = preview.measure(dynamics, design, old.actual, tick.actual, outputs[old.output].torque, old.factor, old.roll, old.offset)
+        delivered = outputs[old.output].torque
+        anchor = preview.static_anchor(anchor, fresh, old.actual, tick.actual, delivered, old.factor, old.roll, old.offset)
+        fresh = False
+        if i % STEPS:
+          dynamics = preview.measure(dynamics, design, old.actual, tick.actual, delivered, old.factor, old.roll, old.offset)
     fits[i] = dynamics.response.identified
+    recovery = preview.recovery_deadline(recovery, tick.time, tick.actual, tick.roll)
     calm = calm + 1 if abs(tick.actual - tick.roll) <= design.reserve else 0
     plan = plans[tick.frame]
     if plan.ns > tick.time:
       raise ValueError('A recorded proposal refers to a later observation')
-    allowed = schedule.allowed[i] and calm >= design.settle_ticks and not schedule.urgent[tick.frame]
+    ready = np.isnan(anchor) and tick.time >= recovery and calm >= design.settle_ticks
+    allowed = ready and schedule.allowed[i] and not schedule.urgent[tick.frame]
     error, velocity = plan.error, plan.velocity
     if allowed:
       error, velocity, allowed = preview.observation(plans, tick.frame, tick.time, fixed_pose, STEP)
@@ -473,7 +483,7 @@ def tail_counts(table, tail, length):
 
 def stress_check(clocks, options, labels, index, duration, pos, denominator, mode, dest):
   """Perturb the two simulated plants identically. Keep the controller blind to their gains."""
-  if mode not in ('response_dense', 'recorded', 'fixed'):
+  if mode not in ('response_dense', 'recorded', 'fixed', 'recorded_dense'):
     raise ValueError('Unknown response challenge')
   if len(index) != len(duration) or len(pos) != len(index) or denominator < len(index):
     raise ValueError('Invalid response windows')
@@ -481,7 +491,8 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
   # torque remains measured throughout. No measured-noise signal is used
   # to choose whether an observation belongs to the test population.
   grid = [(1.0, 1.0, 1.0), *product((0.9, 1.1), (0.75, 1.25), (1.0, 0.65))]
-  cases = [(Condition(mu, False), Plant(gain, lag, mode == 'recorded', mode == 'fixed')) for gain, lag, mu in grid]
+  with_signal = mode in ('recorded', 'recorded_dense')
+  cases = [(Condition(mu, False), Plant(gain, lag, with_signal, mode == 'fixed')) for gain, lag, mu in grid]
   table = np.zeros((len(index), len(clocks), len(cases)), dtype=FIELDS).view(np.recarray)
   tail = np.zeros(table.shape, dtype=TAILS).view(np.recarray)
   for h, (clock, schedule) in enumerate(zip(clocks, options, strict=True)):
@@ -502,7 +513,7 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
     'varied': diagnostics(table[:, :, 1:]),
   }
   save = {'index': index, 'pos': pos, 'denominator': denominator, 'reference_ns': labels.ns[pos], 'metrics': np.asarray(table)}
-  if mode == 'recorded':
+  if with_signal:
     report['followup'] = {
       'nominal': tail_counts(table[:, :, :1], tail[:, :, :1], duration),
       'varied': tail_counts(table[:, :, 1:], tail[:, :, 1:], duration),
@@ -512,7 +523,7 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
   return report
 
 
-def analyze(samples, dest, *, stress=False):
+def analyze(samples, dest, *, stress=False, stress_all=False):
   r = samples.recording
   obs = observe(r)
   plan = replay(r, obs)
@@ -539,10 +550,11 @@ def analyze(samples, dest, *, stress=False):
     dest,
     {'revisions': sorted(r.revisions), 'segments': r.segments, 'complete': r.ended, 'planner': plan.audit, 'control': trace.audit},
     stress=stress,
+    stress_all=stress_all,
   )
 
 
-def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False):
+def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, stress_all=False):
   """Score both clocks and all friction/driver assumptions at every viable start."""
   index, duration = phases(clocks)
   common = ref.index
@@ -654,7 +666,7 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False):
     frame_kph=obs.kph,
     frame_zone=obs.zone,
   )
-  if stress:
+  if stress or stress_all:
     report['stress'] = {}
     for name in ('recorded', 'fixed', 'response_dense'):
       print(f'Checking {name} with the recorded driver input', flush=True)
@@ -662,5 +674,23 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False):
       trials, ends = (tested, probe) if dense else (common, pos)
       spans = duration[np.searchsorted(index, common)] if name == 'recorded' else np.full(len(trials), STEPS)
       report['stress'][name] = stress_check(clocks, options, labels, trials, spans, ends, len(index) if dense else len(common), name, dest)
+    if stress_all:
+      print('Checking recorded disturbance at every start phase', flush=True)
+      report['stress']['recorded_dense'] = stress_check(clocks, options, labels, tested, selected, probe, len(index), 'recorded_dense', dest)
+      check_shared_starts(dest, common, tested)
   (dest / 'audit.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
   return report
+
+
+def check_shared_starts(dest, common, tested):
+  """Require the all-phase replay to agree with the original sparse experiment."""
+  with np.load(dest / 'stress_recorded.npz', allow_pickle=False) as fixed, np.load(dest / 'stress_recorded_dense.npz', allow_pickle=False) as dense:
+    if not np.array_equal(common, fixed['index']) or not np.array_equal(tested, dense['index']):
+      raise ValueError('The recorded response check changed the requested start indices')
+    overlap, i, j = np.intersect1d(common, tested, assume_unique=True, return_indices=True)
+    for key in ('reference_ns', 'pos', 'steps', 'metrics', 'tails'):
+      if not np.array_equal(fixed[key][i], dense[key][j]):
+        raise ValueError(f'Inconsistent recorded replay at shared starts: {key}')
+    skipped = fixed['metrics'][~np.isin(common, overlap)]
+    if any(np.any(skipped[name]) for name in ('proposals', 'changed', 'extra_clip', 'freeze', 'delivery_opposes', 'delta')):
+      raise ValueError('The all-phase replay skipped an active start')

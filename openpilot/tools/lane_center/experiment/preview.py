@@ -42,6 +42,11 @@ QUIET = 100 * MS
 HISTORY = NS
 SLOPE = 450 * MS
 REMAINING = (0.75, 0.50, 0.25)  # Straight-line return to centre in 2 s at 0.5, 1.0 and 1.5 s.
+RETURN_FRACTION = math.exp(-1.0)  # One time constant of an already decaying displacement.
+# Nominal assumptions for the separate admission check. The simulated
+# plant's actual gain, time constants and state are never observer inputs.
+HEAVY = 0.6
+RECOVERY = 3 * 180 * MS
 
 
 class Agenda(NamedTuple):
@@ -127,7 +132,17 @@ def agenda(clock, ahead, design=BOTH, urgent=None):
   still_bending = (f.zone != CURVE) | (np.sign(near) * far >= design.bend_ratio * abs(near))
   last_exit = np.maximum.accumulate(np.where(still_bending, 0, f.ns))
   sustained = np.sign(f.error) * past_mean(f.ns, f.error) >= design.persistent
-  sustained &= (f.zone != STRAIGHT) | (abs(f.error) > design.straight_min)
+  # A single threshold crossing on a straight can be a brief outlier
+  # even when the one-second mean is high. Confirm it on two images.
+  previous = np.r_[np.nan, f.error[:-1]]
+  sustained &= (f.zone != STRAIGHT) | ((abs(f.error) > design.straight_min) & (np.sign(f.error) * previous > design.straight_min))
+  # In a bend avoid a second contribution when the 1.5 s forecast
+  # already decays quickly. Use three successive forecasts from the
+  # same side; reacting to a single low forecast chops up a pulse.
+  excess = np.sign(f.error) * f.future[:, 2] - RETURN_FRACTION * abs(f.error)
+  recent = np.full(len(f), np.nan)
+  recent[2:] = excess[2:] + excess[1:-1] + excess[:-2]
+  sustained &= (f.zone != CURVE) | (np.isfinite(recent) & (recent >= 0.0))
   # Compare the remaining miss with a two-second constant-speed return.
   # On straights allow a five percent band (1 cm for 20 cm error).
   # A bend retains the full threshold. All points are in this image.
@@ -286,6 +301,49 @@ class Observer(NamedTuple):
 @njit
 def observer():
   return Observer(np.zeros(11), NOMINAL, 0.0, 0, 0)
+
+
+@njit
+def prior_recovery(ticks, start):
+  """Carry a recent heavy load into a fork, using only pre-fork samples."""
+  now = prior = ticks[start].time
+  for j in range(start - 1, -1, -1):
+    tick = ticks[j]
+    if not 0 < prior - tick.time <= 35 * MS:
+      return prior + RECOVERY
+    if tick.time <= now - RECOVERY:
+      return 0
+    if not tick.ok or not abs(tick.actual - tick.roll) <= HEAVY:
+      return tick.time + RECOVERY
+    prior = tick.time
+  return prior + RECOVERY
+
+
+@njit
+def recovery_deadline(until, now, observed, bank):
+  """Allow three nominal response times after a high or unknown load."""
+  return until if abs(observed - bank) <= HEAVY else now + RECOVERY
+
+
+@njit
+def static_anchor(anchor, fresh, previous, current, delivered, factor, bank, offset):
+  """Keep a possible stuck position until the applied effort rules it out.
+
+  An unknown initial rate or a nearly stationary 10 ms observation can
+  start this hypothesis. While unloading, a small delivered command need
+  not have moved the wheel. A change in the measured angle alone cannot
+  distinguish motion from a sensor disturbance. This veto can only
+  withhold additional support; it never supplies a steering request.
+  """
+  if not math.isfinite(anchor):
+    if not (fresh or abs(current - previous) < 0.04 * 0.01):
+      return np.nan
+    anchor = previous
+  load = anchor - bank
+  effort = -delivered - (load - offset) / factor
+  if abs(load) > HEAVY and effort * load < 0.0 and abs(effort) <= 0.28:
+    return anchor
+  return np.nan
 
 
 @njit
