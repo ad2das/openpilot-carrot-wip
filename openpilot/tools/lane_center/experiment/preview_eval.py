@@ -154,7 +154,9 @@ def recorded_requests(clock, schedule):
     error, velocity = plan.error, plan.velocity
     if allowed:
       error, velocity, allowed = preview.observation(plans, tick.frame, tick.time, fixed_pose, STEP)
-    state, _ = preview.propose(design, state, tick, plan, tick.frame != last, allowed, error, velocity, tick.actual, outputs[tick.output].torque)
+    state, _ = preview.propose(
+      design, state, tick, plan, tick.frame != last, allowed, error, velocity, tick.actual, outputs[tick.output].torque, schedule.credit[tick.frame]
+    )
     amounts[i] = state.amount
     last = tick.frame
   return amounts, fits
@@ -546,7 +548,7 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
   return report
 
 
-def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH):
+def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forecast_return=False):
   r = samples.recording
   obs = observe(r)
   plan = replay(r, obs)
@@ -563,7 +565,20 @@ def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH):
   ahead = lookahead(model.geom, clocks[0].plans)
   keys = ('avoid', 'blind', 'lane_change', 'blinker', 'near_lead', 'steer_fault', 'inactive', 'missing_input', 'driver', 'column')
   urgent = np.logical_or.reduce([obs.flags[key] for key in keys])
-  options = [agenda(c, ahead, design, urgent) for c in clocks]
+  source = {'revisions': sorted(r.revisions), 'segments': r.segments, 'complete': r.ended, 'planner': plan.audit, 'control': trace.audit}
+  if forecast_return:
+    from openpilot.tools.lane_center.experiment import return_forecast as rf
+
+    options = []
+    audit = {}
+    for name, clock in zip(CLOCKS, clocks, strict=True):
+      prediction = rf.estimate(clock)
+      credit = rf.return_credit(clock.plans, prediction)
+      options.append(agenda(clock, ahead, design, urgent, credit=credit))
+      audit[name] = {'adjusted_frames': int(prediction.adjusted.sum()), 'credit_frames': int((credit > 0).sum()), 'max_m': float(credit.max())}
+    source['forecast_return'] = {'fraction': rf.CREDIT, 'threshold_m': rf.PERSISTENT, 'embargo_ns': rf.EMBARGO, 'clocks': audit}
+  else:
+    options = [agenda(c, ahead, design, urgent) for c in clocks]
   return compare(
     clocks,
     options,
@@ -571,7 +586,7 @@ def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH):
     target,
     ref,
     dest,
-    {'revisions': sorted(r.revisions), 'segments': r.segments, 'complete': r.ended, 'planner': plan.audit, 'control': trace.audit},
+    source,
     stress=stress,
     stress_all=stress_all,
   )

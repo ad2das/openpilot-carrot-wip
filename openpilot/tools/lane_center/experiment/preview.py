@@ -55,6 +55,7 @@ class Agenda(NamedTuple):
   design: Design
   allowed: np.ndarray
   urgent: np.ndarray
+  credit: np.ndarray  # Extra distance in metres, one entry per camera frame.
 
 
 @njit
@@ -99,7 +100,7 @@ def past_mean(ns, error):
   return np.where(valid, mean, np.nan)
 
 
-def agenda(clock, ahead, design=BOTH, urgent=None):
+def agenda(clock, ahead, design=BOTH, urgent=None, *, credit=None):
   """Precompute conditions that depend only on this or earlier observations.
 
   A later score or a simulation of the comparison arm must never be used
@@ -113,6 +114,10 @@ def agenda(clock, ahead, design=BOTH, urgent=None):
     urgent = np.zeros(len(f), dtype=bool)
   if urgent.dtype != np.bool_ or urgent.shape != (len(f),):
     raise ValueError('Expected one critical-withdrawal flag per frame')
+  if credit is None:
+    credit = np.zeros(len(f))
+  elif credit.shape != (len(f),) or not np.isfinite(credit).all() or np.any(credit < 0.0):
+    raise ValueError('Expected one nonnegative finite forecast credit per frame')
   i = t.frame
   valid = (i >= 0) & (i < len(f))
   i = i.clip(0, len(f) - 1)
@@ -178,11 +183,11 @@ def agenda(clock, ahead, design=BOTH, urgent=None):
     j = np.maximum(0, i - lag)
     ok &= good[j] & (f.zone[j] == f.zone[i]) & (f.error[j] * f.error[i] > 0)
     ok &= abs(f.road[j] - t.roll) <= design.reserve
-  return Agenda(design, ok, urgent)
+  return Agenda(design, ok, urgent, credit)
 
 
 @njit
-def demand(design, frame, error, velocity):
+def demand(design, frame, error, velocity, credit=0.0):
   """Return a signed additional lateral acceleration in m/s²."""
   if frame.veto or not (frame.zone & design.roads) or not frame.cruising:
     return 0.0
@@ -203,6 +208,12 @@ def demand(design, frame, error, velocity):
   room = min(distance - design.deadband, forecast - 0.02, design.stale_gain * deficit)
   # Dampen a return already under way. Never accelerate away from centre.
   effort = design.stiffness * room + design.damping * min(0.0, side * velocity)
+  # A forecast can reinforce a missed return only if the original controller
+  # requests one on its own. Never change the deadband, damping or peak.
+  if credit > 0.0 and deficit > 0.0 and effort > 0.0:
+    adjusted = design.stale_gain * (deficit + min(deficit, credit))
+    revised = min(distance - design.deadband, forecast - 0.02, adjusted)
+    effort += min(effort, design.stiffness * (revised - room))
   return -side * bounded(effort, 0.0, design.peak) * bounded((0.8 - abs(frame.load)) / 0.2, 0.0, 1.0)
 
 
@@ -230,7 +241,7 @@ class Memory(NamedTuple):
 
 
 @njit
-def propose(design, memory, tick, frame, new, permitted, error, velocity, measured, sensed):
+def propose(design, memory, tick, frame, new, permitted, error, velocity, measured, sensed, credit=0.0):
   """Refresh the objective at the camera rate and ramp it on the control clock."""
   request, amount = memory
   stop = not permitted or tick.inhibit or tick.contact or abs(sensed) >= 0.8 or abs(measured - tick.roll) > design.reserve
@@ -238,7 +249,7 @@ def propose(design, memory, tick, frame, new, permitted, error, velocity, measur
   if stop:
     return Memory(0.0, 0.0), True
   if new:
-    request = demand(design, frame, error, velocity)
+    request = demand(design, frame, error, velocity, credit)
   if request * amount <= 0.0:
     amount = 0.0
   step = 0.01 * design.ramp

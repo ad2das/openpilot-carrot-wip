@@ -8,11 +8,14 @@ def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__)
   commands = parser.add_subparsers(dest='command', required=True)
   replay = commands.add_parser('replay', help='read an existing Palisade rlog and test local changes in pose')
-  replay.add_argument('root', type=Path, help='directory containing ROUTE--segment folders')
-  replay.add_argument('route', help='route number or complete prefix')
-  replay.add_argument('--last', type=int, help='last segment to read, inclusive')
+  forecast = commands.add_parser('forecast', help='score 1.5 s camera-relative forecasts with delayed updates')
+  for command in (replay, forecast):
+    command.add_argument('root', type=Path, help='directory containing ROUTE--segment folders')
+    command.add_argument('route', help='route number or complete prefix')
+    command.add_argument('--last', type=int, help='last segment to read, inclusive')
   replay.add_argument('--stress', action='store_true', help='also vary steering response and add common recorded measurement disturbances')
   replay.add_argument('--stress-all', action='store_true', help='include --stress and repeat the recorded disturbance test at every valid start phase')
+  replay.add_argument('--forecast-return', action='store_true', help='test a bounded correction when delayed forecasts predict persistent drift')
   simulate = commands.add_parser('simulate', help='exercise both controllers in generated closed-loop scenarios')
   simulate.add_argument('--mixed', action='store_true', help='also run the seeded combinations of load, delay, sensor error and intervention')
   challenge = commands.add_parser('challenge', help='compare ordinary preview and handover in mirrored generated scenes')
@@ -20,7 +23,7 @@ def main(argv=None):
   challenge.add_argument('--seed', type=int, default=0, help='nonnegative generator seed')
   for command in (replay, simulate):
     command.add_argument('--handover', action='store_true', help='try earlier feasible release of residual effort during driver contact')
-  for command in (replay, simulate, challenge):
+  for command in (replay, simulate, challenge, forecast):
     command.add_argument('--out', type=Path, required=True, help='a new local output directory')
   args = parser.parse_args(argv)
   if args.out.exists():
@@ -29,7 +32,14 @@ def main(argv=None):
 
   design = preview.HANDOVER if getattr(args, 'handover', False) else preview.BOTH
   try:
-    if args.command == 'challenge':
+    if args.command == 'forecast':
+      from openpilot.tools.lane_center.experiment import forecast_check
+      from openpilot.tools.lane_center.experiment.samples import read_route
+
+      report = forecast_check.analyze(read_route(args.root, args.route, args.last), args.out)
+      print(report['scope'])
+      print('Matched frames', report['matched'])
+    elif args.command == 'challenge':
       from openpilot.tools.lane_center.experiment.challenge import evaluate
 
       report = evaluate(args.out, args.blocks, args.seed)
@@ -47,7 +57,7 @@ def main(argv=None):
 
       samples = read_route(args.root, args.route, args.last)
       print(f'Read {len(samples.recording.segments)} segments. Checking the reference.', flush=True)
-      report = analyze(samples, args.out, stress=args.stress, stress_all=args.stress_all, design=design)
+      report = analyze(samples, args.out, stress=args.stress, stress_all=args.stress_all, design=design, forecast_return=args.forecast_return)
       print(report['scope'])
       print('Eligible starts before scoring', report['common'])
       for name in ('extra_clip', 'freeze', 'saturation', 'critical', 'negative'):

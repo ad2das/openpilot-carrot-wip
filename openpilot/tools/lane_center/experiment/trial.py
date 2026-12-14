@@ -69,7 +69,7 @@ def trial(timeline, start, steps, condition, policy, log_target=False, condition
 @njit
 def preview_trial(timeline, start, steps, condition, schedule, intervention_steps=-1, plant=DEFAULT_PLANT):
   """The standard paired plant with the preview controller in the second arm."""
-  if len(schedule.allowed) != len(timeline.ticks) or len(schedule.urgent) != len(timeline.plans):
+  if len(schedule.allowed) != len(timeline.ticks) or len(schedule.urgent) != len(timeline.plans) or len(schedule.credit) != len(timeline.plans):
     raise ValueError('Mismatched control timeline')
   if not (0.8 <= plant.gain <= 1.2 and 0.5 <= plant.lag <= 1.5):
     raise ValueError('Invalid response assumptions')
@@ -219,7 +219,9 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
         recovery = preview.recovery_deadline(recovery, tick.time, measured, tick.roll)
         ready = np.isnan(anchor) and tick.time >= recovery and dynamics.settled >= schedule.design.settle_ticks
         permitted = ready and schedule.allowed[j] and not disabled and returning and not urgent
-        movement, blocked[row] = preview.propose(schedule.design, movement, tick, frame, tick.frame != last, permitted, error, speed, measured, sensed)
+        movement, blocked[row] = preview.propose(
+          schedule.design, movement, tick, frame, tick.frame != last, permitted, error, speed, measured, sensed, schedule.credit[tick.frame]
+        )
         change = movement.amount / (tick.speed * tick.speed)
       elif disabled:
         state = State(0, 0, 0, 0.0)

@@ -101,6 +101,32 @@ python -m openpilot.tools.lane_center.experiment.preview_check challenge --block
 
 `ROOT`, `ROUTE`와 `--last`의 뜻은 위와 같다. 각 명령은 새 출력 폴더가 필요하다. 생성 장면 시험에는 주행 기록이 필요 없다.
 
+### 1.5초 뒤 복귀 예측과 보정 실험
+
+```sh
+python -m openpilot.tools.lane_center.experiment.preview_check forecast ROOT ROUTE --last N --out FORECAST_DIR
+python -m openpilot.tools.lane_center.experiment.preview_check replay ROOT ROUTE --last N --out CONTROL_DIR --stress-all --forecast-return
+```
+
+첫 명령은 모델의 1.5초 뒤 계획과 [보정된 전망](return_forecast.py)을 실제 후속 카메라 관측에 비교한다.
+주행마다 처음부터 학습한다. 양 끝이 모두 관측된 구간에서만 예측 잔차를 구하고, 그 끝이 현재보다 2.05초 이상 앞설 때만 학습에 포함한다.
+즉 2초 동안 시험하는 변경의 결과가 그 시험의 계수에 반영되지 않는다. 주행 번호, 이후 영상, 채점용 평활값은 입력에서 배제한다.
+최근 학습 자료가 부족하거나 불연속이 있으면 모델의 원래 전망을 사용한다. `matches.npz`의 관측 시각과 학습 종료 시각으로 검산할 수 있다.
+
+`forecast.csv`의 `fast_outside_15`는 시속 100km 이상에서 현재 카메라 기준 편차가 15cm를 넘고 후속 관측이 유효한 표본이다.
+직선과 완만한 커브를 따로 보며 1.5초 뒤에도 같은 쪽으로 15cm를 넘을지 확인한다.
+세 개발 주행에서 이 조건을 만족한 2,579프레임의 평균 절대 예측 오차는 5.07cm에서 4.12cm로 줄었다.
+한 주행에서는 오탐이 17건에서 27건으로 늘었다. 인접 프레임은 같은 장면을 여럿 포함한다.
+
+두 번째 명령은 보정된 전망을 PC용 복귀 제어기에 연결한다. `--forecast-return`을 생략하면 기존 실험을 재현한다.
+연속 세 영상에서 같은 쪽 복귀가 지연되고 모델 계획보다 더 많이 남을 것으로 전망하며, 예상 편차가 여전히 15cm보다 클 때만 차이의 1/8을 반영한다.
+추가분은 현재까지 확인된 미달 거리와 원래 보정량을 각각 넘지 못한다. 원래 보정이 없거나 차단된 순간에는 새로 시작할 수 없다.
+`audit.json`의 `source.forecast_return`은 시계별 예측 및 거리 보정 기회 수를 담는다. 실제 모의 조향 변화는 `metrics`에서 확인한다.
+
+기존 PC 보정기와 동일한 838,246개 시작점에서 대조했을 때, 16가지 반응 모두에서 2초 뒤 1cm 이상 개선된 시작점은 1,414개에서 1,424개로 늘었다.
+추가된 10개는 한 주행의 같은 중속 커브에 몰렸다. 추가 제한이 나타난 시작점은 54개에서 사라지고 11개에서 새로 생겼다.
+고속 직선의 개선이나 실제 주행 성능이 확인된 것으로 해석할 수 없다. 이 결과는 개발용 모의 비교에만 사용한다.
+
 ### 운전자가 핸들을 잡을 때 남은 보정 해제
 
 `replay` 또는 `simulate`에 `--handover`를 추가하면 [실험용 해제 동작](preview.py)을 선택할 수 있다. 기본값은 꺼짐이다.
