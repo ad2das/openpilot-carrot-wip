@@ -83,6 +83,24 @@ GATE_E_LARGE = 512
 GATE_JUMP = 1024
 GATE_INVALID = 2048
 
+# laneRecenterChecks is a per-update observation, never an input to a gate.
+# Multiple checks can fail while the latch stays on or a contribution slews down.
+REC_DISABLED = 1
+REC_NO_PROFILE = 2
+REC_CURVE = 4
+REC_GATE = 8
+REC_DRIVER = 16
+REC_SIGN = 32
+REC_MONO = 64
+REC_RETRACT = 128
+REC_RATE_AWAY = 256
+REC_BELOW_ON = 512
+REC_ABOVE_MAX = 1024
+REC_WIDTH = 2048
+REC_HOLD = 4096
+REC_ENTER = 8192
+REC_BELOW_OFF = 16384
+
 TRAJECTORY_SIZE = 33
 
 
@@ -171,6 +189,7 @@ class LaneCenterBlend:
     self.steer_block = False
     self.steer_release_s = 0.0
     # Lane recenter assist (only used through update(..., recenter_enabled=True)).
+    self.recenter_checks = REC_DISABLED
     self.recenter_curvature = 0.0
     self.recenter_active = False
     self.recenter_k = 0.0
@@ -185,6 +204,7 @@ class LaneCenterBlend:
     self.recenter_width_delta = 0.0
 
   def reset(self):
+    self.recenter_checks = REC_DISABLED
     self.table = np.zeros_like(KNOTS)
     self.r_base = np.zeros_like(KNOTS)
     self.e_prev = None
@@ -455,6 +475,7 @@ class LaneCenterBlend:
     back to zero rather than stepped.
     """
     if not enabled:
+      self.recenter_checks = REC_DISABLED
       self.recenter_curvature = 0.0
       self.recenter_k = 0.0
       self.recenter_active = False
@@ -472,6 +493,9 @@ class LaneCenterBlend:
     target_k = 0.0
     active = False
     self.recenter_hold_s = max(0.0, self.recenter_hold_s - DT_MDL)
+    self.recenter_checks = ((REC_GATE if gates else 0) | (REC_DRIVER if steering_pressed else 0) |
+                            (REC_CURVE if curve_block else 0) | (REC_NO_PROFILE if geom is None else 0) |
+                            (REC_HOLD if self.recenter_hold_s > 0.0 else 0))
 
     r0 = 0.0
     if geom is not None and not curve_block:
@@ -483,6 +507,11 @@ class LaneCenterBlend:
         sign_ok = bool(np.all((np.sign(r) == np.sign(r0)) | (np.abs(r) < R_NEAR)))
         mono_ok, retract_ok = self._soft_return_checks(t, r, r0)
         rate_away = bool(np.sign(self.r_rate) == np.sign(r0)) and abs(self.r_rate) >= 0.05
+        self.recenter_checks |= ((0 if sign_ok else REC_SIGN) | (0 if mono_ok else REC_MONO) |
+                                 (0 if retract_ok else REC_RETRACT) | (REC_RATE_AWAY if rate_away else 0) |
+                                 (REC_BELOW_ON if abs(r0) < R_ON else 0) | (REC_BELOW_OFF if abs(r0) < R_OFF else 0) |
+                                 (REC_ABOVE_MAX if abs(r0) > R_MAX else 0) |
+                                 (REC_WIDTH if abs(self.recenter_width_delta) > WIDTH_DELTA_MAX else 0))
         base_ok = (sign_ok and mono_ok and retract_ok and not rate_away and
                    gates == 0 and not steering_pressed and v_ego >= V_OFF)
         if self.recenter_latched:
@@ -553,6 +582,7 @@ class LaneCenterBlend:
       else:
         # No usable profile on this frame: seed the smoothed plan from scratch
         # rather than carrying a stale EMA across the gap.
+        self.recenter_checks |= REC_NO_PROFILE
         self.recenter_enter_s = 0.0
         self.recenter_r_filt = None
     else:
@@ -562,6 +592,8 @@ class LaneCenterBlend:
         # A curve-limit frame is its own hard reason; a missing profile is not.
         self._release_recenter('curve' if curve_block else 'no_geometry')
 
+    if 0.0 < self.recenter_enter_s < ENTER_HOLD_S - 1e-12:
+      self.recenter_checks |= REC_ENTER
     slew = LRA_JERK / max(v_safe, 1.0) ** 2 * DT_MDL
     self.recenter_k = float(np.clip(target_k, prev_k - slew, prev_k + slew))
     if not math.isfinite(self.recenter_k) or abs(self.recenter_k) < 1e-9:

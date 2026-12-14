@@ -7,10 +7,10 @@ from opendbc.car.toyota.values import CAR as TOYOTA
 from opendbc.car.nissan.values import CAR as NISSAN
 from opendbc.car.gm.values import CAR as GM
 from opendbc.car.vehicle_model import VehicleModel
-from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
+from openpilot.tools.lane_center.records import read_segments
 
 
 class TestLatControl:
@@ -23,23 +23,24 @@ class TestLatControl:
     CI = CarInterface(CP)
     VM = VehicleModel(CP)
 
-    controller = controller(CP.as_reader(), CI, DT_CTRL)
+    field = {LatControlPID: 'pidState', LatControlAngle: 'angleState', LatControlTorque: 'torqueState'}[controller]
+    controller = controller(CP.as_reader(), CI)
 
+    CC = car.CarControl.new_message()
     CS = car.CarState.new_message()
     CS.vEgo = 30
     CS.steeringPressed = False
 
     params = log.LiveParametersData.new_message()
 
-    # Saturate for curvature limited and controller limited
-    for _ in range(1000):
-      _, _, lac_log = controller.update(True, CS, VM, params, False, 0, True, 0.2)
-    assert lac_log.saturated
-
-    for _ in range(1000):
-      _, _, lac_log = controller.update(True, CS, VM, params, False, 0, False, 0.2)
-    assert not lac_log.saturated
-
-    for _ in range(1000):
-      _, _, lac_log = controller.update(True, CS, VM, params, False, 1, False, 0.2)
-    assert lac_log.saturated
+    # Curvature limited, released, then controller limited. The offline
+    # observer must retain the same saturation signal across all three modes.
+    for desired, limited, expected in [(0, True, True), (0, False, False), (1, False, True)]:
+      for _ in range(1000):
+        _, _, lac_log = controller.update(True, CS, VM, params, False, desired, CC, limited)
+      assert lac_log.saturated == expected
+      event = log.Event.new_message(logMonoTime=1, valid=True)
+      setattr(event.init('controlsState').lateralControlState, field, lac_log)
+      rec = read_segments([(0, [event.as_reader()])])
+      assert rec['controlsState'].limit_known[0]
+      assert rec['controlsState'].saturated[0] == expected

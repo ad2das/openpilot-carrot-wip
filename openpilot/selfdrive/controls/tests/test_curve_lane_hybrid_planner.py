@@ -115,6 +115,8 @@ class StubLaneCenterBlend:
     self.gates = 0
     self.recenter_curvature = 0.004
     self.recenter_active = True
+    self.recenter_latched = True
+    self.recenter_checks = 0
     self.calls = 0
 
   def reset(self):
@@ -237,7 +239,8 @@ def inputs(t, speed=SPEED, lane_speed=0.0, lat=True, y_off=0.0, dc=0.02, desire=
     'controlsState': SimpleNamespace(curvature=0.01, desiredCurvature=dc),
     'carControl': SimpleNamespace(latActive=lat),
     'carrotMan': SimpleNamespace(vTurnSpeed=200),
-    'logMonoTime': {'modelV2': int(round(t / 1e-9))},
+    'logMonoTime': {'modelV2': int(round(t / 1e-9)), 'carState': 0, 'carControl': 0},
+    'recv_time': {'modelV2': t},
   }
   sm['all_checks'] = lambda service_list: True
   sm['seen'] = {'carControl': True}

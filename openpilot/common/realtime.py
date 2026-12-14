@@ -7,7 +7,12 @@ import time
 from setproctitle import getproctitle
 
 from openpilot.common.utils import MovingAverage
-from openpilot.system.hardware import PC
+
+if sys.platform == 'win32':
+  # Desktop log replay imports the timing constants without the Linux GPIO stack.
+  PC = True
+else:
+  from openpilot.system.hardware import PC
 
 
 # time step for each process

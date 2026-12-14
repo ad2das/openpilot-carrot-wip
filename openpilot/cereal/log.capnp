@@ -850,7 +850,26 @@ struct SelfdriveState {
 
 struct ControlsState @0x97ff69c53601abf1 {
   longitudinalPlanMonoTime @28 :UInt64;
-  lateralPlanMonoTime @50 :UInt64;
+  lateralPlanMonoTime @50 :UInt64;  # historical name, identifies modelV2 on this branch
+
+  # Passive input trace. IDs are Event.logMonoTime, receipt times are SubMaster batch times.
+  # A missing struct means these inputs were not recorded. Never infer plan ID from @50.
+  lateralInputs @68 :LateralInputs;
+  struct LateralInputs {
+    planMonoTime @0 :UInt64;
+    carStateMonoTime @1 :UInt64;
+    carOutputMonoTime @2 :UInt64;
+    liveParametersMonoTime @3 :UInt64;
+    modelReceivedMonoTime @4 :UInt64;
+    planReceivedMonoTime @5 :UInt64;
+    frame @6 :UInt32;
+    blendUsed @7 :Bool;  # includes a fresh plan whose contribution happened to be zero
+    steerLimited @8 :Bool;  # input available to this controller update
+    curvatureBeforeLimits @9 :Float32;
+    rollUsed @10 :Float32;  # includes the startup fallback
+    livePoseMonoTime @11 :UInt64;
+    steerLimitedNext @12 :Bool;  # computed at publication for the following tick
+  }
 
   longControlState @30 :Car.CarControl.Actuators.LongControlState;
   upAccelCmd @4 :Float32;
@@ -1362,6 +1381,19 @@ struct LateralPlan @0xe1e9318e2ae8b51e {
   curveHybridActive @45 :Bool;
   curveHybridGuards @46 :UInt8;
   curveHybridSolveTime @47 :Float32;
+
+  # Inputs used to produce this plan. modelMonoTime identifies the model publication.
+  # laneCenterFrame starts at one. Zero identifies older logs without these fields.
+  laneCenterFrame @48 :UInt32;
+  carStateMonoTime @49 :UInt64;
+  carControlMonoTime @50 :UInt64;
+  modelReceivedMonoTime @51 :UInt64;
+  laneCenterBlendEnabled @52 :Bool;
+  laneRecenterEnabled @53 :Bool;  # after lane-mode selection, before latActive
+  laneCenterChangeActive @54 :Bool;  # includes desire and automatic turn control
+  laneRecenterLatched @55 :Bool;  # distinct from active and the slewed contribution
+  laneRecenterChecks @56 :UInt16;  # simultaneous diagnostic bits in lane_center_blend.py
+  laneCenterStartTable @57 :List(Float64);  # pre-update learning state at planner startup
 
   struct SolverState {
     x @0 :List(List(Float32));

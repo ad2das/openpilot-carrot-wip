@@ -446,6 +446,7 @@ struct CarControl {
   orientationNED @13 :List(Float32);
   angularVelocity @14 :List(Float32);
   currentCurvature @17 :Float32;  # From vehicle model
+  controlsStateMonoTime @18 :UInt64;  # paired controlsState publication, zero if unavailable
 
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;
@@ -588,6 +589,10 @@ struct CarOutput {
   # the CarController are reflected in actuatorsOutput
   # and matches what is sent to the car
   actuatorsOutput @0 :CarControl.Actuators;
+  # Identify the request behind last_actuators_output, including repeated publications.
+  # This is the software apply call, not a measurement of physical actuator response.
+  carControlMonoTime @1 :UInt64;
+  applyMonoTime @2 :UInt64;
 }
 
 # ****** car param ******

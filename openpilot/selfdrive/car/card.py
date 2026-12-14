@@ -94,6 +94,8 @@ class Car:
     self.cruise_main_toggle = CruiseMainOpenpilotToggle(ButtonType.mainCruise)
 
     self.last_actuators_output = structs.CarControl.Actuators()
+    self.last_car_control_mono_time = 0
+    self.last_apply_mono_time = 0
 
     self.params = Params()
 
@@ -311,6 +313,8 @@ class Car:
     co_send = messaging.new_message('carOutput')
     co_send.valid = self.sm.all_checks(['carControl'])
     co_send.carOutput.actuatorsOutput = self.last_actuators_output
+    co_send.carOutput.carControlMonoTime = self.last_car_control_mono_time
+    co_send.carOutput.applyMonoTime = self.last_apply_mono_time
     self.pm.send('carOutput', co_send)
 
     now_ns = time.monotonic_ns()
@@ -376,6 +380,10 @@ class Car:
       apply_done_ns = time.monotonic_ns()
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
       sendcan_done_ns = time.monotonic_ns()
+      # state_publish() runs before controls_update(). Keep the source with its output
+      # even when the next cycle skips apply or a newer request has arrived.
+      self.last_car_control_mono_time = self.sm.logMonoTime['carControl']
+      self.last_apply_mono_time = apply_start_ns
 
       process_us = (sendcan_done_ns - self.card_diag_recv_ns) // 1000
       self.card_diag_stage_current['apply'] = (apply_done_ns - apply_start_ns) // 1000

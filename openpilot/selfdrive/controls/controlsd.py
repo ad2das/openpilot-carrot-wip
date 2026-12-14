@@ -224,6 +224,7 @@ class Controls:
       alpha = 1.0 - math.exp(-DT_CTRL / tau) if tau > 0 else 1.0
       return alpha * val + (1.0 - alpha) * prev_val
 
+    self.blend_used = False
     if not CC.latActive:
       new_desired_curvature = self.curvature
     elif self.is_vw_meb:
@@ -245,6 +246,7 @@ class Controls:
     else:
       # LaneCenterBlend: small learned lane-centre bias; exactly 0.0 when OFF or stale.
       blend_fresh = (self.sm.frame - self.sm.recv_frame['lateralPlan']) * DT_CTRL < 0.3
+      self.blend_used = blend_fresh and self.sm.seen['lateralPlan']
       blend_curvature = float(lat_plan.laneCenterBlendCurvature) if blend_fresh else 0.0
       new_desired_curvature = smooth_value(model_v2.action.desiredCurvature + blend_curvature, self.desired_curvature, 0.1)
 
@@ -253,6 +255,8 @@ class Controls:
     if not math.isfinite(new_desired_curvature):
       new_desired_curvature = self.desired_curvature
 
+    self.curvature_before_limits = new_desired_curvature
+    self.roll_used = lp.roll
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
 
     actuators.curvature = float(self.desired_curvature)
@@ -450,6 +454,9 @@ class Controls:
       hudControl.leftLaneDepart = self.sm['driverAssistance'].leftLaneDeparture
       hudControl.rightLaneDepart = self.sm['driverAssistance'].rightLaneDeparture
 
+    # state_control() consumed the previous flag. The comparison below can
+    # change it for the next tick, after the present decision was made.
+    steer_limited_in = self.steer_limited_by_safety
     if CC.latActive:
       CO = self.sm['carOutput']
       if self.is_vw_meb:
@@ -497,12 +504,27 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    inputs = cs.init('lateralInputs')
+    inputs.frame = self.sm.frame
+    inputs.planMonoTime = self.sm.logMonoTime['lateralPlan']
+    inputs.carStateMonoTime = self.sm.logMonoTime['carState']
+    inputs.carOutputMonoTime = self.sm.logMonoTime['carOutput']
+    inputs.liveParametersMonoTime = self.sm.logMonoTime['liveParameters']
+    inputs.modelReceivedMonoTime = int(self.sm.recv_time['modelV2'] * 1e9)
+    inputs.planReceivedMonoTime = int(self.sm.recv_time['lateralPlan'] * 1e9)
+    inputs.blendUsed = bool(self.blend_used)
+    inputs.steerLimited = bool(steer_limited_in)
+    inputs.steerLimitedNext = bool(self.steer_limited_by_safety)
+    inputs.curvatureBeforeLimits = float(self.curvature_before_limits)
+    inputs.rollUsed = float(self.roll_used)
+    inputs.livePoseMonoTime = self.sm.logMonoTime['livePose']
     self.pm.send('controlsState', dat)
 
     # carControl
     cc_send = messaging.new_message('carControl')
     cc_send.valid = CS.canValid
     cc_send.carControl = CC
+    cc_send.carControl.controlsStateMonoTime = dat.logMonoTime
     self.pm.send('carControl', cc_send)
 
   def run(self):

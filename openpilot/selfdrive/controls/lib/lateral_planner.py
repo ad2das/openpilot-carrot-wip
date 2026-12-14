@@ -270,6 +270,9 @@ class LateralPlanner:
 
     self.lane_center_blend_enabled = self.params.get_int("LaneCenterBlend") > 0
     self.lane_center_blend = LaneCenterBlend(load_table(self.params.get("LaneCenterBlendMap")))
+    self.lane_center_start_table = self.lane_center_blend.table.tolist()
+    self.lane_center_frame = 0
+    self.lane_center_change_active = False
     self.lane_center_blend_saved = dump_table(self.lane_center_blend.table)
     self.lane_center_blend_save_frame = 0
     self.lane_recenter_assist_enabled = self.params.get_int("LaneRecenterAssist") > 0
@@ -578,6 +581,8 @@ class LateralPlanner:
       
     lane_change_active = (md.meta.desire != log.Desire.none or bool(carrot.atc_active) or
                           md.meta.laneChangeState != log.LaneChangeState.off)
+    self.lane_center_frame += 1
+    self.lane_center_change_active = lane_change_active
     lat_active = bool(sm['carControl'].latActive) if getattr(sm, 'seen', {}).get('carControl', False) else False
     rec_enabled = self.lane_recenter_assist_enabled and not self.lanelines_active and not self.useLaneLineMode
     self.lane_center_blend.update(self.lane_center_blend_enabled, self.lanelines_active, v_ego_car,
@@ -709,6 +714,20 @@ class LateralPlanner:
     lateralPlan.curveHybridActive = bool(rec_enabled and self.curve_hybrid.on)
     lateralPlan.curveHybridGuards = int(self.curve_hybrid.guard_bits)
     lateralPlan.curveHybridSolveTime = float(self.hybrid_solve_ms)
+
+    # Record the actual inputs and internal state. Offline consumers must not
+    # approximate recenter intent by looking for a nonzero curvature.
+    lateralPlan.laneCenterFrame = self.lane_center_frame
+    lateralPlan.carStateMonoTime = sm.logMonoTime['carState']
+    lateralPlan.carControlMonoTime = sm.logMonoTime['carControl']
+    lateralPlan.modelReceivedMonoTime = int(sm.recv_time['modelV2'] * 1e9)
+    lateralPlan.laneCenterBlendEnabled = bool(self.lane_center_blend_enabled)
+    lateralPlan.laneRecenterEnabled = bool(rec_enabled)
+    lateralPlan.laneCenterChangeActive = bool(self.lane_center_change_active)
+    lateralPlan.laneRecenterLatched = bool(self.lane_center_blend.recenter_latched)
+    lateralPlan.laneRecenterChecks = self.lane_center_blend.recenter_checks
+    if self.lane_center_frame == 1:
+      lateralPlan.laneCenterStartTable = self.lane_center_start_table
 
     #plan_send.lateralPlan.dPathWLinesX = [float(x) for x in self.d_path_w_lines_xyz[:, 0]]
     #plan_send.lateralPlan.dPathWLinesY = [float(y) for y in self.d_path_w_lines_xyz[:, 1]]

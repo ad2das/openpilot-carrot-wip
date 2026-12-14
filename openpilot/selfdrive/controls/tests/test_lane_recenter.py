@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib import lane_center_blend as lcb
 from openpilot.selfdrive.controls.lib.lane_center_blend import (
   BOOST_S, ENTER_HOLD_S, EXIT_HOLD_S, GATE_OFF, GATE_STEER, JUMP_HOLD_S, LRA_ACC_MAX, LRA_JERK,
   LAT_ON, REC_FILT_TAU,
@@ -57,6 +58,38 @@ def _settle(blend, r0, r_horizon=None, frames=SETTLE, **kwargs):
   for _ in range(frames):
     out = _update(blend, r0, r_horizon, **kwargs)
   return out
+
+
+def test_trace_separates_request_latch_and_residual_without_accumulating_old_reasons():
+  blend = LaneCenterBlend()
+  assert blend.recenter_checks == lcb.REC_DISABLED
+  _update(blend, .20, .02)
+  assert blend.recenter_checks & lcb.REC_ENTER
+  _settle(blend, .20, .02)
+  assert blend.recenter_active and blend.recenter_latched and blend.recenter_checks == 0
+  _update(blend, .14, .01)
+  assert blend.recenter_checks & lcb.REC_BELOW_ON
+  assert not (blend.recenter_checks & lcb.REC_BELOW_OFF)
+  assert not blend.recenter_active and blend.recenter_latched and blend.recenter_curvature != 0.
+  _update(blend, .20, -.20, steering=True)
+  assert blend.recenter_checks & lcb.REC_DRIVER
+  assert blend.recenter_checks & lcb.REC_SIGN
+  assert not blend.recenter_latched
+  _update(blend, .2, .02, recenter=False)
+  assert blend.recenter_checks == lcb.REC_DISABLED
+  blend.reset()
+  assert blend.recenter_checks == lcb.REC_DISABLED
+
+
+def test_trace_reports_simultaneous_steering_curve_and_geometry_blocks():
+  blend = LaneCenterBlend()
+  blend._update_recenter(True, V, GATE_STEER, None, True, curve_block=True)
+  assert blend.recenter_checks == lcb.REC_GATE | lcb.REC_CURVE | lcb.REC_NO_PROFILE | lcb.REC_DRIVER
+  _settle(blend, .2, .02)
+  blend.r_rate = .1
+  _update(blend, .2, .02)
+  assert blend.recenter_checks & lcb.REC_RATE_AWAY
+  assert not blend.recenter_active
 
 
 def _update_path(blend, r_curve, *, v=V, enabled=False, lane_mode=False, lane_change=False,
