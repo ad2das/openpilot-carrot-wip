@@ -13,7 +13,7 @@ from typing import NamedTuple
 import numpy as np
 
 from openpilot.tools.lane_center.experiment import preview
-from openpilot.tools.lane_center.experiment.dynamics import applied, bounded, njit, path_acceleration, rack
+from openpilot.tools.lane_center.experiment.dynamics import applied, bounded, centered_acceleration, njit, rack
 from openpilot.tools.lane_center.experiment.evaluate import write_table
 from openpilot.tools.lane_center.experiment.policy import CURVE, FRAME, STRAIGHT
 from openpilot.tools.lane_center.experiment.timeline import TICK
@@ -50,12 +50,35 @@ def readback(scene, acceleration):
   return scene.quantum * (round(acceleration / scene.quantum + scene.phase) - scene.phase)
 
 
+class RoadChange(NamedTuple):
+  """Independent geometry, far forecast error, near sensor error and physical wind."""
+
+  shape: int = 0  # -1 flattens, 0 keeps the bend, +1 tightens
+  forecast: float = 0.0
+  near: float = 0.0
+  wind: float = 0.0
+  timing: float = 2.75  # distance along the road divided by the initial speed, in seconds
+  duration: float = 8.0  # seconds for a bend to flatten or tighten
+
+
+UNCHANGED = RoadChange()
+
+
 @njit
-def curvature(scene, distance):
+def pulse(elapsed):
+  """Smooth three-second patch with compact support."""
+  return math.sin(math.pi * (elapsed / 3.0)) ** 2 if 0.0 < elapsed < 3.0 else 0.0
+
+
+@njit
+def curvature(scene, distance, change=UNCHANGED):
   # A smooth lateral-acceleration reversal at the test speed for the S-bend.
   a = scene.bend
   if scene.reverse:
     a *= math.cos(math.pi * bounded(distance / scene.speed / 8.0, 0.0, 1.0))
+  if change.shape:
+    phase = bounded((distance / scene.speed - 1.5) / change.duration, 0.0, 1.0)
+    a *= 1.0 + change.shape * (0.5 - 0.5 * math.cos(math.pi * phase))
   return a / scene.speed**2
 
 
@@ -134,7 +157,7 @@ def moving_clear(scene, row, frames, design, ahead):
 
 
 @njit
-def loop(scene, design, ticks, frames):
+def loop(scene, design, ticks, frames, change, bend_exit):
   """100 Hz plant with an independent camera and ordinary plan at 20 Hz."""
   n = len(ticks)
   v = scene.speed
@@ -176,7 +199,8 @@ def loop(scene, design, ticks, frames):
       dynamics = preview.measure(dynamics, design, last_a, measured, out[i - 1], tick.factor, scene.bank, 0.0)
       last_a = measured
       estimate, slope = preview.observe_change(estimate, slope, out[i - 1] - log.normal[i - 1], tick.factor, dynamics.response)
-    road = curvature(scene, s) * v**2
+    road = curvature(scene, s, change) * v**2
+    station = s / v
     frame = frames[i // 5]
     fresh = i % 5 == 0
     elapsed = i * 0.01
@@ -185,6 +209,8 @@ def loop(scene, design, ticks, frames):
       if scene.ripple:
         signal += 0.55 * math.sin(31.7 * elapsed) + 0.45 * math.sin(51.3 * elapsed)
       error = y + scene.bias + scene.sensor * signal
+      if change.near:
+        error += change.near * pulse(station - change.timing)
       cross_speed = v * math.sin(psi)
       frame.error = error
       old = max(0, i // 5 - 9)
@@ -203,6 +229,10 @@ def loop(scene, design, ticks, frames):
           path = error
         if scene.block == CROSSING:  # deliberate centre crossing
           path = error * (1.0 - h)
+        # Only the far image is wrong here. The physical disturbance and
+        # near measurement are independent and arrive at their own station.
+        if change.forecast and h > 1.5:
+          path += change.forecast * pulse(station + h - change.timing)
         frame.future[k] = path
         crossed = crossed or math.copysign(1.0, error) * path < -0.05
       returning = math.copysign(1.0, error) * (error - frame.future[2]) >= 0.05
@@ -223,8 +253,10 @@ def loop(scene, design, ticks, frames):
       predicted = road - kp * (error - aim) - 1.65 * math.sqrt(kp) * cross_speed
       goal = feed_forward(predicted) / v**2
       for j in range(3):
-        ahead[i // 5, j] = curvature(scene, s + v * (0.5 + 0.75 * j)) * v * v
+        ahead[i // 5, j] = curvature(scene, s + v * (0.5 + 0.75 * j), change) * v * v
       safe = moving_clear(scene, i // 5, frames, design, ahead)
+      if safe and bend_exit:
+        safe = not preview.bend_exit_at(error, frame.future, frame.zone, ahead[i // 5, 0], ahead[i // 5, 2], design.deadband)
 
     tick.nominal = goal
     tick.inhibit = frame.veto != 0 or tick.contact
@@ -254,7 +286,9 @@ def loop(scene, design, ticks, frames):
     history[i, NEUTRAL] = log.neutral[i]
     # Realised motion can differ from the observer's initial calibration.
     a, rate = rack(a, rate, out[i], scene.bank, 2.6 * scene.response, 0.0, mu)
-    physical = path_acceleration(a) - path_acceleration(0.0) + scene.disturbance
+    physical = centered_acceleration(a) + scene.disturbance
+    if change.wind:
+      physical += change.wind * pulse(station - change.timing)
     k = road / (v * v)
     s_dot = v * math.cos(psi) / (1.0 - k * y)
     y += 0.01 * v * math.sin(psi)
@@ -263,7 +297,7 @@ def loop(scene, design, ticks, frames):
   return history
 
 
-def drive(scene, design=preview.BOTH, n=1600):
+def drive(scene, design=preview.BOTH, n=1600, *, change=UNCHANGED, bend_exit=False):
   if n < 100 or not (1 <= scene.delay <= 4) or not (0 < scene.speed <= 45) or scene.response <= 0 or scene.feedback <= 0:
     raise ValueError('Invalid synthetic scene')
   if not np.isfinite(tuple(scene)).all() or not (0 <= scene.block <= CHANGE) or not (0.0 < scene.friction <= 1.0):
@@ -272,6 +306,8 @@ def drive(scene, design=preview.BOTH, n=1600):
     raise ValueError('Invalid takeover')
   if not -0.5 <= scene.phase <= 0.5 or (scene.quantum != 0.0 and not 1e-6 <= scene.quantum <= 1.0):
     raise ValueError('Invalid feedback grid')
+  if not np.isfinite(tuple(change)).all() or change.shape not in (-1, 0, 1) or change.timing < 0.0 or change.duration <= 0.0:
+    raise ValueError('Invalid synthetic road change')
   v = scene.speed
   ticks = np.zeros(n, dtype=TICK).view(np.recarray)
   ticks.time = np.arange(n, dtype=np.int64) * (10 * MS)
@@ -287,7 +323,7 @@ def drive(scene, design=preview.BOTH, n=1600):
   frames = np.zeros((n + 4) // 5, dtype=FRAME).view(np.recarray)
   frames.ns = ticks.time[::5]
   frames.speed, frames.width, frames.cruising = v, 3.55, True
-  return loop(scene, design, ticks, frames)
+  return loop(scene, design, ticks, frames, change, bend_exit)
 
 
 def basic():

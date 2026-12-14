@@ -102,6 +102,26 @@ def past_mean(ns, error):
   return np.where(valid, mean, np.nan)
 
 
+@njit
+def bend_exit_at(error, future, zone, near, far, deadband):
+  """One current image. Used by both recorded and generated observations."""
+  if zone != CURVE or not abs(far) < abs(near):
+    return False
+  side = np.sign(error)
+  for k in range(2, len(future) - 1):
+    if side * future[k] <= deadband < side * future[k + 1]:
+      return True
+  return False
+
+
+@njit
+def _exit_rows(frames, ahead, deadband):
+  mask = np.empty(len(frames), dtype=np.bool_)
+  for i, f in enumerate(frames):
+    mask[i] = bend_exit_at(f.error, f.future, f.zone, ahead[i, 0], ahead[i, 2], deadband)
+  return mask
+
+
 def bend_exit_mask(frames, ahead, deadband):
   """Veto only a flattening bend whose plan leaves the return band again.
 
@@ -111,9 +131,7 @@ def bend_exit_mask(frames, ahead, deadband):
   """
   if ahead.shape != (len(frames), 3) or not (math.isfinite(deadband) and deadband >= 0):
     raise ValueError('Expected three bend estimates and a nonnegative deadband')
-  same_side = np.sign(frames.error)[:, None] * frames.future[:, 2:]
-  leaves = ((same_side[:, :-1] <= deadband) & (same_side[:, 1:] > deadband)).any(axis=1)
-  return (frames.zone == CURVE) & (np.abs(ahead[:, 2]) < np.abs(ahead[:, 0])) & leaves
+  return _exit_rows(frames, ahead, deadband)
 
 
 def agenda(clock, ahead, design=BOTH, urgent=None, *, credit=None, anchor_history=False, bend_exit=False):

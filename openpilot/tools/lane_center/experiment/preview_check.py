@@ -25,13 +25,14 @@ def main(argv=None):
   replay.add_argument('--passages', action='store_true', help='follow each drift through its end and the next second from four fixed start times')
   replay.add_argument('--exposure', action='store_true', help='also measure drift during each overlap with an observed episode')
   simulate = commands.add_parser('simulate', help='exercise both controllers in generated closed-loop scenarios')
+  curves = commands.add_parser('curves', help='compare three closed loops with identical bend previews and independent later disturbances')
   simulate.add_argument('--mixed', action='store_true', help='also run the seeded combinations of load, delay, sensor error and intervention')
   challenge = commands.add_parser('challenge', help='compare ordinary preview and handover in mirrored generated scenes')
   challenge.add_argument('--blocks', type=int, default=32, help='number of matched groups, each with 16 scenes')
   challenge.add_argument('--seed', type=int, default=0, help='nonnegative generator seed')
   for command in (replay, simulate):
     command.add_argument('--handover', action='store_true', help='try earlier feasible release of residual effort during driver contact')
-  for command in (replay, simulate, challenge, forecast, response, motion):
+  for command in (replay, simulate, challenge, curves, forecast, response, motion):
     command.add_argument('--out', type=Path, required=True, help='a new local output directory')
   args = parser.parse_args(argv)
   if args.out.exists():
@@ -81,6 +82,13 @@ def main(argv=None):
       report = evaluate(args.out, args.blocks, args.seed)
       print(report['scope'])
       print('Scenes', report['results']['all']['scenes'])
+    elif args.command == 'curves':
+      from openpilot.tools.lane_center.experiment import curves as bend_test
+
+      report = bend_test.evaluate(args.out)
+      print(report['scope'])
+      print('Synthetic scenes', report['scenes'])
+      print(args.out / 'groups.csv')
     elif args.command == 'simulate':
       from openpilot.tools.lane_center.experiment.scenarios import evaluate
 

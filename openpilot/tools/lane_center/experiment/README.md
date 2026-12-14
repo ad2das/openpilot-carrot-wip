@@ -126,9 +126,38 @@ python -m pytest -q -o addopts= --noconftest openpilot/tools/lane_center/tests
 python -m openpilot.tools.lane_center.experiment.preview_check replay ROOT ROUTE --last N --out NEW_DIR --stress-all
 python -m openpilot.tools.lane_center.experiment.preview_check simulate --out OTHER_DIR --mixed
 python -m openpilot.tools.lane_center.experiment.preview_check challenge --blocks 32 --seed 0 --out CHALLENGE_DIR
+python -m openpilot.tools.lane_center.experiment.preview_check curves --out CURVE_DIR
 ```
 
 `ROOT`, `ROUTE`와 `--last`의 뜻은 위와 같다. 각 명령은 새 출력 폴더가 필요하다. 생성 장면 시험에는 주행 기록이 필요 없다.
+
+### 같은 커브 전망과 서로 다른 바람
+
+[curves](curves.py)는 이후에 어떤 외란이 올지 모르는 상태에서 출구 확인의 장단점을 비교한다.
+같은 초기 상태에서 세 모의 차량을 각각 10초간 운전한다. `off`에는 추가 보정이 없고,
+`original`에는 PC 보정기가 들어가며, `exit`은 거기에 [출구 확인](#완만해지는-커브와-연속-재생)을 더한다.
+세 차량은 매번 각자의 위치에서 만든 관측과 앞쪽 전망을 읽는다.
+로그와 모의 영상에 같은 보류 판정 함수를 쓴다.
+
+- `curves.csv`의 각 행은 한 장면이다. `shape`가 −1이면 커브가 풀리고, 0이면 일정하며, 1이면 더 깊어진다.
+  `bend`가 0인 직선도 포함한다. `forecast_m`은 1.5초를 넘는 전망에만 더한 오차다.
+  같은 묶음에서 나중의 외란만 없음, 좌우 바람, 좌우 근거리 인식 오차의 다섯 경우로 바꾼다.
+- `outside_15_s`는 모의 차량이 실제로 중앙에서 15cm를 넘은 시간,
+  `integral_m_s`는 절대편차를 시간에 따라 적분한 값, `opposite_peak_m`은 처음과 반대쪽의 최대 편차다.
+  센서 오차는 측정에만 넣고 채점은 오차를 더하기 전의 위치로 한다.
+  `gain_`은 각 지표에서 `original` 값에서 `exit` 값을 뺀다. 양수면 출구 확인이 해당 지표를 개선했다.
+  `new_clips`와 `new_freezes`는 각각 `off`에 없던 제한과 적분 정지 횟수다.
+- `groups.csv`는 외란이 닿기 전까지 다섯 경우의 차량별 이력이 같은지 확인한 결과다.
+  `shared_ticks`는 모든 모의 차량에 공통인 초기 구간의 길이를 10ms 단위로 나타낸다.
+  `different_goal_before`는 그때 이미 두 보정기의 추가 목표가 달라졌다는 뜻이다.
+  같은 묶음에서 이득과 손해가 모두 생긴 지표만 `mixed_`로 표시한다.
+- `audit.json`은 세 차량 각각의 총량과 개선·악화 횟수를 제공한다.
+  3,024묶음 중 272묶음에서 외란 전에 목표가 갈렸다. 이 중 60묶음은 나중의 바람이나 센서 오차에 따라
+  같은 초기 판단이 15cm 초과 시간을 늘리기도 줄이기도 했다. 생성한 조건의 수를 실제 발생률로 해석할 수 없다.
+
+좌우 대칭 시험에서는 [휠 반응 환산식](dynamics.py)의 상수항을 제외하고 바로 계산한다.
+상수항을 더한 뒤 다시 빼면 반올림으로 생긴 미세한 차이가 출력 한계에서 커질 수 있다.
+기록과 비교하는 가속도에는 원래의 상수항을 유지한다.
 
 ### 기록된 출력으로 모형 오차 측정
 

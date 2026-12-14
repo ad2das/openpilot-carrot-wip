@@ -77,7 +77,13 @@ def rack(actual, rate, output, roll, factor, offset, ratio, lag=1.0):
 
 
 @njit
+def centered_acceleration(actual):
+  """Odd part of the fit. Avoid adding and subtracting the intercept in mirrored simulations."""
+  return 0.89354696875033 * actual + 0.0011616830679356145 * actual * np.abs(actual)
+
+
+@njit
 def path_acceleration(actual):
   # Calibrated steering-angle to inertial acceleration mapping from the
   # earlier development cohort. No fit uses evaluation-window outcomes.
-  return 0.89354696875033 * actual + 0.0011616830679356145 * actual * np.abs(actual) + 0.0074382796609604685
+  return centered_acceleration(actual) + 0.0074382796609604685
