@@ -434,11 +434,12 @@ def gains(current, delta):
 # Count the response after the two-second proposal separately. Intervals
 # overlap at the end by design. The last bin only covers complete 10 s runs.
 PERIODS = ((2, 5), (5, 10), (9, 10))
-TAILS = np.dtype([(name, 'i4', (3,)) for name in ('clip', 'hold', 'output', 'request')] + [('last_units', 'f8')])
+TAIL_COUNTS = ('clip', 'hold', 'output', 'request', 'contact', 'driver_difference', 'delivery_opposes', 'stronger', 'direct_overlap')
+TAILS = np.dtype([(name, 'i4', (3,)) for name in TAIL_COUNTS] + [('last_units', 'f8'), ('opposed_units', 'f8', (3,))])
 
 
 @njit
-def residuals(clock, start, run, row):
+def residuals(clock, start, run, trace, row):
   """Audit the actual commands and deliveries, not just the support state."""
   t0 = clock.ticks[start].time
   for k in range(len(run.delta)):
@@ -450,12 +451,30 @@ def residuals(clock, start, run, row):
         row.request[p] += int(units > 0.5)
         if p == 2:
           row.last_units = max(row.last_units, units)
+  at = 0
   for k in range(len(run.outputs)):
-    position = clock.outputs[run.first_output + k].ns - t0
+    published = clock.outputs[run.first_output + k].ns
+    position = published - t0
+    # Match the same control clock as inspect_trial. Never use a later
+    # hand sample or assume the request and its delivery were simultaneous.
+    while at + 1 < len(run.delta) and clock.ticks[start + at + 1].time <= published:
+      at += 1
+    tick = clock.ticks[start + at]
+    a, b = run.outputs[k, 0], run.outputs[k, 1]
     for p, (lo, hi) in enumerate(PERIODS):
       if lo * NS <= position < hi * NS:
         row['clip'][p] += int(run.clipped[k, 1] and not run.clipped[k, 0])
-        row.output[p] += int(run.outputs[k, 0] != run.outputs[k, 1])
+        row.output[p] += int(a != b)
+        if tick.contact:
+          row.contact[p] += 1
+          row.driver_difference[p] += int(a != b)
+          row.direct_overlap[p] += int(abs(trace.addition[at]) > 1e-10)
+          if (b - a) * tick.driver < 0.0:
+            row.delivery_opposes[p] += 1
+            row.opposed_units[p] = max(row.opposed_units[p], preview.UNIT * abs(b - a))
+            # Reducing an existing output in the driver's direction is
+            # distinct from applying a larger output against the hand.
+            row.stronger[p] += int(b * tick.driver < 0.0 and abs(b) > abs(a))
 
 
 @njit
@@ -465,18 +484,22 @@ def challenge(clock, index, duration, condition, schedule, labels, ns, plant, ta
     run, trace = preview_trial(clock, i, STEPS, condition, schedule, STEPS, plant)
     inspect_trial(clock, i, run, trace, labels, schedule.urgent, ns[j], table[j])
     if duration[j] > STEPS and table[j].proposals:
-      follow, _ = preview_trial(clock, i, duration[j], condition, schedule, STEPS, plant)
+      follow, detail = preview_trial(clock, i, duration[j], condition, schedule, STEPS, plant)
       if not np.array_equal(follow.outputs[: len(run.outputs)], run.outputs) or not np.array_equal(follow.requests[: len(run.requests)], run.requests):
         raise ValueError('Trial changed during follow-up')
-      residuals(clock, i, follow, tails[j])
+      residuals(clock, i, follow, detail, tails[j])
 
 
 def tail_counts(table, tail, length):
   active = (table.proposals > 0).any(axis=(1, 2))
   out = {'complete_active': int((active & (length == 1000)).sum()), 'short_active': int((active & (length < 1000)).sum())}
-  for name in ('clip', 'hold', 'output', 'request'):
+  for name in TAIL_COUNTS:
     for k, tag in enumerate(('middle', 'late', 'final')):
       out[f'{name}_{tag}'] = int((tail[name][:, :, :, k] > 0).any(axis=(1, 2)).sum())
+    # A unique start can have events in both periods. The final second
+    # is already included in the second period.
+    out[f'{name}_after'] = int((tail[name][..., :2] > 0).any(axis=(1, 2, 3)).sum())
+  out['max_opposed_units'] = float(tail.opposed_units.max(initial=0.0))
   out['max_final_request_units'] = float(tail.last_units.max(initial=0.0))
   return out
 

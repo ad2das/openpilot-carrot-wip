@@ -8,6 +8,7 @@ from openpilot.tools.lane_center.experiment.bench import stock_checks
 from openpilot.tools.lane_center.experiment.policy import CURVE, STOCK, STRAIGHT, VETOES
 from openpilot.tools.lane_center.experiment.preview_eval import (
   FIELDS,
+  TAILS,
   Labels,
   check_shared_starts,
   diagnostics,
@@ -15,8 +16,10 @@ from openpilot.tools.lane_center.experiment.preview_eval import (
   possible,
   recorded,
   recorded_requests,
+  residuals,
   simulate,
   stress_check,
+  tail_counts,
 )
 from openpilot.tools.lane_center.experiment.trial import CONDITIONS, Plant, preview_trial, trial
 from openpilot.tools.lane_center.tests.test_experiment import timeline
@@ -486,6 +489,45 @@ def test_invalid_plant_is_rejected(gain, lag):
   c = case()
   with pytest.raises(ValueError, match='response assumptions'):
     preview_trial(c, 115, 200, CONDITIONS[0], schedule(c), 200, Plant(gain, lag, False, False))
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+def test_followup_aligns_driver_at_delivery_and_distinguishes_reduced_assistance(side):
+  c = case()
+  start = 115
+  run, detail = preview_trial(c, start, 1000, CONDITIONS[0], schedule(c), 200)
+  run.outputs.fill(0.0)
+  detail.addition.fill(0.0)
+  c.ticks.contact.fill(False)
+  c.ticks.driver.fill(0.0)
+  # Each selected output is published 2 ms before the next control
+  # sample in this timeline. A future contact must not be counted.
+  for tick, original, updated, contact in ((199, 0, -5, True), (200, 2, 1, True), (400, 0, -9, False), (500, -3, -5, True), (900, -1, -2, True)):
+    position = start + tick
+    k = position + 1 - run.first_output
+    assert c.ticks.time[position] < c.outputs.ns[run.first_output + k] < c.ticks.time[position + 1]
+    run.outputs[k] = side * np.array([original, updated]) / preview.UNIT
+    c.ticks.contact[position] = contact
+    c.ticks.driver[position] = side * 100.0 if contact else 0.0
+  c.ticks.contact[start + 401] = True
+  c.ticks.driver[start + 401] = side * 100.0
+  detail.addition[500] = 1 / preview.UNIT
+  tails = np.zeros((1, 2, 1), dtype=TAILS).view(np.recarray)
+  row = tails[0, 0, 0]
+  residuals(c, start, run, detail, row)
+  np.testing.assert_array_equal(row.contact, [2, 2, 1])
+  np.testing.assert_array_equal(row.driver_difference, [1, 2, 1])
+  np.testing.assert_array_equal(row.delivery_opposes, [1, 2, 1])
+  np.testing.assert_array_equal(row.stronger, [0, 2, 1])
+  np.testing.assert_array_equal(row.direct_overlap, [0, 1, 0])
+  np.testing.assert_allclose(row.opposed_units, [1, 2, 1])
+  measurements = np.zeros(tails.shape, dtype=FIELDS).view(np.recarray)
+  measurements.proposals.fill(1)
+  tails[0, 1, 0] = row
+  summary = tail_counts(measurements, tails, np.array([1000]))
+  assert summary['delivery_opposes_after'] == summary['contact_after'] == summary['stronger_after'] == 1
+  assert summary['max_opposed_units'] == pytest.approx(2.0)
+  assert summary['direct_overlap_middle'] == summary['direct_overlap_final'] == 0
 
 
 def test_response_matrix_tracks_partial_and_complete_followup(tmp_path):
