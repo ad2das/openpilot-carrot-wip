@@ -564,14 +564,19 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
   return report
 
 
-def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forecast_return=False, exposure=False, anchor_history=False):
+def analyze(
+  samples, dest, *, stress=False, stress_all=False, design=BOTH, forecast_return=False, exposure=False, anchor_history=False, bend_exit=False, passages=False
+):
+  if passages and forecast_return:
+    raise ValueError('Delayed training observations are not available on the perturbed path')
   r = samples.recording
   obs = observe(r)
   plan = replay(r, obs)
   trace = tracking(r, obs)
   model = r['modelV2']
   clean = obs.geometry_ok & ~obs.flags['discontinuity'] & model.valid
-  labels = center_labels(obs.ns, model.segment, np.where(clean, obs.raw, np.nan))
+  raw = np.where(clean, obs.raw, np.nan)
+  labels = center_labels(obs.ns, model.segment, raw)
   target = Labels(obs.ns, labels, obs.flags['uncertain_lines'], obs.flags['avoid'], obs.flags['blind'], obs.flags['lane_change'] | obs.flags['blinker'])
   clocks = [prepare(samples, obs, plan, trace, late) for late in (False, True)]
   common = np.array(list(starts(clocks)), dtype=np.int64)
@@ -582,6 +587,7 @@ def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forec
   keys = ('avoid', 'blind', 'lane_change', 'blinker', 'near_lead', 'steer_fault', 'inactive', 'missing_input', 'driver', 'column')
   urgent = np.logical_or.reduce([obs.flags[key] for key in keys])
   source = {'revisions': sorted(r.revisions), 'segments': r.segments, 'complete': r.ended, 'planner': plan.audit, 'control': trace.audit}
+  source['bend_exit'] = bend_exit
   if forecast_return:
     from openpilot.tools.lane_center.experiment import return_forecast as rf
 
@@ -590,11 +596,11 @@ def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forec
     for name, clock in zip(CLOCKS, clocks, strict=True):
       prediction = rf.estimate(clock)
       credit = rf.return_credit(clock.plans, prediction)
-      options.append(agenda(clock, ahead, design, urgent, credit=credit, anchor_history=anchor_history))
+      options.append(agenda(clock, ahead, design, urgent, credit=credit, anchor_history=anchor_history, bend_exit=bend_exit))
       audit[name] = {'adjusted_frames': int(prediction.adjusted.sum()), 'credit_frames': int((credit > 0).sum()), 'max_m': float(credit.max())}
     source['forecast_return'] = {'fraction': rf.CREDIT, 'threshold_m': rf.PERSISTENT, 'embargo_ns': rf.EMBARGO, 'clocks': audit}
   else:
-    options = [agenda(c, ahead, design, urgent, anchor_history=anchor_history) for c in clocks]
+    options = [agenda(c, ahead, design, urgent, anchor_history=anchor_history, bend_exit=bend_exit) for c in clocks]
   return compare(
     clocks,
     options,
@@ -606,10 +612,11 @@ def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forec
     stress=stress,
     stress_all=stress_all,
     exposure=exposure,
+    passage_data=(model.segment, raw) if passages else None,
   )
 
 
-def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, stress_all=False, exposure=False):
+def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, stress_all=False, exposure=False, passage_data=None):
   """Score both clocks and all friction/driver assumptions at every viable start."""
   if not options or any(s.design != options[0].design for s in options):
     raise ValueError('All clocks must exercise the same preview design')
@@ -697,6 +704,10 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
   dest.mkdir(parents=True, exist_ok=False)
   write_table(dest / 'summary.csv', summary)
   write_table(dest / 'episodes.csv', events)
+  if passage_data is not None:
+    from openpilot.tools.lane_center.experiment import passages
+
+    report['passages'] = passages.evaluate(clocks, options, events, obs, labels.error, *passage_data, dest)
   np.savez_compressed(
     dest / 'common.npz',
     index=common,

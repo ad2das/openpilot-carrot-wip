@@ -209,7 +209,7 @@ def recording_id(root, route, last):
     return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def analyze(root: Path, route, last, references, dest, *, anchor_history=False, forecast_return=False):
+def analyze(root: Path, route, last, references, dest, *, anchor_history=False, forecast_return=False, bend_exit=False):
   """Fit on other complete prefixes, then report the evaluation drive separately."""
   if len(references) < 2:
     raise ValueError('Supply at least two independent reference drives')
@@ -235,7 +235,7 @@ def analyze(root: Path, route, last, references, dest, *, anchor_history=False, 
   options = []
   for c in clocks:
     credit = return_forecast.return_credit(c.plans, return_forecast.estimate(c)) if forecast_return else None
-    options.append(preview.agenda(c, ahead, urgent=urgent, credit=credit, anchor_history=anchor_history))
+    options.append(preview.agenda(c, ahead, urgent=urgent, credit=credit, anchor_history=anchor_history, bend_exit=bend_exit))
   selected, result, missing = paired(clocks, options, models, index)
   rows = summarize(result)
   report = {
@@ -247,6 +247,7 @@ def analyze(root: Path, route, last, references, dest, *, anchor_history=False, 
     'revisions': sorted(samples.recording.revisions),
     'complete': samples.recording.ended,
     'anchor_history': anchor_history,
+    'bend_exit': bend_exit,
     'camera_time': frame_time.audit(clocks[0].plans),
     'forecast_return': forecast_return,
     'total': len(index),

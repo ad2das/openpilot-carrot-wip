@@ -24,14 +24,24 @@ class Results:
   driver_windows: list[dict]
 
 
+def center_spans(ns, segment, raw):
+  """Half-open supports of the 0.5 s median, clipped to a valid run in one file."""
+  lo = np.full(len(ns), -1, dtype=np.int64)
+  hi = np.full(len(ns), -1, dtype=np.int64)
+  before = ns.searchsorted(ns - NS // 4)
+  after = ns.searchsorted(ns + NS // 4, 'right')
+  for block in intervals(ns, np.where(np.isfinite(raw), segment + 1, 0)):
+    lo[block] = np.maximum(before[block], block.start)
+    hi[block] = np.minimum(after[block], block.stop)
+  return lo, hi
+
+
 def center_labels(ns, segment, raw):
   """Centered 0.5 s median. Do not bridge files, invalid geometry or gaps."""
   result = np.full(len(ns), np.nan)
-  lo = ns.searchsorted(ns - NS // 4)
-  hi = ns.searchsorted(ns + NS // 4, 'right')
-  for block in intervals(ns, np.where(np.isfinite(raw), segment + 1, 0)):
-    for i in range(block.start, block.stop):
-      result[i] = np.median(raw[max(lo[i], block.start) : min(hi[i], block.stop)])
+  lo, hi = center_spans(ns, segment, raw)
+  for i in np.flatnonzero(lo >= 0):
+    result[i] = np.median(raw[lo[i] : hi[i]])
   return result
 
 

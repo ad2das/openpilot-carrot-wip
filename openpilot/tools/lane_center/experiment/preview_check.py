@@ -21,6 +21,8 @@ def main(argv=None):
   for command in (replay, motion):
     command.add_argument('--forecast-return', action='store_true', help='test a bounded correction when delayed forecasts predict persistent drift')
     command.add_argument('--anchor-history', action='store_true', help='also preserve a possible stationary position from before the replay window')
+    command.add_argument('--bend-exit', action='store_true', help='withhold support when the bend eases and the path leaves the return band again')
+  replay.add_argument('--passages', action='store_true', help='follow each drift through its end and the next second from four fixed start times')
   replay.add_argument('--exposure', action='store_true', help='also measure drift during each overlap with an observed episode')
   simulate = commands.add_parser('simulate', help='exercise both controllers in generated closed-loop scenarios')
   simulate.add_argument('--mixed', action='store_true', help='also run the seeded combinations of load, delay, sensor error and intervention')
@@ -34,6 +36,8 @@ def main(argv=None):
   args = parser.parse_args(argv)
   if args.out.exists():
     parser.error('Choose a new output directory')
+  if args.command == 'replay' and args.passages and args.forecast_return:
+    parser.error('Long passages cannot reuse a learned return forecast fitted to the unmodified drive')
   from openpilot.tools.lane_center.experiment import preview
 
   design = preview.HANDOVER if getattr(args, 'handover', False) else preview.BOTH
@@ -42,7 +46,14 @@ def main(argv=None):
       from openpilot.tools.lane_center.experiment import motion_check
 
       report = motion_check.analyze(
-        args.root, args.route, args.last, args.reference, args.out, anchor_history=args.anchor_history, forecast_return=args.forecast_return
+        args.root,
+        args.route,
+        args.last,
+        args.reference,
+        args.out,
+        anchor_history=args.anchor_history,
+        forecast_return=args.forecast_return,
+        bend_exit=args.bend_exit,
       )
       print(report['scope'])
       print('Simulated starts', report['compared'], 'of', report['total'])
@@ -91,9 +102,15 @@ def main(argv=None):
         forecast_return=args.forecast_return,
         exposure=args.exposure,
         anchor_history=args.anchor_history,
+        bend_exit=args.bend_exit,
+        passages=args.passages,
       )
       print(report['scope'])
       print('Eligible starts before scoring', report['common'])
+      if args.passages:
+        totals = report['passages']
+        print('Episodes with four complete starts', totals['complete'], 'of', totals['observed'])
+        print(args.out / 'passages.csv')
       if args.forecast_return:
         for name, result in report['proposals_on_recorded_inputs'].items():
           print('Changed proposal ticks on recorded inputs', name, result['forecast_difference']['ticks'])

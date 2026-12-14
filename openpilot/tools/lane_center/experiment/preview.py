@@ -102,7 +102,21 @@ def past_mean(ns, error):
   return np.where(valid, mean, np.nan)
 
 
-def agenda(clock, ahead, design=BOTH, urgent=None, *, credit=None, anchor_history=False):
+def bend_exit_mask(frames, ahead, deadband):
+  """Veto only a flattening bend whose plan leaves the return band again.
+
+  Compare consecutive *distances in this one image*. A closer point at
+  or across the boundary followed by a point outside on the original
+  side qualifies. Do not infer that the car will actually follow it.
+  """
+  if ahead.shape != (len(frames), 3) or not (math.isfinite(deadband) and deadband >= 0):
+    raise ValueError('Expected three bend estimates and a nonnegative deadband')
+  same_side = np.sign(frames.error)[:, None] * frames.future[:, 2:]
+  leaves = ((same_side[:, :-1] <= deadband) & (same_side[:, 1:] > deadband)).any(axis=1)
+  return (frames.zone == CURVE) & (np.abs(ahead[:, 2]) < np.abs(ahead[:, 0])) & leaves
+
+
+def agenda(clock, ahead, design=BOTH, urgent=None, *, credit=None, anchor_history=False, bend_exit=False):
   """Precompute conditions that depend only on this or earlier observations.
 
   A later score or a simulation of the comparison arm must never be used
@@ -167,6 +181,8 @@ def agenda(clock, ahead, design=BOTH, urgent=None, *, credit=None, anchor_histor
   votes = np.cumsum(crosses)
   votes[3:] -= votes[:-3].copy()
   sustained &= (f.zone != CURVE) | (votes < 2)
+  if bend_exit:
+    sustained &= ~bend_exit_mask(f, ahead, design.deadband)
 
   good = (f.veto == 0) & ~urgent & ((f.zone & design.roads) != 0) & (abs(f.error) > design.deadband)
   good &= np.isfinite(f.velocity) & np.isfinite(f.road) & np.isfinite(f.future).all(axis=1)
