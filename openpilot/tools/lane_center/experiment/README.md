@@ -127,6 +127,35 @@ python -m openpilot.tools.lane_center.experiment.preview_check replay ROOT ROUTE
 추가된 10개는 한 주행의 같은 중속 커브에 몰렸다. 추가 제한이 나타난 시작점은 54개에서 사라지고 11개에서 새로 생겼다.
 고속 직선의 개선이나 실제 주행 성능이 확인된 것으로 해석할 수 없다. 이 결과는 개발용 모의 비교에만 사용한다.
 
+### 실제 쏠림과 재생이 겹친 시간 평가
+
+```sh
+python -m openpilot.tools.lane_center.experiment.preview_check replay ROOT ROUTE --last N --out NEW_DIR --forecast-return --exposure
+```
+
+`--exposure`는 관측 편차가 같은 쪽으로 15cm를 넘은 상태가 2초 이상 이어진 장면을 평가한다.
+기존 설계는 `--forecast-return`을 빼고 실행한다. `--stress`나 `--stress-all`과 함께 또는 별도로 실행할 수 있다.
+중앙쪽으로 이동한 시각이 이미 쏠림이 끝난 뒤라면 그 이동은 앞선 장면의 이득에 포함하지 않는다.
+
+- 2초 재생과 장면이 두 시각 추정에서 모두 겹치는 시작점만 비교한다. 입력 시각 두 가지와 차량 반응 여덟 가지를 조합한다.
+  같은 시작점에서 각 항목별로 가장 불리한 값을 택한다. 항목에 따라 선택된 조건이 다를 수 있다.
+- `exposure.csv`는 장면별로 전체 겹침(`any`)과 양쪽 모두 유효한 관측이 1초 이상인 경우(`1s`)를 구분한다.
+  보정이 없었던 유효 시작점은 0이다. 관측이 없는 경우 결과를 비워 둔다. `paired`는 겹치는 시작점 수,
+  `scored`는 해당 시간 조건으로 평가한 수, `clock_mismatch`는 한 시각 추정에서만 겹친 수다.
+- `excess_15_mm_s`는 15cm를 넘은 편차에 시간을 곱해 합산한 값의 감소량이다. 예를 들어 초과 편차가 1초 동안
+  20mm에서 15mm로 줄었다면 5mm·s다. `peak_mm`, `mean_mm`, `outside_15_ms`도 감소량이다.
+  `added_30_ms`와 `opposite_15_ms`는 각각 새로 30cm를 넘은 시간과 반대쪽 15cm를 넘은 시간이다.
+  `_median`은 한 장면 안에서 시작점별 수치의 중앙값, `_worst`는 가장 불리한 시작점 값이다.
+- `exposure.npz`의 한 행은 장면 시작 영상 번호(`first_frame`)와 재생 시작 인덱스(`index`)로 찾는다.
+  `overlap_ns`는 시각 추정별 유효 시간, `scores` 열 순서는 `fields`와 같다. 두 시각 중 하나라도 유효 시간이 없으면 점수는 NaN이다.
+  관측을 다음 영상까지 유지하되 영상 간격이 85ms를 넘거나 값이 없으면 해당 시간을 제외한다.
+- `audit.json`의 `exposure`는 장면마다 한 번씩 집계한다. `smaller_excess`와 `larger_excess`는
+  장면별 중앙값에서 적분 감소량이 ±0.000001mm·s를 벗어난 방향으로 센다. 작은 수치 차이를 구분할 때만 쓰는 기준이다.
+  `any_added_30`, `any_opposite_15`는 해당 악화가 한 번이라도 있었던 장면 수다.
+
+서로 겹치는 실험을 이어 붙여 전체 주행 중 중앙을 유지한 시간을 계산할 수 없다.
+이 점수는 기존 관측에서 벗어나기 시작한 뒤의 국소적인 차이를 비교한다. 원래 쏠림을 새 제어기가 예방했는지는 알 수 없다.
+
 ### 운전자가 핸들을 잡을 때 남은 보정 해제
 
 `replay` 또는 `simulate`에 `--handover`를 추가하면 [실험용 해제 동작](preview.py)을 선택할 수 있다. 기본값은 꺼짐이다.

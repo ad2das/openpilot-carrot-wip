@@ -548,7 +548,7 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
   return report
 
 
-def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forecast_return=False):
+def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forecast_return=False, exposure=False):
   r = samples.recording
   obs = observe(r)
   plan = replay(r, obs)
@@ -589,10 +589,11 @@ def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forec
     source,
     stress=stress,
     stress_all=stress_all,
+    exposure=exposure,
   )
 
 
-def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, stress_all=False):
+def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, stress_all=False, exposure=False):
   """Score both clocks and all friction/driver assumptions at every viable start."""
   if not options or any(s.design != options[0].design for s in options):
     raise ValueError('All clocks must exercise the same preview design')
@@ -706,6 +707,11 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
     frame_kph=obs.kph,
     frame_zone=obs.zone,
   )
+  if exposure:
+    from openpilot.tools.lane_center.experiment.exposure import evaluate
+
+    print('Measuring overlap with observed episodes at every start phase', flush=True)
+    report['exposure'] = evaluate(clocks, options, events, labels, index, possible_masks, dest)
   if stress or stress_all:
     report['stress'] = {}
     for name in ('recorded', 'fixed', 'response_dense'):
