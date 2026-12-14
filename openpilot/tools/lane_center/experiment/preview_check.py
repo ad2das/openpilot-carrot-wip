@@ -9,7 +9,8 @@ def main(argv=None):
   commands = parser.add_subparsers(dest='command', required=True)
   replay = commands.add_parser('replay', help='read an existing Palisade rlog and test local changes in pose')
   forecast = commands.add_parser('forecast', help='score 1.5 s camera-relative forecasts with delayed updates')
-  for command in (replay, forecast):
+  response = commands.add_parser('response', help='measure steering response error using recorded outputs only')
+  for command in (replay, forecast, response):
     command.add_argument('root', type=Path, help='directory containing ROUTE--segment folders')
     command.add_argument('route', help='route number or complete prefix')
     command.add_argument('--last', type=int, help='last segment to read, inclusive')
@@ -25,7 +26,7 @@ def main(argv=None):
   challenge.add_argument('--seed', type=int, default=0, help='nonnegative generator seed')
   for command in (replay, simulate):
     command.add_argument('--handover', action='store_true', help='try earlier feasible release of residual effort during driver contact')
-  for command in (replay, simulate, challenge, forecast):
+  for command in (replay, simulate, challenge, forecast, response):
     command.add_argument('--out', type=Path, required=True, help='a new local output directory')
   args = parser.parse_args(argv)
   if args.out.exists():
@@ -34,7 +35,16 @@ def main(argv=None):
 
   design = preview.HANDOVER if getattr(args, 'handover', False) else preview.BOTH
   try:
-    if args.command == 'forecast':
+    if args.command == 'response':
+      from openpilot.tools.lane_center.experiment import response_check
+      from openpilot.tools.lane_center.experiment.samples import read_route
+
+      report = response_check.analyze(read_route(args.root, args.route, args.last), args.out)
+      print(report['scope'])
+      print('Paired start times', report['starts'])
+      print(args.out / 'errors.csv')
+      print(args.out / 'horizons.csv')
+    elif args.command == 'forecast':
       from openpilot.tools.lane_center.experiment import forecast_check
       from openpilot.tools.lane_center.experiment.samples import read_route
 
