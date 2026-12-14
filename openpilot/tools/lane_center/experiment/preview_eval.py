@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from openpilot.tools.lane_center.experiment import preview
+from openpilot.tools.lane_center.experiment import frame_time, preview
 from openpilot.tools.lane_center.experiment.bench import STEPS, TORQUE_BOUND, baseline, starts
 from openpilot.tools.lane_center.experiment.dynamics import njit
 from openpilot.tools.lane_center.experiment.evaluate import CLOCKS, endpoints, episodes, groups, write_table
@@ -195,9 +195,10 @@ def inspect_trial(clock, start, run, trace, labels, urgent, endpoint_ns, row):
   t, outputs, plans = clock
   opening = t[start].time
   end = opening + STEPS * STEP
-  sample = (endpoint_ns - opening) // STEP
-  if not 0 <= sample <= STEPS:
+  endpoint = np.searchsorted(labels.ns, endpoint_ns)
+  if endpoint >= len(plans) or plans[endpoint].ns != endpoint_ns or not opening <= endpoint_ns <= end:
     raise ValueError('Missing endpoint')
+  sample = max(0, (frame_time.stamp(plans[endpoint]) - opening) // STEP)
   row.delta = run.lateral[sample]
   row.peak_m = np.max(np.abs(run.lateral[: STEPS + 1]))
   row.peak_heading = np.max(np.abs(run.heading[: STEPS + 1]))
@@ -303,13 +304,13 @@ def inspect_trial(clock, start, run, trace, labels, urgent, endpoint_ns, row):
   jerk1 = np.max(np.abs(run.actual[1:, 1] - run.actual[:-1, 1]))
   row.jerk_increase = (jerk1 - jerk0) * 100
 
-  for fid in range(np.searchsorted(labels.ns, opening), np.searchsorted(labels.ns, endpoint_ns, 'right')):
+  for fid in range(np.searchsorted(labels.ns, opening), endpoint + 1):
     y = labels.error[fid]
     half = plans[fid].width / 2 - 0.99
     if not np.isfinite(y) or not np.isfinite(half) or labels.uncertain[fid]:
       row.unknown_margin = True
       continue
-    i = (labels.ns[fid] - opening) // STEP
+    i = max(0, (frame_time.stamp(plans[fid]) - opening) // STEP)
     candidate = abs(y + run.lateral[i])
     row.path_loss_m = max(row.path_loss_m, candidate - abs(y))
     if abs(y) <= 0.15 < candidate:
@@ -545,7 +546,14 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
     'nominal': diagnostics(table[:, :, :1]),
     'varied': diagnostics(table[:, :, 1:]),
   }
-  save = {'index': index, 'pos': pos, 'denominator': denominator, 'reference_ns': labels.ns[pos], 'metrics': np.asarray(table)}
+  save = {
+    'index': index,
+    'pos': pos,
+    'denominator': denominator,
+    'reference_ns': labels.ns[pos],
+    'pose_ns': frame_time.poses(clocks[0].plans)[pos],
+    'metrics': np.asarray(table),
+  }
   if with_signal:
     report['followup'] = {
       'nominal': tail_counts(table[:, :, :1], tail[:, :, :1], duration),
@@ -608,6 +616,9 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
   history = bool(len(options[0].anchors))
   if any(bool(len(s.anchors)) != history or (history and len(s.anchors) != len(c.ticks)) for c, s in zip(clocks, options, strict=True)):
     raise ValueError('All clocks must use matching anchor histories')
+  pose_ns = frame_time.poses(clocks[0].plans)
+  if any(not np.array_equal(c.plans.ns, labels.ns) or not np.array_equal(frame_time.poses(c.plans), pose_ns) for c in clocks):
+    raise ValueError('All clocks must use the same camera observations')
   index, duration = phases(clocks)
   common = ref.index
   pos = endpoints(obs, clocks[0], common)
@@ -663,6 +674,7 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
   phase_valid = obs.eligible[probe] & np.isfinite(labels.error[probe]) & (obs.dt[probe] > 0)
   report = {
     'source': source,
+    'camera_time': frame_time.audit(clocks[0].plans),
     'scope': 'Development only. Conditional paired displacements, not road outcomes.',
     'design': options[0].design._asdict(),
     'clocks': list(CLOCKS),
@@ -691,6 +703,7 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
     model_index=pos,
     observed_m=labels.error[pos],
     model_ns=obs.ns[pos],
+    pose_ns=pose_ns[pos],
     zone=obs.zone[pos],
     valid=obs.eligible[pos] & np.isfinite(labels.error[pos]) & (obs.dt[pos] > 0),
     kph=obs.kph[pos],
@@ -718,6 +731,7 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
     all_model_index=all_pos,
     all_steps=duration,
     frame_ns=obs.ns,
+    frame_pose_ns=pose_ns,
     frame_labels=labels.error,
     frame_valid=obs.eligible & (obs.dt > 0) & np.isfinite(labels.error),
     frame_kph=obs.kph,
@@ -750,7 +764,7 @@ def check_shared_starts(dest, common, tested):
     if not np.array_equal(common, fixed['index']) or not np.array_equal(tested, dense['index']):
       raise ValueError('The recorded response check changed the requested start indices')
     overlap, i, j = np.intersect1d(common, tested, assume_unique=True, return_indices=True)
-    for key in ('reference_ns', 'pos', 'steps', 'metrics', 'tails'):
+    for key in ('reference_ns', 'pose_ns', 'pos', 'steps', 'metrics', 'tails'):
       if not np.array_equal(fixed[key][i], dense[key][j]):
         raise ValueError(f'Inconsistent recorded replay at shared starts: {key}')
     skipped = fixed['metrics'][~np.isin(common, overlap)]

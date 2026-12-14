@@ -11,6 +11,7 @@ from typing import NamedTuple
 import numpy as np
 
 from openpilot.selfdrive.controls.lib import lane_center_blend as lcb
+from openpilot.tools.lane_center.experiment import frame_time
 from openpilot.tools.lane_center.observe import Observations, previous, recent, streak
 from openpilot.tools.lane_center.records import MS, NS
 from openpilot.tools.lane_center.replay import Replay
@@ -70,6 +71,7 @@ VETOES = ('unobserved', 'intervention', 'surroundings', 'lines', 'plan', 'load',
 FRAME = np.dtype(
   [
     ('ns', 'i8'),
+    ('eof', 'i8'),
     ('zone', 'i1'),
     ('veto', 'u2'),
     ('velocity', 'f8'),
@@ -166,6 +168,8 @@ def frames(samples: Samples, obs: Observations, replay: Replay) -> np.ndarray:
   for i, mask in enumerate(reject):
     z['veto'][mask] |= 1 << i
   z['ns'] = ns
+  z['eof'] = m.eof
+  frame_time.poses(z.view(np.recarray))
   z['zone'] = np.select([obs.zone == 'straight', obs.zone == 'mild'], [STRAIGHT, CURVE])
   z['speed'] = obs.kph / 3.6
   z['error'], z['future'] = obs.raw, obs.profile[:, 1:]

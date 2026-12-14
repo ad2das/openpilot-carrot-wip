@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from openpilot.tools.lane_center.experiment import frame_time
 from openpilot.tools.lane_center.experiment.policy import (
   AGREEMENT,
   CANDIDATE,
@@ -169,7 +170,7 @@ def measure(row, clock, start, a, obs, labels, endpoint):
     return
   t = clock.ticks[start : start + len(a.delta)]
   opening = t.time[0]
-  snap = (obs.ns[endpoint] - opening) // STEP
+  snap = max(0, (frame_time.stamp(clock.plans[endpoint]) - opening) // STEP)
   if not 0 <= snap < len(a.lateral):
     raise ValueError('Missing common endpoint')
   row['delta_m'] = a.lateral[snap]
@@ -194,9 +195,11 @@ def measure(row, clock, start, a, obs, labels, endpoint):
     row['contact_residual'] = np.any(abs(a.target[t.contact, 1] - a.target[t.contact, 0]) > 1e-10)
 
   section = slice(int(obs.ns.searchsorted(opening)), endpoint + 1)
-  idx = (obs.ns[section] - opening) // STEP
+  frames = clock.plans[section]
+  stamp = np.where(frames.eof, frames.eof, frames.ns)
+  idx = np.maximum(0, (stamp - opening) // STEP)
   y = labels[section]
-  width = clock.plans.width[section]
+  width = frames.width
   valid = np.isfinite(y) & np.isfinite(width) & ~obs.flags['uncertain_lines'][section]
   row['unscored_margin'] = not valid.all()
   nominal = width / 2 - 0.99 - abs(y)

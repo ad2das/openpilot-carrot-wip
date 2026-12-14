@@ -10,6 +10,7 @@ from itertools import product
 
 import numpy as np
 
+from openpilot.tools.lane_center.experiment import frame_time
 from openpilot.tools.lane_center.experiment.bench import CLOCKS, STEPS
 from openpilot.tools.lane_center.experiment.dynamics import njit
 from openpilot.tools.lane_center.experiment.evaluate import write_table
@@ -28,7 +29,7 @@ CASES = tuple((Condition(mu, False), Plant(gain, lag, True, False)) for gain, la
 
 
 @njit
-def integrate(ns, error, start, stop, at, displacement):
+def integrate(ns, error, start, stop, at, displacement, pose_ns=None):
   """Hold an observation only until its next frame. Clip both interval ends.
 
   A frame captured before the fork cannot have a simulated displacement.
@@ -36,6 +37,8 @@ def integrate(ns, error, start, stop, at, displacement):
   """
   if stop <= start or at < 0 or len(ns) != len(error) or len(displacement) != STEPS + 1:
     raise ValueError('Invalid overlap inputs')
+  if pose_ns is not None and len(pose_ns) != len(ns):
+    raise ValueError('Mismatched camera timestamps')
   lo = max(start, at)
   hi = min(stop, at + DURATION)
   values = np.zeros(len(FIELDS))
@@ -55,7 +58,12 @@ def integrate(ns, error, start, stop, at, displacement):
     dt = min(hi, ns[j + 1]) - max(lo, ns[j])
     if dt <= 0:
       continue
-    shift = displacement[max(0, (ns[j] - at) // STEP)]
+    # Keep the observation's original hold duration. Movement between the
+    # end of a camera frame and publication cannot appear in its pixels.
+    stamp = ns[j] if pose_ns is None else pose_ns[j]
+    if stamp > ns[j] or stamp < 0:
+      raise ValueError('Invalid camera timestamp')
+    shift = displacement[max(0, (stamp - at) // STEP)]
     if not math.isfinite(shift):
       raise ValueError('Nonfinite displacement')
     a, b = abs(y), abs(y + shift)
@@ -76,9 +84,17 @@ def integrate(ns, error, start, stop, at, displacement):
   return duration, values
 
 
-@njit
 def score_clock(clock, schedule, index, active, ns, error, start, stop):
   """Only simulate active forks. Every other *observed* fork still counts."""
+  frames = clock.plans
+  if not np.array_equal(frames.ns[: len(ns)], ns):
+    raise ValueError('Mismatched observation and plan publications')
+  pose_ns = frame_time.poses(frames)[: len(ns)]
+  return _score_clock(clock, schedule, index, active, ns, error, start, stop, pose_ns)
+
+
+@njit
+def _score_clock(clock, schedule, index, active, ns, error, start, stop, pose_ns):
   duration = np.zeros(len(index), np.int64)
   scores = np.zeros((len(index), len(FIELDS)))
   zero = np.zeros(STEPS + 1)
@@ -91,7 +107,7 @@ def score_clock(clock, schedule, index, active, ns, error, start, stop):
     for k in range(len(CASES)):
       condition, plant = CASES[k]
       run, _ = preview_trial(clock, i, STEPS, condition, schedule, STEPS, plant)
-      _, values = integrate(ns, error, start, stop, at, run.lateral)
+      _, values = integrate(ns, error, start, stop, at, run.lateral, pose_ns)
       for m in range(len(FIELDS)):
         if k == 0 or (values[m] < scores[j, m] if m < len(GAINS) else values[m] > scores[j, m]):
           scores[j, m] = values[m]

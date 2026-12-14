@@ -16,7 +16,7 @@ POINTS = 33
 # Convert each segment to compact, typed columns before reading the next. Do not
 # keep pycapnp readers alive or persist the rest of initData (including secrets).
 FIELDS = {
-  'modelV2': [('frame', 'u4'), ('dc', 'f8'), ('turn', '?'), ('prob', 'f8', 2), ('std', 'f8', 2), ('geom', 'f4', (6, POINTS))],
+  'modelV2': [('frame', 'u4'), ('eof', 'i8'), ('dc', 'f8'), ('turn', '?'), ('prob', 'f8', 2), ('std', 'f8', 2), ('geom', 'f4', (6, POINTS))],
   'carState': [('v', 'f8'), ('pressed', '?'), ('torque', 'f8'), ('blink', '?'), ('blind', '?'), ('fault', '?')],
   'carControl': [('active', '?'), ('torque', 'f8'), ('yaw', 'f8'), ('control', 'i8')],
   'carOutput': [('torque', 'f8'), ('command', 'i8'), ('applied', 'i8')],
@@ -97,6 +97,7 @@ def _model(m):
     if all(len(x) == POINTS for x in (*geom, left.t, right.t)):
       return (
         m.frameId,
+        m.timestampEof,
         m.action.desiredCurvature,
         turn,
         (m.laneLineProbs[1], m.laneLineProbs[2]),
@@ -104,7 +105,7 @@ def _model(m):
         tuple(list(x) for x in geom),
       )
   # Retain the frame as a discontinuity. Never reuse old geometry across a missing model.
-  return m.frameId, m.action.desiredCurvature, turn, np.nan, np.nan, np.nan
+  return m.frameId, m.timestampEof, m.action.desiredCurvature, turn, np.nan, np.nan, np.nan
 
 
 def _values(service, x):

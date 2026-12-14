@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from openpilot.tools.lane_center.experiment import motion, preview
+from openpilot.tools.lane_center.experiment import frame_time, motion, preview
 from openpilot.tools.lane_center.experiment.dynamics import applied, desired, njit, path_acceleration, rack, torque
 from openpilot.tools.lane_center.experiment.policy import HERMITE, RESERVE, SMOOTH, STOCK, TRACK, State, advance
 from openpilot.tools.lane_center.records import MS
@@ -243,7 +243,7 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
       measured = tick.actual + (accel[1] - recorded_wheel) if plant.measured_noise else accel[1]
       if schedule is not None:
         frame = plans[tick.frame]
-        snap = max(0, (frame.ns - t0) // STEP)
+        snap = max(0, (frame_time.stamp(frame) - t0) // STEP)
         if snap > g or frame.ns > tick.time:
           raise ValueError('Camera sample after decision')
         # The additional policy sees one camera error and velocity. Neither
@@ -274,7 +274,7 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
       elif tick.frame != last:
         frame = plans[tick.frame]
         # Frames before the fork have unperturbed geometry.
-        snap = max(0, (frame.ns - t0) // STEP)
+        snap = max(0, (frame_time.stamp(frame) - t0) // STEP)
         if snap > g or frame.ns > tick.time:
           raise ValueError('Camera sample after decision')
         wheel_change = actual[snap, 1] - actual[snap, 0]

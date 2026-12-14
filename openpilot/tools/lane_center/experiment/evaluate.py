@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from openpilot.tools.lane_center.experiment import frame_time
 from openpilot.tools.lane_center.experiment.bench import CLOCKS, POLICIES, STEPS, baseline, compare, starts, stress
 from openpilot.tools.lane_center.experiment.followup import followup
 from openpilot.tools.lane_center.experiment.policy import CURVE, VETOES
@@ -282,6 +283,7 @@ def assess(samples, obs, planner, trace, labels, dest: Path):
     'revisions': sorted(recording.revisions),
     'complete': recording.ended,
     'models': len(frame),
+    'camera_time': frame_time.audit(frame),
     'control_ticks': len(clocks[0].ticks),
     'available_ticks': {name: int(c.ticks.ok.sum()) for name, c in zip(CLOCKS, clocks, strict=True)},
     'waiting_ticks': {name: int((c.ticks.ok & c.ticks.waiting).sum()) for name, c in zip(CLOCKS, clocks, strict=True)},
@@ -317,6 +319,7 @@ def assess(samples, obs, planner, trace, labels, dest: Path):
     model_index=pos,
     start_ns=clocks[0].ticks.time[index],
     model_ns=obs.ns[pos],
+    pose_ns=frame_time.poses(frame)[pos],
     kph=obs.kph[pos],
     zone=obs.zone[pos],
     road=obs.road[pos],

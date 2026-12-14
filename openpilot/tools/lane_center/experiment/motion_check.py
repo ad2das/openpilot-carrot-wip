@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from openpilot.tools.lane_center.experiment import motion, preview, return_forecast
+from openpilot.tools.lane_center.experiment import frame_time, motion, preview, return_forecast
 from openpilot.tools.lane_center.experiment.bench import CLOCKS, starts
 from openpilot.tools.lane_center.experiment.dynamics import njit
 from openpilot.tools.lane_center.experiment.evaluate import write_table
@@ -247,6 +247,7 @@ def analyze(root: Path, route, last, references, dest, *, anchor_history=False, 
     'revisions': sorted(samples.recording.revisions),
     'complete': samples.recording.ended,
     'anchor_history': anchor_history,
+    'camera_time': frame_time.audit(clocks[0].plans),
     'forecast_return': forecast_return,
     'total': len(index),
     'unreachable': len(index) - len(selected) - len(missing),

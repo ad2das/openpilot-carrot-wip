@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from openpilot.tools.lane_center.experiment import frame_time
 from openpilot.tools.lane_center.experiment.dynamics import applied, bounded, desired, njit, torque
 from openpilot.tools.lane_center.experiment.policy import CURVE, STRAIGHT
 from openpilot.tools.lane_center.records import MS, NS
@@ -225,8 +226,10 @@ def observation(plans, index, t0, lateral, step):
   previous = index
   while previous and plans[previous].ns > frame.ns - SLOPE:
     previous -= 1
-  now = max(0, (frame.ns - t0) // step)
-  then = max(0, (plans[previous].ns - t0) // step)
+  # The recorded finite difference is over publications. Perturb its two
+  # positions at image time, retaining the recorded interval and frame IDs.
+  now = max(0, (frame_time.stamp(frame) - t0) // step)
+  then = max(0, (frame_time.stamp(plans[previous]) - t0) // step)
   error = frame.error + lateral[now]
   prior = plans[previous].error + lateral[then]
   elapsed = max(1, frame.ns - plans[previous].ns)
