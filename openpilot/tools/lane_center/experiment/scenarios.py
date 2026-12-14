@@ -37,6 +37,17 @@ class Scene(NamedTuple):
   bias: float = 0.0
   takeover: int = 130
   polarity: int = -1
+  quantum: float = 0.0
+  phase: float = 0.0
+  ripple: bool = False
+
+
+@njit
+def readback(scene, acceleration):
+  """Quantize a feedback signal, never the physical state used to score the run."""
+  if scene.quantum == 0.0:
+    return acceleration
+  return scene.quantum * (round(acceleration / scene.quantum + scene.phase) - scene.phase)
 
 
 @njit
@@ -139,7 +150,7 @@ def loop(scene, design, ticks, frames):
   estimate, slope, integral = 0.0, 0.0, 0.0
   dynamics = preview.observer()
   anchor, recovery = np.nan, 0
-  last_a = a
+  last_a = readback(scene, a)
   frozen, held = False, False
   goal = nominal
   history = np.zeros((n, NEUTRAL + 1))
@@ -152,6 +163,7 @@ def loop(scene, design, ticks, frames):
     # Events may be delayed. All information returned to the controller
     # precedes the next request. Both arms start from the same rolling state.
     src = i - scene.delay
+    measured = readback(scene, a)
     if i:
       if src >= 0:
         raw, clipped = applied(request[src], round(out[i - 1] * 409), ticks[src].driver)
@@ -160,22 +172,25 @@ def loop(scene, design, ticks, frames):
         preview.receive(log, i, src, ticks[src].driver, out[i], out[i - 1], request[src])
       else:
         log.normal[i] = seed
-      anchor = preview.static_anchor(anchor, i == 1, last_a, a, out[i - 1], tick.factor, scene.bank, 0.0)
-      dynamics = preview.measure(dynamics, design, last_a, a, out[i - 1], tick.factor, scene.bank, 0.0)
-      last_a = a
+      anchor = preview.static_anchor(anchor, i == 1, last_a, measured, out[i - 1], tick.factor, scene.bank, 0.0)
+      dynamics = preview.measure(dynamics, design, last_a, measured, out[i - 1], tick.factor, scene.bank, 0.0)
+      last_a = measured
       estimate, slope = preview.observe_change(estimate, slope, out[i - 1] - log.normal[i - 1], tick.factor, dynamics.response)
     road = curvature(scene, s) * v**2
     frame = frames[i // 5]
     fresh = i % 5 == 0
     elapsed = i * 0.01
     if fresh:
-      error = y + scene.bias + scene.sensor * math.sin(3.7 * elapsed)
+      signal = math.sin(3.7 * elapsed)
+      if scene.ripple:
+        signal += 0.55 * math.sin(31.7 * elapsed) + 0.45 * math.sin(51.3 * elapsed)
+      error = y + scene.bias + scene.sensor * signal
       cross_speed = v * math.sin(psi)
       frame.error = error
       old = max(0, i // 5 - 9)
       frame.velocity = (error - frames[old].error) / 0.45 if i >= 45 else cross_speed
       frame.predicted = frames[max(0, i // 5 - 20)].future[1]
-      frame.zone = STRAIGHT if abs(road) < 0.30 and abs(a) < 0.30 else CURVE if 0.30 <= abs(road) < 1.5 else 0
+      frame.zone = STRAIGHT if abs(road) < 0.30 and abs(measured) < 0.30 else CURVE if 0.30 <= abs(road) < 1.5 else 0
       frame.road = road
       frame.load = out[i]
       # A smooth intended return. The control law below only sees the
@@ -213,13 +228,13 @@ def loop(scene, design, ticks, frames):
 
     tick.nominal = goal
     tick.inhibit = frame.veto != 0 or tick.contact
-    recovery = preview.recovery_deadline(recovery, tick.time, a, scene.bank)
+    recovery = preview.recovery_deadline(recovery, tick.time, measured, scene.bank)
     ready = np.isnan(anchor) and tick.time >= recovery and dynamics.settled >= design.settle_ticks
     eligible = ready and safe and abs(goal * v * v - scene.bank) <= design.reserve
-    correction, blocked = preview.propose(design, correction, tick, frame, fresh, eligible, frame.error, frame.velocity, a, out[i])
+    correction, blocked = preview.propose(design, correction, tick, frame, fresh, eligible, frame.error, frame.velocity, measured, out[i])
     if blocked and correction.amount != 0.0:
       raise ValueError('New movement under veto')
-    nominal, current, cap, log.neutral[i], integral = preview.resolve(tick, prior, nominal, a, integral, frozen, held, estimate)
+    nominal, current, cap, log.neutral[i], integral = preview.resolve(tick, prior, nominal, measured, integral, frozen, held, estimate)
     request[i], held = preview.issue(tick, i, max(0, src + 1), request, out[i], log.normal[i], log, correction.amount / (v * v), critical, design, frame.zone)
     prior = current
     frozen = abs(request[i] - out[i]) > 0.01
@@ -255,6 +270,8 @@ def drive(scene, design=preview.BOTH, n=1600):
     raise ValueError('Invalid synthetic scene')
   if scene.takeover < 0 or scene.polarity not in (-1, 1):
     raise ValueError('Invalid takeover')
+  if not -0.5 <= scene.phase <= 0.5 or (scene.quantum != 0.0 and not 1e-6 <= scene.quantum <= 1.0):
+    raise ValueError('Invalid feedback grid')
   v = scene.speed
   ticks = np.zeros(n, dtype=TICK).view(np.recarray)
   ticks.time = np.arange(n, dtype=np.int64) * (10 * MS)
@@ -351,6 +368,12 @@ def pair(scene, steps, design=preview.BOTH):
   """Run from identical initial positions, then let both vehicles close their own loops."""
   reference = drive(scene, design._replace(roads=0), steps)
   candidate = drive(scene, design, steps)
+  return score_pair(scene, reference, candidate)
+
+
+def score_pair(scene, reference, candidate):
+  if reference.shape != candidate.shape or reference.shape[0] < 2 or reference.shape[1:] != (NEUTRAL + 1,):
+    raise ValueError('Expected two matching simulated histories')
   if not np.isfinite(reference).all() or not np.isfinite(candidate).all():
     raise ValueError('Non-finite simulation result')
   a, b = reference, candidate
@@ -382,8 +405,9 @@ def pair(scene, steps, design=preview.BOTH):
   # These compare the actuator outputs as well as the pre-actuator
   # contribution. The two vehicles can follow different paths after
   # release, so output differences need not vanish with the proposal.
-  gap = (b[:, OUTPUT] - a[:, OUTPUT]) * preview.UNIT
+  gap = np.rint((b[:, OUTPUT] - a[:, OUTPUT]) * preview.UNIT)
   contact = b[:, DRIVER] != 0.0
+  opposite = contact & (gap * b[:, DRIVER] < 0.0)
   # A decaying contribution can still be opposite to the measured
   # driver torque. Count that separately from new or rising pressure.
   return {
@@ -398,7 +422,9 @@ def pair(scene, steps, design=preview.BOTH):
     'new_pressure': int(np.sum(support & (withdraw | blocked))),
     'residual_grew': int(np.sum(withdraw & present & ((abs(residual) >= abs(before)) | (residual * before < 0.0)))),
     'opposed_residual': int(np.sum(withdraw & present & (residual * b[:, DRIVER] < 0.0))),
-    'opposed_output': int(np.sum(contact & (gap * b[:, DRIVER] < 0.0))),
+    'opposed_output': int(opposite.sum()),
+    'opposed_peak': int(np.max(abs(gap[opposite]), initial=0.0)),
+    'stronger': int(np.sum(opposite & (b[:, OUTPUT] * b[:, DRIVER] < 0.0) & (abs(b[:, OUTPUT]) > abs(a[:, OUTPUT])))),
     'peak_output_difference': float(np.max(abs(gap[contact]), initial=0.0)),
     'contact_difference': int(np.sum(contact & (abs(gap) > 0.5))),
     'residual_ticks': int(tail),
@@ -449,13 +475,13 @@ def road_class(scene):
   return 'straight' if abs(scene.bend) < 0.30 else 'curve'
 
 
-def evaluate(destination, mixed=False):
+def evaluate(destination, mixed=False, *, design=preview.BOTH):
   if destination.exists():
     raise FileExistsError('Choose a new directory')
   rows = []
   for name, scene, ticks in cases(mixed):
     road = road_class(scene)
-    rows.append({'family': name, 'road': road, 'ticks': ticks, **scene._asdict(), **pair(scene, ticks)})
+    rows.append({'family': name, 'road': road, 'ticks': ticks, **scene._asdict(), **pair(scene, ticks, design)})
   subsets = {}
   for name in dict.fromkeys(r['family'] for r in rows):
     group = [r for r in rows if r['family'] == name]
@@ -467,7 +493,7 @@ def evaluate(destination, mixed=False):
   result = {
     'scope': 'Generated closed loops with a surrogate planner. Not a measurement of on-road performance.',
     'pairs': len(rows),
-    'design': preview.BOTH._asdict(),
+    'design': design._asdict(),
     'results': subsets,
   }
   destination.mkdir(parents=True, exist_ok=False)

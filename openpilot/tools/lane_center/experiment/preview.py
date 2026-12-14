@@ -34,9 +34,11 @@ class Design(NamedTuple):
   bend_entry_gap: float = 2.0  # Leave a full loading unit in a sustained bend.
   reserve: float = 0.55
   straight_slack: float = 0.05
+  handover: bool = False
 
 
 BOTH = Design()
+HANDOVER = BOTH._replace(handover=True)
 UNIT = 409
 QUIET = 100 * MS
 HISTORY = NS
@@ -499,6 +501,26 @@ def resolve(tick, previous, plan, measured, integral, freeze, held, estimate):
 
 
 @njit
+def can_release(neutral, sensed, driver, sent, first, row):
+  """Is the current primary request reachable after every prefix of the known queue?
+
+  This is a check on the current tick only. It assumes the measured driver
+  input for each pending step and cannot cancel a request already in flight.
+  Check the integer limits and the integral-hold margin independently.
+  """
+  target = neutral * UNIT
+  position = round(sensed * UNIT)
+  for i in range(first, row + 1):
+    low, _ = applied(-1.0, position, driver)
+    high, _ = applied(1.0, position, driver)
+    if not (low - 0.45 <= target <= high + 0.45 and abs(target - position) <= 4.0):
+      return False
+    if i < row:
+      position, _ = applied(sent[i], position, driver)
+  return True
+
+
+@njit
 def issue(tick, row, first, sent, sensed, base_sensed, log, change, urgent, design, zone=STRAIGHT):
   """Project the current proposal using the candidate's pending queue."""
   outstanding = abs(sensed - base_sensed) > 1e-9
@@ -540,6 +562,13 @@ def issue(tick, row, first, sent, sensed, base_sensed, log, change, urgent, desi
   if (request - log.neutral[row]) * direction < 0.0:
     request = log.neutral[row]
     constrained = True
+  # During driver contact the moving-target buffer in allocate() can
+  # retain some opposing effort even though the unassisted request is
+  # reachable now. The experimental release can only remove that remainder.
+  if design.handover and tick.contact and previous * tick.driver < 0.0 and (request - log.neutral[row]) * tick.driver < 0.0:
+    if can_release(log.neutral[row], sensed, tick.driver, sent, first, row):
+      request = log.neutral[row]
+      constrained = False
   log.constrained[row] = constrained
   log.addition[row] = request - log.neutral[row]
   return request, held

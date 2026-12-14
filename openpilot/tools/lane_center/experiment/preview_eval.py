@@ -546,7 +546,7 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
   return report
 
 
-def analyze(samples, dest, *, stress=False, stress_all=False):
+def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH):
   r = samples.recording
   obs = observe(r)
   plan = replay(r, obs)
@@ -563,7 +563,7 @@ def analyze(samples, dest, *, stress=False, stress_all=False):
   ahead = lookahead(model.geom, clocks[0].plans)
   keys = ('avoid', 'blind', 'lane_change', 'blinker', 'near_lead', 'steer_fault', 'inactive', 'missing_input', 'driver', 'column')
   urgent = np.logical_or.reduce([obs.flags[key] for key in keys])
-  options = [agenda(c, ahead, urgent=urgent) for c in clocks]
+  options = [agenda(c, ahead, design, urgent) for c in clocks]
   return compare(
     clocks,
     options,
@@ -579,6 +579,8 @@ def analyze(samples, dest, *, stress=False, stress_all=False):
 
 def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, stress_all=False):
   """Score both clocks and all friction/driver assumptions at every viable start."""
+  if not options or any(s.design != options[0].design for s in options):
+    raise ValueError('All clocks must exercise the same preview design')
   index, duration = phases(clocks)
   common = ref.index
   pos = endpoints(obs, clocks[0], common)
@@ -635,7 +637,7 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
   report = {
     'source': source,
     'scope': 'Development only. Conditional paired displacements, not road outcomes.',
-    'design': BOTH._asdict(),
+    'design': options[0].design._asdict(),
     'clocks': list(CLOCKS),
     'assumptions': [c._asdict() for c in CONDITIONS],
     'proposals_on_recorded_inputs': {name: row[0] for name, row in zip(CLOCKS, observed, strict=True)},

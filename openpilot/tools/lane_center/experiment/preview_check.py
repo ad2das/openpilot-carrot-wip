@@ -15,16 +15,30 @@ def main(argv=None):
   replay.add_argument('--stress-all', action='store_true', help='include --stress and repeat the recorded disturbance test at every valid start phase')
   simulate = commands.add_parser('simulate', help='exercise both controllers in generated closed-loop scenarios')
   simulate.add_argument('--mixed', action='store_true', help='also run the seeded combinations of load, delay, sensor error and intervention')
+  challenge = commands.add_parser('challenge', help='compare ordinary preview and handover in mirrored generated scenes')
+  challenge.add_argument('--blocks', type=int, default=32, help='number of matched groups, each with 16 scenes')
+  challenge.add_argument('--seed', type=int, default=0, help='nonnegative generator seed')
   for command in (replay, simulate):
+    command.add_argument('--handover', action='store_true', help='try earlier feasible release of residual effort during driver contact')
+  for command in (replay, simulate, challenge):
     command.add_argument('--out', type=Path, required=True, help='a new local output directory')
   args = parser.parse_args(argv)
   if args.out.exists():
     parser.error('Choose a new output directory')
+  from openpilot.tools.lane_center.experiment import preview
+
+  design = preview.HANDOVER if getattr(args, 'handover', False) else preview.BOTH
   try:
-    if args.command == 'simulate':
+    if args.command == 'challenge':
+      from openpilot.tools.lane_center.experiment.challenge import evaluate
+
+      report = evaluate(args.out, args.blocks, args.seed)
+      print(report['scope'])
+      print('Scenes', report['results']['all']['scenes'])
+    elif args.command == 'simulate':
       from openpilot.tools.lane_center.experiment.scenarios import evaluate
 
-      report = evaluate(args.out, args.mixed)
+      report = evaluate(args.out, args.mixed, design=design)
       print('Generated scenarios only. See scenarios.csv for paired outcomes.')
       print('Pairs', report['pairs'])
     else:
@@ -33,7 +47,7 @@ def main(argv=None):
 
       samples = read_route(args.root, args.route, args.last)
       print(f'Read {len(samples.recording.segments)} segments. Checking the reference.', flush=True)
-      report = analyze(samples, args.out, stress=args.stress, stress_all=args.stress_all)
+      report = analyze(samples, args.out, stress=args.stress, stress_all=args.stress_all, design=design)
       print(report['scope'])
       print('Eligible starts before scoring', report['common'])
       for name in ('extra_clip', 'freeze', 'saturation', 'critical', 'negative'):

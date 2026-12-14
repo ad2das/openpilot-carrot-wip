@@ -96,9 +96,32 @@ python -m pytest -q -o addopts= --noconftest openpilot/tools/lane_center/tests
 ```sh
 python -m openpilot.tools.lane_center.experiment.preview_check replay ROOT ROUTE --last N --out NEW_DIR --stress-all
 python -m openpilot.tools.lane_center.experiment.preview_check simulate --out OTHER_DIR --mixed
+python -m openpilot.tools.lane_center.experiment.preview_check challenge --blocks 32 --seed 0 --out CHALLENGE_DIR
 ```
 
-`ROOT`, `ROUTE`와 `--last`의 뜻은 위와 같다. 두 명령은 각각 존재하지 않는 출력 폴더가 필요하다. 생성 장면 시험에는 주행 기록이 필요 없다.
+`ROOT`, `ROUTE`와 `--last`의 뜻은 위와 같다. 각 명령은 새 출력 폴더가 필요하다. 생성 장면 시험에는 주행 기록이 필요 없다.
+
+### 운전자가 핸들을 잡을 때 남은 보정 해제
+
+`replay` 또는 `simulate`에 `--handover`를 추가하면 [실험용 해제 동작](preview.py)을 선택할 수 있다. 기본값은 꺼짐이다.
+운전자가 개입했고 직전 보정과 현재 남은 보정이 모두 운전자 토크와 반대 방향일 때만 추가로 검사한다.
+관측한 위치에서, 전송한 요청이 순서대로 몇 개까지 처리됐는지에 따라 가능한 각 위치를 구한다.
+현재 운전자 토크를 고정해 계산한 모든 위치에서 보정 전 요청이 출력 범위와 적분 정지 여유를 만족하면 잔여 보정을 거둔다.
+이미 보낸 요청은 취소할 수 없다. 접촉 전에 남은 제어 이력으로도 출력 차이가 발생한다.
+
+[challenge](challenge.py)는 추가 보정 없음, 일반 복귀 보정, 해제 동작을 더한 복귀 보정을 같은 조건에서 비교한다.
+한 묶음은 직선과 커브, 좌우 거울상, 개입 없음·회피·양방향 운전자 입력을 조합한 5초 장면 16개다.
+관측 피드백만 일정 간격으로 반올림하고 카메라 신호에 세 주파수의 흔들림을 더한다. 위치와 실제 모의 움직임은 반올림하지 않는다.
+접촉 전 궤적이 달라지거나, 보류 중 새 보정 또는 해제 중 잔여 증가가 생기면 시험을 중단한다.
+
+- `comparisons.csv`에서 `preview_`와 `handover_`는 각각 일반 복귀 보정과 해제 동작을 추가한 경우다. `unassisted_`는 추가 보정이 없을 때다.
+- `opposed_residual`은 운전자 토크와 반대인 직접 잔여 보정, `opposed_output`은 운전자 토크와 반대인 모의 출력 차이를 10ms 단위로 센다. 후자의 기준은 추가 보정이 없는 차량이다.
+- `stronger`는 출력 차이가 반대 방향이면서 실제 모의 출력도 운전자와 반대이고 절댓값까지 커진 횟수다. `opposed_peak`는 반대 방향 최대 차이, `peak_output_difference`는 방향과 무관한 최대 차이다. 단위는 정수 출력 한 칸이다.
+- `audit.json`의 `lower`와 `higher`는 해제 동작을 추가했을 때 해당 값이 작아지거나 커진 장면 수다. `unassisted_…_vs_handover`는 추가 보정 없음과 비교한다. 다른 항목은 일반 복귀 보정과 비교한다.
+
+고정한 3,125묶음(`--seed 19042201`)에서 직접 잔여 시간이 줄어든 장면은 1,050개, 늘어난 장면은 0개였다.
+운전자 토크와 반대인 출력 차이는 268개에서 더 짧고 60개에서 더 길었다. 15cm 밖에 머문 시간은 18개에서 줄고 54개에서 늘었다.
+개발용 세 주행의 재생 지표에는 해제 동작에 따른 차이가 없었다. 이 시험으로 운전자 개입의 모든 영향을 없앴다고 결론 내릴 수 없다.
 
 ### 언제 보정하는가
 
