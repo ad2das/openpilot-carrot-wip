@@ -71,6 +71,8 @@ def preview_trial(timeline, start, steps, condition, schedule, intervention_step
   """The standard paired plant with the preview controller in the second arm."""
   if len(schedule.allowed) != len(timeline.ticks) or len(schedule.urgent) != len(timeline.plans) or len(schedule.credit) != len(timeline.plans):
     raise ValueError('Mismatched control timeline')
+  if len(schedule.anchors) and len(schedule.anchors) != len(timeline.ticks):
+    raise ValueError('Mismatched anchor history')
   if not (0.8 <= plant.gain <= 1.2 and 0.5 <= plant.lag <= 1.5):
     raise ValueError('Invalid response assumptions')
   return _simulate(timeline, start, steps, condition, STOCK, False, False, intervention_steps, schedule, plant)
@@ -125,6 +127,10 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
   if schedule is not None:
     evidence = preview.trace(n, k1 - k0, published[k0].torque)
     anchor = np.nan
+    # The fixed grid and the control clock can see different samples. Keep
+    # both vetoes. The optional history ends at the shared initial measurement.
+    control_anchor = schedule.anchors[start] if len(schedule.anchors) else np.nan
+    last_measured = last_sensed = 0.0
     recovery = preview.prior_recovery(ticks, start)
     estimate, slope = 0.0, 0.0
     dynamics = preview.observer()
@@ -218,6 +224,12 @@ def _simulate(timeline, start, steps, condition, policy, log_target, conditioned
         urgent = schedule.urgent[tick.frame]
         recovery = preview.recovery_deadline(recovery, tick.time, measured, tick.roll)
         ready = np.isnan(anchor) and tick.time >= recovery and dynamics.settled >= schedule.design.settle_ticks
+        if len(schedule.anchors):
+          if row:
+            old = ticks[j - 1]
+            control_anchor = preview.static_anchor(control_anchor, False, last_measured, measured, last_sensed, old.factor, old.roll, old.offset)
+          last_measured, last_sensed = measured, sensed
+          ready = ready and np.isnan(control_anchor)
         permitted = ready and schedule.allowed[j] and not disabled and returning and not urgent
         movement, blocked[row] = preview.propose(
           schedule.design, movement, tick, frame, tick.frame != last, permitted, error, speed, measured, sensed, schedule.credit[tick.frame]

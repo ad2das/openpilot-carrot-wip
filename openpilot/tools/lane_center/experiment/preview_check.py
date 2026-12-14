@@ -17,6 +17,7 @@ def main(argv=None):
   replay.add_argument('--stress-all', action='store_true', help='include --stress and repeat the recorded disturbance test at every valid start phase')
   replay.add_argument('--forecast-return', action='store_true', help='test a bounded correction when delayed forecasts predict persistent drift')
   replay.add_argument('--exposure', action='store_true', help='also measure drift during each overlap with an observed episode')
+  replay.add_argument('--anchor-history', action='store_true', help='also preserve a possible stationary position from before the replay window')
   simulate = commands.add_parser('simulate', help='exercise both controllers in generated closed-loop scenarios')
   simulate.add_argument('--mixed', action='store_true', help='also run the seeded combinations of load, delay, sensor error and intervention')
   challenge = commands.add_parser('challenge', help='compare ordinary preview and handover in mirrored generated scenes')
@@ -59,10 +60,20 @@ def main(argv=None):
       samples = read_route(args.root, args.route, args.last)
       print(f'Read {len(samples.recording.segments)} segments. Checking the reference.', flush=True)
       report = analyze(
-        samples, args.out, stress=args.stress, stress_all=args.stress_all, design=design, forecast_return=args.forecast_return, exposure=args.exposure
+        samples,
+        args.out,
+        stress=args.stress,
+        stress_all=args.stress_all,
+        design=design,
+        forecast_return=args.forecast_return,
+        exposure=args.exposure,
+        anchor_history=args.anchor_history,
       )
       print(report['scope'])
       print('Eligible starts before scoring', report['common'])
+      if args.forecast_return:
+        for name, result in report['proposals_on_recorded_inputs'].items():
+          print('Changed proposal ticks on recorded inputs', name, result['forecast_difference']['ticks'])
       if args.exposure:
         overlap = report['exposure']['1s']
         print('Episodes with at least one second of paired observations', overlap['scored_events'], 'of', overlap['observed_events'])

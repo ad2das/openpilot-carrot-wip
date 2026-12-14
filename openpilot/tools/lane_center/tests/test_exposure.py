@@ -189,15 +189,16 @@ def test_no_valid_start_in_an_observed_event(tmp_path):
     assert item['paired'] == '0' and item['added_30_ms_worst'] == ''
 
 
-def test_cli_exposure_is_opt_in(tmp_path, monkeypatch):
+def test_cli_exposure_is_opt_in(tmp_path, monkeypatch, capsys):
   from openpilot.tools.lane_center.experiment import preview_check, preview_eval, samples
 
-  def analyze(data, dest, *, exposure, **kwargs):
+  def analyze(data, dest, *, exposure, anchor_history, forecast_return, **kwargs):
     assert data.recording.segments == [0]
-    flags.append(exposure)
+    flags.append((exposure, anchor_history, forecast_return))
     return {
       'scope': 'test',
       'common': 0,
+      'proposals_on_recorded_inputs': {'poll': {'forecast_difference': {'ticks': 7}}} if forecast_return else {},
       'dense': dict.fromkeys(('extra_clip', 'freeze', 'saturation', 'critical', 'negative'), 0),
       'exposure': {'1s': {'scored_events': 0, 'observed_events': 1}},
     }
@@ -207,5 +208,8 @@ def test_cli_exposure_is_opt_in(tmp_path, monkeypatch):
   monkeypatch.setattr(preview_eval, 'analyze', analyze)
   args = ['replay', str(tmp_path), '0557', '--out', str(tmp_path / 'new')]
   preview_check.main(args)
+  assert 'Changed proposal ticks' not in capsys.readouterr().out
   preview_check.main([*args, '--forecast-return', '--exposure'])
-  assert flags == [False, True]
+  assert 'Changed proposal ticks on recorded inputs poll 7' in capsys.readouterr().out
+  preview_check.main([*args, '--anchor-history'])
+  assert flags == [(False, False, False), (True, False, True), (False, True, False)]

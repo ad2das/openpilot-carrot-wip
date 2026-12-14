@@ -122,7 +122,8 @@ def recorded_requests(clock, schedule):
   dynamics = preview.observer()
   fixed_pose = np.zeros(1)
   calm, last = 0, -1
-  anchor, recovery, fresh = np.nan, 0, True
+  anchors = preview.recorded_anchors(clock)
+  recovery = 0
   for i in range(len(ticks)):
     tick = ticks[i]
     if i % STEPS == 0:
@@ -130,7 +131,7 @@ def recorded_requests(clock, schedule):
     if not tick.ok or not (0 <= tick.frame < len(plans) and 0 <= tick.output < len(outputs)):
       state = preview.Memory(0.0, 0.0)
       calm, last = 0, -1
-      anchor, recovery, fresh = np.nan, tick.time + preview.RECOVERY, True
+      recovery = tick.time + preview.RECOVERY
       dynamics = preview.observer()
       continue
     # Periodic fit resets are diagnostic only. Carry the load guard
@@ -139,8 +140,6 @@ def recorded_requests(clock, schedule):
       old = ticks[i - 1]
       if 0 <= old.output < len(outputs):
         delivered = outputs[old.output].torque
-        anchor = preview.static_anchor(anchor, fresh, old.actual, tick.actual, delivered, old.factor, old.roll, old.offset)
-        fresh = False
         if i % STEPS:
           dynamics = preview.measure(dynamics, design, old.actual, tick.actual, delivered, old.factor, old.roll, old.offset)
     fits[i] = dynamics.response.identified
@@ -149,7 +148,7 @@ def recorded_requests(clock, schedule):
     plan = plans[tick.frame]
     if plan.ns > tick.time:
       raise ValueError('A recorded proposal refers to a later observation')
-    ready = np.isnan(anchor) and tick.time >= recovery and calm >= design.settle_ticks
+    ready = np.isnan(anchors[i]) and tick.time >= recovery and calm >= design.settle_ticks
     allowed = ready and schedule.allowed[i] and not schedule.urgent[tick.frame]
     error, velocity = plan.error, plan.velocity
     if allowed:
@@ -162,7 +161,7 @@ def recorded_requests(clock, schedule):
   return amounts, fits
 
 
-def recorded(clock, schedule):
+def recorded(clock, schedule, *, compare_forecast=False):
   """Count proposal opportunities independently of paired displacements."""
   proposal, fit = recorded_requests(clock, schedule)
   t, _, f = clock
@@ -177,6 +176,15 @@ def recorded(clock, schedule):
     'blocked_while_offered': int(np.count_nonzero(active & (t.inhibit | t.contact | t.waiting | ~schedule.allowed))),
     'peak': float(np.max(abs(proposal), initial=0.0)),
   }
+  if compare_forecast:
+    original = schedule._replace(credit=np.zeros_like(schedule.credit))
+    base, _ = recorded_requests(clock, original)
+    changed = np.abs(proposal - base) > 1e-12
+    result['forecast_difference'] = {
+      'ticks': int(changed.sum()),
+      'frames': int(len(np.unique(t.frame[changed]))),
+      'peak': float(np.max(np.abs(proposal - base), initial=0.0)),
+    }
   frames = np.bincount(t.frame[active], minlength=len(f))
   return result, frames
 
@@ -548,7 +556,7 @@ def stress_check(clocks, options, labels, index, duration, pos, denominator, mod
   return report
 
 
-def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forecast_return=False, exposure=False):
+def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forecast_return=False, exposure=False, anchor_history=False):
   r = samples.recording
   obs = observe(r)
   plan = replay(r, obs)
@@ -574,11 +582,11 @@ def analyze(samples, dest, *, stress=False, stress_all=False, design=BOTH, forec
     for name, clock in zip(CLOCKS, clocks, strict=True):
       prediction = rf.estimate(clock)
       credit = rf.return_credit(clock.plans, prediction)
-      options.append(agenda(clock, ahead, design, urgent, credit=credit))
+      options.append(agenda(clock, ahead, design, urgent, credit=credit, anchor_history=anchor_history))
       audit[name] = {'adjusted_frames': int(prediction.adjusted.sum()), 'credit_frames': int((credit > 0).sum()), 'max_m': float(credit.max())}
     source['forecast_return'] = {'fraction': rf.CREDIT, 'threshold_m': rf.PERSISTENT, 'embargo_ns': rf.EMBARGO, 'clocks': audit}
   else:
-    options = [agenda(c, ahead, design, urgent) for c in clocks]
+    options = [agenda(c, ahead, design, urgent, anchor_history=anchor_history) for c in clocks]
   return compare(
     clocks,
     options,
@@ -597,6 +605,9 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
   """Score both clocks and all friction/driver assumptions at every viable start."""
   if not options or any(s.design != options[0].design for s in options):
     raise ValueError('All clocks must exercise the same preview design')
+  history = bool(len(options[0].anchors))
+  if any(bool(len(s.anchors)) != history or (history and len(s.anchors) != len(c.ticks)) for c, s in zip(clocks, options, strict=True)):
+    raise ValueError('All clocks must use matching anchor histories')
   index, duration = phases(clocks)
   common = ref.index
   pos = endpoints(obs, clocks[0], common)
@@ -623,7 +634,7 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
     raise ValueError('Primary controller changed during extension')
   scored.reference_peak = ref.peak
   scored[i] = measures[j]
-  observed = [recorded(c, s) for c, s in zip(clocks, options, strict=True)]
+  observed = [recorded(c, s, compare_forecast='forecast_return' in source) for c, s in zip(clocks, options, strict=True)]
   events = list(episodes(obs, labels.error, clocks[0].plans, None, policies=()))
   selection = np.zeros(len(pos), bool)
   for item in events:
@@ -666,6 +677,11 @@ def compare(clocks, options, obs, labels, ref, dest, source, *, stress=False, st
     'fixed': diagnostics(scored),
     'unavailable_10s': int(((selected < 1000) & (measures.proposals > 0).any(axis=(1, 2))).sum()),
   }
+  if history:
+    report['anchor_history'] = {
+      'scope': 'Additional control-clock veto from the initial observation, with candidate feedback thereafter.',
+      'anchors_at_start': {name: int(np.isfinite(s.anchors[index]).sum()) for name, s in zip(CLOCKS, options, strict=True)},
+    }
   dest.mkdir(parents=True, exist_ok=False)
   write_table(dest / 'summary.csv', summary)
   write_table(dest / 'episodes.csv', events)

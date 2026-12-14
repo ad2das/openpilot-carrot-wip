@@ -56,6 +56,7 @@ class Agenda(NamedTuple):
   allowed: np.ndarray
   urgent: np.ndarray
   credit: np.ndarray  # Extra distance in metres, one entry per camera frame.
+  anchors: np.ndarray  # Optional control-clock history. A trial reads only the entry at its start.
 
 
 @njit
@@ -100,7 +101,7 @@ def past_mean(ns, error):
   return np.where(valid, mean, np.nan)
 
 
-def agenda(clock, ahead, design=BOTH, urgent=None, *, credit=None):
+def agenda(clock, ahead, design=BOTH, urgent=None, *, credit=None, anchor_history=False):
   """Precompute conditions that depend only on this or earlier observations.
 
   A later score or a simulation of the comparison arm must never be used
@@ -183,7 +184,7 @@ def agenda(clock, ahead, design=BOTH, urgent=None, *, credit=None):
     j = np.maximum(0, i - lag)
     ok &= good[j] & (f.zone[j] == f.zone[i]) & (f.error[j] * f.error[i] > 0)
     ok &= abs(f.road[j] - t.roll) <= design.reserve
-  return Agenda(design, ok, urgent, credit)
+  return Agenda(design, ok, urgent, credit, recorded_anchors(clock) if anchor_history else np.empty(0))
 
 
 @njit
@@ -357,6 +358,31 @@ def static_anchor(anchor, fresh, previous, current, delivered, factor, bank, off
   if abs(load) > HEAVY and effort * load < 0.0 and abs(effort) <= 0.28:
     return anchor
   return np.nan
+
+
+@njit
+def recorded_anchors(clock):
+  """Possible stationary positions after each observation of the unmodified drive.
+
+  Each entry uses the current measurement and the output seen at the preceding
+  control event. An interrupted history must start with a fresh observation.
+  """
+  ticks, outputs, plans = clock
+  result = np.full(len(ticks), np.nan)
+  fresh = True
+  have_previous = False
+  for i in range(len(ticks)):
+    tick = ticks[i]
+    if not tick.ok or not (0 <= tick.frame < len(plans) and 0 <= tick.output < len(outputs)):
+      fresh = True
+      have_previous = False
+      continue
+    if have_previous:
+      old = ticks[i - 1]
+      result[i] = static_anchor(result[i - 1], fresh, old.actual, tick.actual, outputs[old.output].torque, old.factor, old.roll, old.offset)
+      fresh = False
+    have_previous = True
+  return result
 
 
 @njit
