@@ -1,0 +1,53 @@
+"""Run PC-only paired lane-return experiments. Never connects to a vehicle."""
+
+import argparse
+from pathlib import Path
+
+
+def main(argv=None):
+  parser = argparse.ArgumentParser(description=__doc__)
+  commands = parser.add_subparsers(dest='command', required=True)
+  replay = commands.add_parser('replay', help='read an existing Palisade rlog and test local changes in pose')
+  replay.add_argument('root', type=Path, help='directory containing ROUTE--segment folders')
+  replay.add_argument('route', help='route number or complete prefix')
+  replay.add_argument('--last', type=int, help='last segment to read, inclusive')
+  replay.add_argument('--stress', action='store_true', help='also vary steering response and add common recorded measurement disturbances')
+  simulate = commands.add_parser('simulate', help='exercise both controllers in generated closed-loop scenarios')
+  simulate.add_argument('--mixed', action='store_true', help='also run the seeded combinations of load, delay, sensor error and intervention')
+  for command in (replay, simulate):
+    command.add_argument('--out', type=Path, required=True, help='a new local output directory')
+  args = parser.parse_args(argv)
+  if args.out.exists():
+    parser.error('Choose a new output directory')
+  try:
+    if args.command == 'simulate':
+      from openpilot.tools.lane_center.experiment.scenarios import evaluate
+
+      report = evaluate(args.out, args.mixed)
+      print('Generated scenarios only. See scenarios.csv for paired outcomes.')
+      print('Pairs', report['pairs'])
+    else:
+      from openpilot.tools.lane_center.experiment.preview_eval import analyze
+      from openpilot.tools.lane_center.experiment.samples import read_route
+
+      samples = read_route(args.root, args.route, args.last)
+      print(f'Read {len(samples.recording.segments)} segments. Checking the reference.', flush=True)
+      report = analyze(samples, args.out, stress=args.stress)
+      print(report['scope'])
+      print('Eligible starts before scoring', report['common'])
+      for name in ('extra_clip', 'freeze', 'saturation', 'critical', 'negative'):
+        print('All start phases', name, report['dense'][name])
+      if args.stress:
+        for name, check in report['stress'].items():
+          varied = check['varied']
+          print(name, 'starts with additional clips or freezes during 2 s', varied['extra_clip'], varied['freeze'])
+          if 'followup' in check:
+            tail = check['followup']['varied']
+            print(name, 'with a different delivered output at 9-10 s', tail['output_final'], 'of', tail['complete_active'])
+  except (ValueError, OSError) as error:
+    parser.error(str(error))
+  print(args.out / 'audit.json')
+
+
+if __name__ == '__main__':
+  main()

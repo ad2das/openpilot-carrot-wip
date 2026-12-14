@@ -11,8 +11,9 @@ from typing import NamedTuple
 
 import numpy as np
 
+from openpilot.tools.lane_center.experiment import preview
 from openpilot.tools.lane_center.experiment.dynamics import applied, desired, njit, path_acceleration, rack, torque
-from openpilot.tools.lane_center.experiment.policy import HERMITE, RESERVE, SMOOTH, TRACK, State, advance
+from openpilot.tools.lane_center.experiment.policy import HERMITE, RESERVE, SMOOTH, STOCK, TRACK, State, advance
 from openpilot.tools.lane_center.records import MS
 
 STEP = 10 * MS
@@ -24,6 +25,18 @@ class Condition(NamedTuple):
 
 
 CONDITIONS = (Condition(1.0, False), Condition(1.0, True), Condition(0.65, False), Condition(0.65, True))
+
+
+class Plant(NamedTuple):
+  """Test assumptions shared by the two simulated vehicles, hidden from the controller."""
+
+  gain: float = 1.0
+  lag: float = 1.0
+  measured_noise: bool = False
+  fixed_observer: bool = False
+
+
+DEFAULT_PLANT = Plant()
 
 
 class Trial(NamedTuple):
@@ -50,6 +63,21 @@ class Trial(NamedTuple):
 
 @njit
 def trial(timeline, start, steps, condition, policy, log_target=False, conditioned=False, intervention_steps=-1):
+  return _simulate(timeline, start, steps, condition, policy, log_target, conditioned, intervention_steps, None, DEFAULT_PLANT)[0]
+
+
+@njit
+def preview_trial(timeline, start, steps, condition, schedule, intervention_steps=-1, plant=DEFAULT_PLANT):
+  """The standard paired plant with the preview controller in the second arm."""
+  if len(schedule.allowed) != len(timeline.ticks) or len(schedule.urgent) != len(timeline.plans):
+    raise ValueError('Mismatched control timeline')
+  if not (0.8 <= plant.gain <= 1.2 and 0.5 <= plant.lag <= 1.5):
+    raise ValueError('Invalid response assumptions')
+  return _simulate(timeline, start, steps, condition, STOCK, False, False, intervention_steps, schedule, plant)
+
+
+@njit
+def _simulate(timeline, start, steps, condition, policy, log_target, conditioned, intervention_steps, schedule, plant):
   """Interleave events. log_target and conditioned are stock diagnostics only.
 
   A finite intervention_steps removes only the proposed input after a pulse.
@@ -93,11 +121,20 @@ def trial(timeline, start, steps, condition, policy, log_target=False, condition
   accumulator = np.full(2, ticks[start - 1].integral)
   freeze = np.full(2, ticks[start].limited)
   state = State(0, 0, 0, 0.0)
+  evidence = None
+  if schedule is not None:
+    evidence = preview.trace(n, k1 - k0, published[k0].torque)
+    estimate, slope = 0.0, 0.0
+    dynamics = preview.observer()
+    nominal = ticks[start - 1].desired
+    held = ticks[start].limited
+    movement = preview.Memory(0.0, 0.0)
   change = 0.0
   quiet_from = t0
   last = -1
   g, j, k = 0, start, k0 + 1
   actual[0, :] = accel
+  recorded_wheel, recorded_rate = ticks[start].actual, 0.0
   while g < steps or j < stop or k < k1:
     nxt_ctrl = ticks[j].time if j < stop else end + STEP
     nxt_out = published[k].ns if k < k1 else end + STEP
@@ -118,17 +155,38 @@ def trial(timeline, start, steps, condition, policy, log_target=False, condition
           u, clip = applied(requests[src - start, arm], prev, driver)
           outputs[k - k0, arm] = u / 409
           clipped[k - k0, arm] = clip
+      if schedule is not None:
+        sent = requests[src - start, 1] if src >= start else 0.0
+        preview.receive(evidence, k - k0, src - start, item.driver, outputs[k - k0, 1], outputs[k - k0 - 1, 1], sent)
       k += 1
     elif g < steps and nxt_grid <= nxt_ctrl:
       g += 1
       tick = ticks[j - 1]
+      factor = tick.factor * plant.gain
+      # A third, independent copy follows only past recorded deliveries.
+      # Add the same measurement disturbance to both feedback signals.
+      # Never use it as physical motion or a label in the pose comparison.
+      if plant.measured_noise:
+        recorded_wheel, recorded_rate = rack(
+          recorded_wheel, recorded_rate, published[k - 1].torque, tick.roll, factor, tick.offset, condition.friction_ratio, plant.lag
+        )
       for arm in range(2):
-        accel[arm], velocity[arm] = rack(accel[arm], velocity[arm], outputs[k - k0 - 1, arm], tick.roll, tick.factor, tick.offset, condition.friction_ratio)
-        actual[g, arm] = accel[arm]
+        accel[arm], velocity[arm] = rack(
+          accel[arm], velocity[arm], outputs[k - k0 - 1, arm], tick.roll, factor, tick.offset, condition.friction_ratio, plant.lag
+        )
+        actual[g, arm] = tick.actual + (accel[arm] - recorded_wheel) if plant.measured_noise else accel[arm]
         # Absolute residual against IMU is only a fidelity diagnostic.
         diff = path_acceleration(accel[arm]) - tick.imu
         rate[g, arm] = rate[g - 1, arm] + 0.01 * diff / tick.speed
         dy[g, arm] = dy[g - 1, arm] + 0.01 * tick.speed * rate[g, arm]
+      if schedule is not None:
+        # The standalone output stream is observable at publication. The
+        # primary control loop continues to use its own recorded input IDs.
+        observed = k - k0 - 1
+        diff = outputs[observed, 1] - evidence.normal[observed]
+        dynamics = preview.measure(dynamics, schedule.design, actual[g - 1, 1], actual[g, 1], outputs[observed, 1], tick.factor, tick.roll, tick.offset)
+        response = preview.NOMINAL if plant.fixed_observer else dynamics.response
+        estimate, slope = preview.observe_change(estimate, slope, diff, tick.factor, response)
       # Feed the displacement of the candidate relative to the unchanged
       # trajectory back into its camera observation. No IMU label enters.
       change_a = path_acceleration(accel[1]) - path_acceleration(accel[0])
@@ -145,7 +203,20 @@ def trial(timeline, start, steps, condition, policy, log_target=False, condition
       busy = policy.parts in (RESERVE, TRACK, HERMITE, SMOOTH) and tick.time - quiet_from < 200 * MS
       disabled = disabled or (busy and not policy.continuous)
       blocked[row] = disabled or tick.waiting or busy
-      if disabled:
+      measured = tick.actual + (accel[1] - recorded_wheel) if plant.measured_noise else accel[1]
+      if schedule is not None:
+        frame = plans[tick.frame]
+        snap = max(0, (frame.ns - t0) // STEP)
+        if snap > g or frame.ns > tick.time:
+          raise ValueError('Camera sample after decision')
+        # The additional policy sees one camera error and velocity. Neither
+        # the reference branch nor an inertial-position label is passed in.
+        error, speed, returning = preview.observation(plans, tick.frame, t0, lateral, STEP)
+        urgent = schedule.urgent[tick.frame]
+        permitted = dynamics.settled >= schedule.design.settle_ticks and schedule.allowed[j] and not disabled and returning and not urgent
+        movement, blocked[row] = preview.propose(schedule.design, movement, tick, frame, tick.frame != last, permitted, error, speed, measured, sensed)
+        change = movement.amount / (tick.speed * tick.speed)
+      elif disabled:
         state = State(0, 0, 0, 0.0)
         change = 0.0
       elif tick.waiting:
@@ -183,14 +254,26 @@ def trial(timeline, start, steps, condition, policy, log_target=False, condition
           state = State(0, 0, 0, 0.0)
       delta[row] = change
       for arm in range(2):
-        applied_delta = change if arm == 1 else 0.0
-        curvature, capped = desired(tick, prior_k[arm], applied_delta)
-        if log_target:
-          curvature = tick.desired
+        if arm == 1 and schedule is not None:
+          evidence.estimated[row] = estimate
+          evidence.held[row] = held and not freeze[1]
+          nominal, curvature, capped, evidence.neutral[row], acc = preview.resolve(
+            tick, prior_k[1], nominal, measured, accumulator[1], freeze[1], held, estimate
+          )
+          base_sensed = published[tick.output].torque if used < 0 else evidence.normal[used]
+          first = max(0, published[tick.output].request + 1 - start)
+          req, held = preview.issue(tick, row, first, requests[:, 1], sensed, base_sensed, evidence, change, urgent, schedule.design, frame.zone)
+        else:
+          applied_delta = change if arm == 1 else 0.0
+          curvature, capped = desired(tick, prior_k[arm], applied_delta)
+          if log_target:
+            curvature = tick.desired
+          feedback = tick.actual if conditioned else accel[arm]
+          if plant.measured_noise:
+            feedback = tick.actual + (accel[arm] - recorded_wheel)
+          req, acc = torque(tick, curvature, feedback, accumulator[arm], freeze[arm])
         prior_k[arm] = target[row, arm] = curvature
         limited[row, arm] = capped
-        feedback = tick.actual if conditioned else accel[arm]
-        req, acc = torque(tick, curvature, feedback, accumulator[arm], freeze[arm])
         requests[row, arm] = req
         accumulator[arm] = integral[row, arm] = acc
         last_output = published[tick.output].torque if used < 0 else outputs[used, arm]
@@ -199,4 +282,4 @@ def trial(timeline, start, steps, condition, policy, log_target=False, condition
           if freeze[arm] or capped or (row and abs(req - requests[row - 1, 1]) * 409 > 2):
             quiet_from = tick.time
       j += 1
-  return Trial(dy, lateral, heading, actual, delta, target, requests, integral, limited, freeze_next, blocked, withheld, outputs, clipped, k0)
+  return Trial(dy, lateral, heading, actual, delta, target, requests, integral, limited, freeze_next, blocked, withheld, outputs, clipped, k0), evidence

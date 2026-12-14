@@ -59,7 +59,7 @@ def applied(request, previous, driver):
 
 
 @njit
-def rack(actual, rate, output, roll, factor, offset, ratio):
+def rack(actual, rate, output, roll, factor, offset, ratio, lag=1.0):
   """Frozen development model. The unloading friction ratio is a sensitivity."""
   acceleration = actual - roll
   net = -output - (acceleration - offset) / factor
@@ -69,8 +69,8 @@ def rack(actual, rate, output, roll, factor, offset, ratio):
   kinetic = mu * ratio
   friction = kinetic + (mu - kinetic) * math.exp(-((abs(rate) / 0.30) ** 2))
   drive = net - math.copysign(friction, rate if abs(rate) >= 0.04 else net)
-  target = drive * factor / 0.18
-  nxt = rate + 0.01 / (0.035 + 0.01) * (target - rate)
+  target = drive * factor / (0.18 * lag)
+  nxt = rate + 0.01 / (0.035 * lag + 0.01) * (target - rate)
   if rate * nxt < 0.0 and abs(net) <= mu:
     nxt = 0.0
   return acceleration + 0.01 * nxt + roll, nxt
