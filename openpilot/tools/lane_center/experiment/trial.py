@@ -1,0 +1,202 @@
+"""Short paired trials on native plan, control and applied-output clocks.
+
+Only the plant has a fixed 10 ms grid. Each arm starts with the same recorded
+motion, integral, preceding output and controller state. The measured lateral
+position is never integrated into either torque loop. It enters the extra
+controller once per received plan. The paired change in pose feeds back into
+that observation at its camera time. The vision model itself is not re-run.
+"""
+
+from typing import NamedTuple
+
+import numpy as np
+
+from openpilot.tools.lane_center.experiment.dynamics import applied, desired, njit, path_acceleration, rack, torque
+from openpilot.tools.lane_center.experiment.policy import HERMITE, RESERVE, SMOOTH, TRACK, State, advance
+from openpilot.tools.lane_center.records import MS
+
+STEP = 10 * MS
+
+
+class Condition(NamedTuple):
+  friction_ratio: float
+  zero_driver: bool
+
+
+CONDITIONS = (Condition(1.0, False), Condition(1.0, True), Condition(0.65, False), Condition(0.65, True))
+
+
+class Trial(NamedTuple):
+  # Per 10 ms plant step. The two columns are current behaviour and candidate.
+  offset: np.ndarray
+  # Differential pose, independent of the IMU diagnostic reference.
+  lateral: np.ndarray
+  heading: np.ndarray
+  actual: np.ndarray
+  # Per control event.
+  delta: np.ndarray
+  target: np.ndarray
+  requests: np.ndarray
+  integral: np.ndarray
+  limited: np.ndarray
+  freeze_next: np.ndarray
+  blocked: np.ndarray
+  withheld: np.ndarray
+  # Per native output publication, including common seed.
+  outputs: np.ndarray
+  clipped: np.ndarray
+  first_output: int
+
+
+@njit
+def trial(timeline, start, steps, condition, policy, log_target=False, conditioned=False, intervention_steps=-1):
+  """Interleave events. log_target and conditioned are stock diagnostics only.
+
+  A finite intervention_steps removes only the proposed input after a pulse.
+  It keeps the two motion, controller and limit histories alive to audit tails.
+  """
+  ticks, published, plans = timeline
+  if start < 1 or start >= len(ticks) or steps < 1 or (policy.parts and (conditioned or log_target)):
+    raise ValueError('Invalid initial state or diagnostic mode')
+  t0 = ticks[start].time
+  end = t0 + steps * STEP
+  # Bound each search to this short interval. np.searchsorted on the
+  # strided record fields can copy an entire drive for every trial.
+  stop = start
+  while stop < len(ticks) and ticks[stop].time < end:
+    stop += 1
+  k0 = ticks[start].output
+  if not ticks[start - 1].ok or not ticks[start].ok or k0 < 0 or k0 >= len(published) or published[k0].ns > t0:
+    raise ValueError('Invalid fork')
+  while k0 + 1 < len(published) and published[k0 + 1].ns <= t0:
+    k0 += 1
+  k1 = k0 + 1
+  while k1 < len(published) and published[k1].ns < end:
+    k1 += 1
+  if k1 >= len(published) or stop >= len(ticks) or stop <= start or k1 <= k0 + 1 or not published[k0].ok:
+    raise ValueError('Truncated interval')
+  n = stop - start
+  dy, rate, actual = np.zeros((3, steps + 1, 2))
+  lateral, heading = np.zeros((2, steps + 1))
+  delta = np.zeros(n)
+  blocked = np.zeros(n, dtype=np.bool_)
+  withheld = np.zeros(n, dtype=np.bool_)
+  target, requests, integral = np.empty((3, n, 2))
+  limited = np.zeros((n, 2), dtype=np.bool_)
+  freeze_next = np.zeros((n, 2), dtype=np.bool_)
+  outputs = np.empty((k1 - k0, 2))
+  clipped = np.zeros((k1 - k0, 2), dtype=np.bool_)
+  outputs[0, :] = published[k0].torque
+  accel = np.full(2, ticks[start].actual)
+  velocity = np.zeros(2)
+  prior_k = np.full(2, ticks[start - 1].desired)
+  accumulator = np.full(2, ticks[start - 1].integral)
+  freeze = np.full(2, ticks[start].limited)
+  state = State(0, 0, 0, 0.0)
+  change = 0.0
+  quiet_from = t0
+  last = -1
+  g, j, k = 0, start, k0 + 1
+  actual[0, :] = accel
+  while g < steps or j < stop or k < k1:
+    nxt_ctrl = ticks[j].time if j < stop else end + STEP
+    nxt_out = published[k].ns if k < k1 else end + STEP
+    nxt_grid = t0 + (g + 1) * STEP if g < steps else end + STEP
+
+    if k < k1 and nxt_out <= min(nxt_grid, nxt_ctrl):
+      item = published[k]
+      src = item.request
+      if not item.ok or src < 0 or src >= j:
+        raise ValueError('Invalid or noncausal applied request')
+      for arm in range(2):
+        if src < start:
+          # Request already in flight at the fork. Preserve the original output.
+          outputs[k - k0, arm] = item.torque
+        else:
+          driver = 0.0 if condition.zero_driver else item.driver
+          prev = round(outputs[k - 1 - k0, arm] * 409)
+          u, clip = applied(requests[src - start, arm], prev, driver)
+          outputs[k - k0, arm] = u / 409
+          clipped[k - k0, arm] = clip
+      k += 1
+    elif g < steps and nxt_grid <= nxt_ctrl:
+      g += 1
+      tick = ticks[j - 1]
+      for arm in range(2):
+        accel[arm], velocity[arm] = rack(accel[arm], velocity[arm], outputs[k - k0 - 1, arm], tick.roll, tick.factor, tick.offset, condition.friction_ratio)
+        actual[g, arm] = accel[arm]
+        # Absolute residual against IMU is only a fidelity diagnostic.
+        diff = path_acceleration(accel[arm]) - tick.imu
+        rate[g, arm] = rate[g - 1, arm] + 0.01 * diff / tick.speed
+        dy[g, arm] = dy[g - 1, arm] + 0.01 * tick.speed * rate[g, arm]
+      # Feed the displacement of the candidate relative to the unchanged
+      # trajectory back into its camera observation. No IMU label enters.
+      change_a = path_acceleration(accel[1]) - path_acceleration(accel[0])
+      heading[g] = heading[g - 1] + 0.01 * change_a / tick.speed
+      lateral[g] = lateral[g - 1] + 0.01 * tick.speed * heading[g]
+    else:
+      tick = ticks[j]
+      row = j - start
+      if not tick.ok or tick.output < 0 or tick.output >= k or tick.frame < 0 or tick.frame >= len(plans):
+        raise ValueError('Unknown controller inputs at this time')
+      used = tick.output - k0
+      sensed = published[tick.output].torque if used < 0 else outputs[used, 1]
+      disabled = tick.inhibit or abs(sensed) >= 0.8 or (intervention_steps >= 0 and g >= intervention_steps)
+      busy = policy.parts in (RESERVE, TRACK, HERMITE, SMOOTH) and tick.time - quiet_from < 200 * MS
+      disabled = disabled or (busy and not policy.continuous)
+      blocked[row] = disabled or tick.waiting or busy
+      if disabled:
+        state = State(0, 0, 0, 0.0)
+        change = 0.0
+      elif tick.waiting:
+        # The latest model has arrived but its plan has not. Veto the
+        # proposal. Only the previous plan's observation streak survives.
+        change = 0.0
+        state = State(state.last_ns, state.side, state.since, 0.0)
+      elif tick.frame != last:
+        frame = plans[tick.frame]
+        # Frames before the fork have unperturbed geometry.
+        snap = max(0, (frame.ns - t0) // STEP)
+        if snap > g or frame.ns > tick.time:
+          raise ValueError('Camera sample after decision')
+        wheel_change = actual[snap, 1] - actual[snap, 0]
+        state = advance(policy, state, frame, lateral[snap], frame.speed * heading[snap], sensed, wheel_change)
+        change = state.value / (frame.speed * frame.speed) if state.value else 0.0
+      if busy and policy.continuous:
+        state = State(state.last_ns, state.side, state.since, 0.0)
+        change = 0.0
+      last = tick.frame
+      if change != 0.0 and policy.check_request:
+        # A proposed change must fit the existing envelope both from the
+        # output we have observed and from the request still in flight.
+        # Only candidate-side state known at this tick is used. If it
+        # cannot fit, withdraw the proposal and recompute normally below.
+        goal, cap = desired(tick, prior_k[1], change)
+        req, _ = torque(tick, goal, accel[1], accumulator[1], freeze[1])
+        previous = requests[row - 1, 1] if row else sensed
+        driver = 0.0 if condition.zero_driver else tick.driver
+        _, measured_limit = applied(req, round(sensed * 409), driver)
+        _, pending_limit = applied(req, round(previous * 409), driver)
+        if cap or measured_limit or pending_limit or abs(req - sensed) > 0.01:
+          withheld[row] = True
+          change = 0.0
+          state = State(0, 0, 0, 0.0)
+      delta[row] = change
+      for arm in range(2):
+        applied_delta = change if arm == 1 else 0.0
+        curvature, capped = desired(tick, prior_k[arm], applied_delta)
+        if log_target:
+          curvature = tick.desired
+        prior_k[arm] = target[row, arm] = curvature
+        limited[row, arm] = capped
+        feedback = tick.actual if conditioned else accel[arm]
+        req, acc = torque(tick, curvature, feedback, accumulator[arm], freeze[arm])
+        requests[row, arm] = req
+        accumulator[arm] = integral[row, arm] = acc
+        last_output = published[tick.output].torque if used < 0 else outputs[used, arm]
+        freeze[arm] = freeze_next[row, arm] = abs(req - last_output) > 0.01
+        if arm == 1 and policy.parts in (RESERVE, TRACK, HERMITE, SMOOTH):
+          if freeze[arm] or capped or (row and abs(req - requests[row - 1, 1]) * 409 > 2):
+            quiet_from = tick.time
+      j += 1
+  return Trial(dy, lateral, heading, actual, delta, target, requests, integral, limited, freeze_next, blocked, withheld, outputs, clipped, k0)
