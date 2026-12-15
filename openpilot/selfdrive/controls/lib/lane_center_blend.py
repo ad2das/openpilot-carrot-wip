@@ -37,6 +37,7 @@ JUMP_HOLD_S = 2.0
 # 0.35 m is the binding calibration limit, so |r_dev| above 0.35 m alone trips.
 AVOID_R_MAX = 0.52       # max |model path - lane centre| within 3 s, m
 AVOID_DEV_MAX = 0.35     # |(path - centre at 3 s) - its learned baseline|, m
+AVOID_DEV_CURVE_MAX = 0.28  # r_dev limit at the 2 s curve horizon, m
 T_BASE = 10.0            # baseline tracking time constant while not avoiding, s
 T_BASE_HOLD = 60.0       # baseline tracking time constant while avoiding, s
 AVOID_RATE_MAX = 0.237   # |d/dt (path - centre) at 1.5 s, m/s
@@ -49,6 +50,12 @@ STEER_BLOCK_HOLD_S = 1.0 # once blocked, keep blocking this long after release
 FIT_HORIZON_S = 2.0
 FIT_MIN_M = 20.0
 R_HORIZON_S = 3.0
+# In curves the 3 s horizon (~75-110 m) squares a small path-vs-lane curvature mismatch into a false 0.4-0.6 m
+# deviation, so AVOID blocked LCB in most 1-2 m/s^2 curves (2026-12-15 SD1 R5/R6). From |kappa_road| v^2 0.7 to
+# 1.0 m/s^2 the avoid horizon and dev limit ramp to 2 s / 0.28 m with their own baseline; below 0.7 nothing changes.
+R_HORIZON_CURVE_S = 2.0
+AVOID_CURVE_AY_LO = 0.7
+AVOID_CURVE_AY_HI = 1.0
 R_RATE_T = 1.5
 W_UP = 1.0               # output weight ramp, 1/s
 W_DOWN = 2.0
@@ -186,7 +193,10 @@ class LaneCenterBlend:
     self.r_prev = None
     self.r_rate = 0.0
     self.r_base = np.zeros_like(KNOTS)
+    self.r_base_curve = np.zeros_like(KNOTS)
     self.r_far = 0.0
+    self.r_far_3 = 0.0
+    self.r_far_2 = 0.0
     self.r_dev = 0.0
     self.lane_change_t = 0.0
     self.jump_t = 0.0
@@ -213,6 +223,7 @@ class LaneCenterBlend:
     self.recenter_checks = REC_DISABLED
     self.table = np.zeros_like(KNOTS)
     self.r_base = np.zeros_like(KNOTS)
+    self.r_base_curve = np.zeros_like(KNOTS)
     self.e_prev = None
     self.r_prev = None
     self.r_rate = 0.0
@@ -337,18 +348,26 @@ class LaneCenterBlend:
       width = float(rll_y[0] - lll_y[0])
       fit = ll_x <= max(FIT_HORIZON_S * v_ego, FIT_MIN_M)
       self.kappa_road = float(2.0 * np.polyfit(ll_x[fit], centre[fit], 2)[0]) if np.count_nonzero(fit) >= 3 else 0.0
-      near = path_t <= R_HORIZON_S
+      c_blend = float(np.interp(abs(self.kappa_road) * v_ego ** 2, [AVOID_CURVE_AY_LO, AVOID_CURVE_AY_HI], [0.0, 1.0]))
+      r_h = R_HORIZON_S + c_blend * (R_HORIZON_CURVE_S - R_HORIZON_S)
+      dev_max = AVOID_DEV_MAX + c_blend * (AVOID_DEV_CURVE_MAX - AVOID_DEV_MAX)
+      near = path_t <= r_h
       r = path_y[near] - np.interp(path_x[near], ll_x, centre)
       r_mid = float(np.interp(R_RATE_T, path_t, path_y) - np.interp(np.interp(R_RATE_T, path_t, path_x), ll_x, centre))
       if self.r_prev is not None:
         alpha = DT_MDL / (AVOID_RATE_TAU + DT_MDL)
         self.r_rate += alpha * ((r_mid - self.r_prev) / DT_MDL - self.r_rate)
       self.r_prev = r_mid
-      self.r_far = float(np.interp(R_HORIZON_S, path_t, path_y) - np.interp(np.interp(R_HORIZON_S, path_t, path_x), ll_x, centre))
-      self.r_dev = self.r_far - float(knot_weights(self.kappa_road) @ self.r_base)
+      self.r_far_3 = float(np.interp(R_HORIZON_S, path_t, path_y) - np.interp(np.interp(R_HORIZON_S, path_t, path_x), ll_x, centre))
+      self.r_far_2 = float(np.interp(R_HORIZON_CURVE_S, path_t, path_y) - np.interp(np.interp(R_HORIZON_CURVE_S, path_t, path_x), ll_x, centre))
+      h_now = knot_weights(self.kappa_road)
+      r_dev_3 = self.r_far_3 - float(h_now @ self.r_base)
+      r_dev_2 = self.r_far_2 - float(h_now @ self.r_base_curve)
+      self.r_far = self.r_far_3 + c_blend * (self.r_far_2 - self.r_far_3)
+      self.r_dev = r_dev_3 + c_blend * (r_dev_2 - r_dev_3)
       self.recenter_width_delta = recenter_width_delta(ll_x, lll_y, rll_y, v_ego)
       avoid_now = (float(np.max(np.abs(r))) > AVOID_R_MAX or abs(self.r_rate) > AVOID_RATE_MAX or
-                   abs(self.r_dev) > AVOID_DEV_MAX)
+                   abs(self.r_dev) > dev_max)
       if self.e_prev is not None and abs(self.e - self.e_prev) > JUMP_M:
         self.jump_t = JUMP_HOLD_S
       self.e_prev = self.e
@@ -405,7 +424,8 @@ class LaneCenterBlend:
 
     if (gates & ~GATE_AVOID) == 0 and bool(lat_active) and not steering_pressed:
       t_base = T_BASE_HOLD if avoid_now else T_BASE
-      self.r_base = self.r_base + h * (self.r_far - float(h @ self.r_base)) * DT_MDL / t_base
+      self.r_base = self.r_base + h * (self.r_far_3 - float(h @ self.r_base)) * DT_MDL / t_base
+      self.r_base_curve = self.r_base_curve + h * (self.r_far_2 - float(h @ self.r_base_curve)) * DT_MDL / t_base
 
     raw_offset = float(h @ self.table)
     # Never let a learned or persisted offset push the car further toward a lane edge it is

@@ -10,10 +10,11 @@ import numpy as np
 import pytest
 
 from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib import lane_center_blend as lcb_module
 from openpilot.selfdrive.controls.lib.lane_center_blend import (
-  GATE_AVOID, GATE_CURVE, GATE_E_LARGE, GATE_INVALID, GATE_JUMP, GATE_LANE_CHANGE,
-  GATE_LANE_MODE, GATE_OFF, GATE_PROB, GATE_SPEED, GATE_STEER, GATE_WIDTH,
-  LaneCenterBlend, OFFSET_MAX, WRONG_WAY_E_HI, WRONG_WAY_E_LO, dump_table, load_table,
+  GATE_AVOID, GATE_CURVE, GATE_E_LARGE, GATE_INVALID, GATE_JUMP, GATE_LANE_CHANGE, GATE_LANE_MODE,
+  GATE_OFF, GATE_PROB, GATE_SPEED, GATE_STEER, GATE_WIDTH, LaneCenterBlend, OFFSET_MAX, WRONG_WAY_E_HI,
+  WRONG_WAY_E_LO, dump_table, load_table,
 )
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
@@ -461,3 +462,73 @@ def test_wrong_way_offset_tapers_to_zero_on_both_sides(table_val, kr):
   off_help, k_help = eval_at(+sign * (WRONG_WAY_E_HI + 0.05))
   assert off_help == pytest.approx(table_val, abs=1e-9)
   assert k_help * sign > 0.0
+
+
+def _open_curve_updates(blend, updates=200):
+  kr = 1.5 / V ** 2
+  x, centre = _lanes(0.0, 0.0, kr)
+  path_y = centre + 0.5 * (-1.6e-4) * x ** 2
+  gates = []
+  for _ in range(updates):
+    blend.update(True, False, V, 0.9, 0.9, x, centre - HALF_WIDTH, centre + HALF_WIDTH, T, x, path_y, False, False)
+    gates.append(blend.gates)
+  return gates
+
+
+def test_gentle_curve_bit_identical_to_neutral_horizon(monkeypatch):
+  def kr_fn(t):
+    return (0.69 / V ** 2) * np.sin(2 * np.pi * t / 40.0)
+  kw = {"b0": 0.2, "b1": 30.0, "kr_fn": kr_fn, "bump_fn": _fast_jump(+1)}
+  sim_real = _Sim(**kw)
+  gates_real = []
+  for _ in range(int(round(300.0 / DT))):
+    sim_real.step()
+    gates_real.append(sim_real.blend.gates)
+
+  monkeypatch.setattr(lcb_module, "R_HORIZON_CURVE_S", lcb_module.R_HORIZON_S)
+  monkeypatch.setattr(lcb_module, "AVOID_DEV_CURVE_MAX", lcb_module.AVOID_DEV_MAX)
+  sim_neutral = _Sim(**kw)
+  gates_neutral = []
+  for _ in range(int(round(300.0 / DT))):
+    sim_neutral.step()
+    gates_neutral.append(sim_neutral.blend.gates)
+
+  assert sim_real.p_hist == sim_neutral.p_hist
+  assert sim_real.offset_hist == sim_neutral.offset_hist
+  assert gates_real == gates_neutral
+  assert sim_real.avoid_frames == sim_neutral.avoid_frames
+  assert len(sim_real.avoid_frames) > 0
+
+
+def test_curve_far_field_mismatch_does_not_trip_avoid(monkeypatch):
+  real = LaneCenterBlend()
+  gates_real = _open_curve_updates(real)
+  assert all((g & GATE_AVOID) == 0 for g in gates_real[20:])
+  assert real.w >= 0.99
+
+  monkeypatch.setattr(lcb_module, "R_HORIZON_CURVE_S", lcb_module.R_HORIZON_S)
+  monkeypatch.setattr(lcb_module, "AVOID_DEV_CURVE_MAX", lcb_module.AVOID_DEV_MAX)
+  neutral = LaneCenterBlend()
+  gates_neutral = _open_curve_updates(neutral)
+  assert all((g & GATE_AVOID) != 0 for g in gates_neutral[20:])
+  assert neutral.w == 0.0
+
+
+@pytest.mark.parametrize("sign", [+1, -1])
+def test_curve_fast_path_jump_still_trips_avoid(sign):
+  def kr_fn(t):
+    return 1.5 / V ** 2
+  base = _Sim(kr_fn=kr_fn)
+  base.run(60.0)
+  sim = _Sim(blend=copy.deepcopy(base.blend), kr_fn=kr_fn, bump_fn=_fast_jump(sign))
+  sim.p, sim.psi = base.p, base.psi
+  sim.run(8.0)
+  assert len(sim.avoid_frames) >= 5
+
+
+def test_reset_clears_curve_baseline():
+  blend = LaneCenterBlend()
+  _open_curve_updates(blend)
+  assert np.any(blend.r_base_curve != 0.0)
+  blend.reset()
+  assert np.all(blend.r_base_curve == 0.0)
