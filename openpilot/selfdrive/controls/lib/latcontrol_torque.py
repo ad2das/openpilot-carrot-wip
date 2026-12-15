@@ -31,6 +31,7 @@ LOW_SPEED_Y = [15, 13, 10, 5]
 LOW_SPEED_Y_NN = [12, 3, 1, 0]
 
 LAT_PLAN_MIN_IDX = 5
+LAT_ACCEL_OFFSET_MAX = 0.40  # m/s^2, sanity bound on torqued's learned latAccelOffset (~2.3 deg roll)
 
 def get_predicted_lateral_jerk(lat_accels, t_diffs):
   # compute finite difference between subsequent model_data.acceleration.y values
@@ -282,7 +283,13 @@ class LatControlTorque(LatControl):
         nn_log = nn_input + nnff_setpoint_input + nnff_measurement_input
 
       else:
-        gravity_adjusted_lateral_accel = desired_lateral_accel - roll_compensation
+        # latAccelOffset corrects roll compensation bias from device roll misalignment relative to car roll
+        # (upstream v0.10.1 parity); bounded because torqued does not clip it.
+        lat_accel_offset = float(self.torque_params.latAccelOffset)
+        if not math.isfinite(lat_accel_offset):
+          lat_accel_offset = 0.0
+        lat_accel_offset = float(np.clip(lat_accel_offset, -LAT_ACCEL_OFFSET_MAX, LAT_ACCEL_OFFSET_MAX))
+        gravity_adjusted_lateral_accel = desired_lateral_accel - roll_compensation - lat_accel_offset
         torque_from_setpoint = self.torque_from_lateral_accel(LatControlInputs(setpoint, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params,
                                                               lateral_jerk_setpoint, lateral_accel_deadzone, friction_compensation=self.use_nnff_lite, gravity_adjusted=False)
         torque_from_measurement = self.torque_from_lateral_accel(LatControlInputs(measurement, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params,
