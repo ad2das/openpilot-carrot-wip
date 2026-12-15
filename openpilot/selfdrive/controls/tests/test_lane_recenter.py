@@ -5,6 +5,7 @@ monotonically over its 3 s horizon.  These are pure-function and single-frame
 state tests, not closed-loop vehicle validation.
 """
 import copy
+import json
 import math
 
 import numpy as np
@@ -755,7 +756,8 @@ def test_table_roundtrip_unchanged():
   table = np.array([0.1, -0.2, 0.3, 0.0, -0.1, 0.25, -0.05])
   assert np.allclose(load_table(dump_table(table)), table)
   assert np.array_equal(load_table(''), np.zeros(7))
-  assert np.allclose(load_table('[0.9,0.9,0.9,0.9,0.9,0.9,0.9]'), np.full(7, 0.30))
+  assert np.array_equal(load_table('[0.9,0.9,0.9,0.9,0.9,0.9,0.9]'), np.zeros(7))
+  assert np.allclose(load_table(json.dumps({"v": lcb.MAP_VERSION, "t": [0.9] * 7})), np.full(7, 0.30))
 
 
 def test_steer_gate_bit_is_used_in_both_branches():

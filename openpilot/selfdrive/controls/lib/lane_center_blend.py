@@ -8,11 +8,15 @@ from openpilot.common.realtime import DT_MDL
 # Learned aim offset (m, model path-y units) per road curvature knot (1/m, path-y units).
 KNOTS = np.array([-0.010, -0.005, -0.002, 0.0, 0.002, 0.005, 0.010])
 OFFSET_MAX = 0.30        # per-knot aim offset cap, m
-T_I = 10.0               # learning time constant, s (slow enough to resist curve-entry windup
-                         # while still converging within one drive on straight/curve bias)
+MAP_VERSION = 2          # stored map format; maps saved before 2026-12-15 (plain JSON lists, learned with T_I 5/10 s)
+                         # load as zeros once, so the slow straight knot does not inherit a wound-up offset
+# Learning time constant per KNOTS entry, s. The straight knot (index 3) learns slowly so short straight-road
+# swings do not wind it up and push the car across the centre (2026-12-15 SD1 R3/R4: T_I 10 s acted as an
+# integrator with anti-damping K_v -0.11); curve knots keep 10 s, the sparse sharp-curve knots 5 s.
+T_I_KNOTS = np.array([5.0, 5.0, 10.0, 60.0, 10.0, 5.0, 5.0])
 DEADBAND = 0.05          # no learning below this car-to-centre error, m
-WRONG_WAY_E_LO = 0.10    # m, start tapering learned offset that pushes further toward lane edge
-WRONG_WAY_E_HI = 0.22    # m, zero wrong-way offset at/above this lateral error
+WRONG_WAY_E_LO = 0.05    # m, start tapering learned offset that pushes further toward lane edge
+WRONG_WAY_E_HI = 0.15    # m, zero wrong-way offset at/above this lateral error
 LOOKAHEAD_S = 2.0        # pure-pursuit lookahead time for offset -> curvature
 LOOKAHEAD_MIN = 20.0
 LOOKAHEAD_MAX = 60.0
@@ -108,8 +112,10 @@ def load_table(text) -> np.ndarray:
   try:
     if isinstance(text, bytes):
       text = text.decode("utf-8")
-    values = json.loads(text)
-    table = np.array([float(v) for v in values], dtype=float)
+    data = json.loads(text)
+    if not isinstance(data, dict) or data.get("v") != MAP_VERSION:
+      return np.zeros_like(KNOTS)
+    table = np.array([float(v) for v in data["t"]], dtype=float)
     if table.shape != KNOTS.shape or not np.all(np.isfinite(table)):
       return np.zeros_like(KNOTS)
     return np.clip(table, -OFFSET_MAX, OFFSET_MAX)
@@ -118,7 +124,7 @@ def load_table(text) -> np.ndarray:
 
 
 def dump_table(table: np.ndarray) -> str:
-  return json.dumps([round(float(v), 4) for v in table])
+  return json.dumps({"v": MAP_VERSION, "t": [round(float(v), 4) for v in table]})
 
 
 def knot_weights(kappa: float) -> np.ndarray:
@@ -395,7 +401,7 @@ class LaneCenterBlend:
     # erodes what was learned, so gated stretches (avoids, lane changes, low
     # confidence) cannot shrink the map.
     if learn and abs(self.e) > DEADBAND:
-      self.table = np.clip(self.table + h * self.e * DT_MDL / T_I, -OFFSET_MAX, OFFSET_MAX)
+      self.table = np.clip(self.table + h * self.e * DT_MDL / T_I_KNOTS, -OFFSET_MAX, OFFSET_MAX)
 
     if (gates & ~GATE_AVOID) == 0 and bool(lat_active) and not steering_pressed:
       t_base = T_BASE_HOLD if avoid_now else T_BASE

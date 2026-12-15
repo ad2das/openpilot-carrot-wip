@@ -326,12 +326,28 @@ def test_load_table_validation():
   assert np.allclose(load_table(dump_table(table)), table)
 
   zeros = np.zeros(7)
+  assert np.array_equal(load_table(None), zeros)
   assert np.array_equal(load_table(""), zeros)
   assert np.array_equal(load_table("x"), zeros)
-  assert np.array_equal(load_table(json.dumps([0.0] * 6)), zeros)
-  assert np.array_equal(load_table(json.dumps([0.0] * 6 + [float("nan")])), zeros)
+  assert np.array_equal(load_table(json.dumps([0.1] * 7)), zeros)
+  assert np.array_equal(load_table(json.dumps({"v": 1, "t": [0.1] * 7})), zeros)
+  assert np.array_equal(load_table(json.dumps({"v": 2, "t": [0.0] * 6})), zeros)
+  assert np.array_equal(load_table(json.dumps({"v": 2, "t": [0.0] * 6 + [float("nan")]})), zeros)
 
-  assert np.allclose(load_table(json.dumps([0.9] * 7)), np.full(7, OFFSET_MAX))
+  assert np.allclose(load_table(json.dumps({"v": 2, "t": [0.9] * 7})), np.full(7, OFFSET_MAX))
+
+
+@pytest.mark.parametrize("kr,idx,t_i", [(0.0, 3, 60.0), (0.002, 4, 10.0), (0.005, 5, 5.0)])
+def test_per_knot_learning_rate(kr, idx, t_i):
+  blend = _warm(centre0=0.0, frames=150)
+  blend.table[:] = 0.0
+  x, lll, rll, centre = _synth(centre0=0.2, kr=kr)
+  for _ in range(20):
+    blend.update(True, False, V, 0.9, 0.9, x, lll, rll, T, x, centre, False, False)
+  assert blend.gates == 0 and abs(blend.e - 0.2) < 1e-9
+  expected = np.zeros(7)
+  expected[idx] = 20 * 0.2 * DT_MDL / t_i
+  assert np.allclose(blend.table, expected, rtol=1e-9, atol=1e-12)
 
 
 def test_lateral_acceleration_cap():

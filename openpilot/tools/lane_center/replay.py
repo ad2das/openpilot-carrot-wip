@@ -45,6 +45,8 @@ class Replay:
 
 
 def _table(values):
+  if isinstance(values, dict):
+    values = values.get('t') if values.get('v') == lcb.MAP_VERSION else None
   try:
     data = np.array(values, float)
     if data.shape == lcb.KNOTS.shape and np.isfinite(data).all() and (abs(data) <= lcb.OFFSET_MAX).all():
