@@ -180,7 +180,7 @@ export function createRoadOverlayLeadRenderer(options = {}) {
     }
   }
 
-  function drawLeadStateBadge(box, text, videoWidth, videoHeight, stageWidth, stageHeight, transform) {
+  function drawLeadStateBadge(box, text, videoWidth, videoHeight, stageWidth, stageHeight, transform, color = "#ffffff") {
     if (!box?.rect || !text) return;
     const uiScale = ui.getScale(videoWidth, videoHeight);
     const offsets = ui.getBadgeOffsets(videoWidth, videoHeight);
@@ -192,7 +192,7 @@ export function createRoadOverlayLeadRenderer(options = {}) {
     ui.drawText(text, box.centerX, textY, {
       fontSize: Math.max(50 * uiScale, 22),
       fontWeight: 900,
-      fillStyle: "#ffffff",
+      fillStyle: color || "#ffffff",
       strokeStyle: "rgba(0,0,0,0.88)",
       strokeWidth: Math.max(4.0 * uiScale, 2.2),
       align: "center",
@@ -227,7 +227,7 @@ export function createRoadOverlayLeadRenderer(options = {}) {
     ui.drawText(text, anchor.centerX, baselineY, {
       fontSize,
       fontWeight: 900,
-      fillStyle: "#ffffff",
+      fillStyle: (typeof model.getPathStatusColor === "function" && model.getPathStatusColor(hudState)) || "#ffffff",
       strokeStyle: "rgba(0,0,0,0.88)",
       strokeWidth: Math.max(4.0 * scale, 2.2),
       align: "center",
@@ -370,7 +370,7 @@ export function createRoadOverlayLeadRenderer(options = {}) {
       }
 
       if (leadState?.text) {
-        drawLeadStateBadge(leadOneBox, leadState.text, videoWidth, videoHeight, stageWidth, stageHeight, transform);
+        drawLeadStateBadge(leadOneBox, leadState.text, videoWidth, videoHeight, stageWidth, stageHeight, transform, leadState.color);
       }
       primaryStatusAnchorBox = leadOneBox;
     } else if (holdState.box && (nowMs - holdState.lastValidMs) < LEAD_HOLD_MS) {
@@ -392,7 +392,7 @@ export function createRoadOverlayLeadRenderer(options = {}) {
         );
       }
       if (leadState?.text) {
-        drawLeadStateBadge(held.box, leadState.text, videoWidth, videoHeight, stageWidth, stageHeight, transform);
+        drawLeadStateBadge(held.box, leadState.text, videoWidth, videoHeight, stageWidth, stageHeight, transform, leadState.color);
       }
       primaryStatusAnchorBox = held.box;
     } else {

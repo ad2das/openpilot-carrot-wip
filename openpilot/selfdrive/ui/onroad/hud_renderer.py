@@ -1066,7 +1066,7 @@ class HudRenderer(Widget):
     if not active:
       return
     t = self._type
-    text, size, h = "SoftHold", SOFTHOLD_SIZE, SOFTHOLD_H
+    text, size, h = "소프트홀드", SOFTHOLD_SIZE, SOFTHOLD_H
     w = t.width(text, size, hs.BOLD) + h
     cx, mid = rect.x + rect.width / 2, rect.y + rect.height / 2
     hs.glow(cx, mid, w * 0.55, hs.with_alpha(hs.LIVE_GREEN, 70))

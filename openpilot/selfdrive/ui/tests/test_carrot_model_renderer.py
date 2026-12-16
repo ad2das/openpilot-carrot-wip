@@ -601,8 +601,25 @@ def test_lead_runs_still_show_autohold():
   renderer = lead_renderer(_carrot_brake_hold_active=True)
 
   assert renderer._lead_runs_carrot() == [
-    ("text", "AUTOHOLD", model_renderer.LEAD_STATE_SIZE, model_renderer.hs.TEXT),
+    ("text", "오토홀드", model_renderer.LEAD_STATE_SIZE, model_renderer.hs.GREEN),
   ]
+
+
+def test_lead_state_words_each_have_their_own_colour():
+  hs = model_renderer.hs
+  cases = [
+    (dict(_carrot_brake_hold_active=True, _carrot_carrot_cruise=True), "오토홀드", hs.GREEN),
+    (dict(_carrot_carrot_cruise=True), "당근 크루즈", hs.CARROT),
+    (dict(_carrot_long_active=True, _carrot_x_state=3, _carrot_v_ego=5.0, _carrot_traffic_state=1), "신호 감속", hs.YELLOW),
+    (dict(_carrot_long_active=True, _carrot_x_state=5, _carrot_v_ego=0.0, _carrot_traffic_state=1), "신호 대기", hs.SOFT_RED),
+    (dict(_carrot_long_active=True, _carrot_x_state=3, _carrot_v_ego=0.0, _carrot_traffic_state=1000), "신호 오류", hs.LAVENDER),
+    (dict(_carrot_long_active=True, _carrot_x_state=4), "E2E주행중", hs.SKY),
+  ]
+  colours = []
+  for overrides, word, colour in cases:
+    assert lead_renderer(**overrides)._lead_runs_carrot() == [("text", word, model_renderer.LEAD_STATE_SIZE, colour)]
+    colours.append(colour)
+  assert len({(c.r, c.g, c.b) for c in colours}) == len(cases)
 
 
 class CardType:
@@ -692,7 +709,7 @@ def test_lead_card_shows_a_state_word_alone(monkeypatch):
   renderer._draw_lead_capsule_carrot(*renderer._lead_capsule)
 
   assert renderer._lead_capsule[4] == model_renderer.LEAD_STATE_H
-  assert [d[0] for d in renderer._type.drawn] == ["AUTOHOLD"]
+  assert [d[0] for d in renderer._type.drawn] == ["오토홀드"]
 
 
 def test_lead_runs_vision_only_shows_vision_distance_with_tenths_up_close(monkeypatch):

@@ -862,7 +862,7 @@ def test_soft_hold_pill_draws_only_when_active(hud_module, monkeypatch):
   assert y + h / 2 == pytest.approx(540, abs=0.5)
   text = [entry for entry in draws if entry[0] == "text"]
   assert len(text) == 1
-  assert text[0][1][0] == "SoftHold"
+  assert text[0][1][0] == "소프트홀드"
   assert text[0][1][1:3] == (1080, 540)
 
 

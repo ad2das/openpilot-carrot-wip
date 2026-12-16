@@ -1,5 +1,16 @@
 const LONG_PLAN_SOURCE_LEAD1 = 2;
 
+// One colour per state word so they read apart at a glance (same palette as the C3X HUD lead card).
+const STATE_COLORS = Object.freeze({
+  autohold: "#34d36e",
+  softhold: "#34c759",
+  carrot: "#ff8020",
+  slowing: "#ffd60a",
+  ready: "#ff7066",
+  error: "#c480ff",
+  e2e: "#66b2ff",
+});
+
 function finiteNumber(value, fallback = 0) {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
@@ -29,7 +40,9 @@ export function createRoadOverlayLeadModel(options = {}) {
 
     if (brakeHoldActive || softHoldActive || carrotCruise) {
       return {
-        text: brakeHoldActive ? "AUTOHOLD" : (softHoldActive ? "SOFTHOLD" : "CARROT"),
+        text: brakeHoldActive ? text("hold_autohold", "AUTOHOLD")
+          : (softHoldActive ? text("hold_softhold", "SOFTHOLD") : text("carrot_cruise_state", "CARROT")),
+        color: brakeHoldActive ? STATE_COLORS.autohold : (softHoldActive ? STATE_COLORS.softhold : STATE_COLORS.carrot),
         xState,
         showDistanceBadge: false,
       };
@@ -39,7 +52,12 @@ export function createRoadOverlayLeadModel(options = {}) {
     }
     if (xState === 3 || xState === 5) {
       return {
-        text: vEgoMps < 1.0 ? (trafficState >= 1000 ? "Signal Error" : "Signal Ready") : "Signal slowing",
+        text: vEgoMps < 1.0
+          ? (trafficState >= 1000 ? text("signal_error", "Signal Error") : text("signal_ready", "Signal Ready"))
+          : text("signal_slowing", "Signal slowing"),
+        color: vEgoMps < 1.0
+          ? (trafficState >= 1000 ? STATE_COLORS.error : STATE_COLORS.ready)
+          : STATE_COLORS.slowing,
         xState,
         showDistanceBadge: false,
       };
@@ -47,6 +65,7 @@ export function createRoadOverlayLeadModel(options = {}) {
     if (xState === 4) {
       return {
         text: text("e2e_driving", "E2E driving"),
+        color: STATE_COLORS.e2e,
         xState,
         showDistanceBadge: false,
       };
@@ -65,10 +84,18 @@ export function createRoadOverlayLeadModel(options = {}) {
 
   function getPathStatusText(hudState) {
     const carState = hudState?.carState || {};
-    if (Boolean(carState?.brakeHoldActive)) return "AUTOHOLD";
-    if (finiteNumber(carState?.softHoldActive, 0) > 0) return "SOFTHOLD";
-    if (finiteNumber(carState?.carrotCruise, 0) > 0) return "CARROT";
+    if (Boolean(carState?.brakeHoldActive)) return text("hold_autohold", "AUTOHOLD");
+    if (finiteNumber(carState?.softHoldActive, 0) > 0) return text("hold_softhold", "SOFTHOLD");
+    if (finiteNumber(carState?.carrotCruise, 0) > 0) return text("carrot_cruise_state", "CARROT");
     return "";
+  }
+
+  function getPathStatusColor(hudState) {
+    const carState = hudState?.carState || {};
+    if (Boolean(carState?.brakeHoldActive)) return STATE_COLORS.autohold;
+    if (finiteNumber(carState?.softHoldActive, 0) > 0) return STATE_COLORS.softhold;
+    if (finiteNumber(carState?.carrotCruise, 0) > 0) return STATE_COLORS.carrot;
+    return "#ffffff";
   }
 
   function getRadarTracks(radarState) {
@@ -109,6 +136,7 @@ export function createRoadOverlayLeadModel(options = {}) {
     resolveLeadState,
     getDistanceBadgeTextColor,
     getPathStatusText,
+    getPathStatusColor,
     getRadarTracks,
     getRadarProjectionLine,
     resolveLeadTwo,

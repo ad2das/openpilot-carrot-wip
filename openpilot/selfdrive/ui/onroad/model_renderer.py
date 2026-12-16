@@ -921,16 +921,21 @@ class ModelRenderer(Widget):
     """Readout contents: ('num'/'text'/'unit', text, size, colour); a ('bar',) splits the lead's speed from the gap.
     Each figure becomes a column of the readout card with its unit as the caption underneath."""
     # SoftHold has its own centre chip in the HUD; the readout keeps the lead's speed and gap.
-    if self._carrot_brake_hold_active or self._carrot_carrot_cruise:
-      text = "AUTOHOLD" if self._carrot_brake_hold_active else "CARROT"
-      return [("text", text, LEAD_STATE_SIZE, hs.TEXT)]
+    # Each state word has its own colour so they read apart at a glance:
+    # hold green, carrot orange, signal slowing yellow, red-light wait soft red, signal error lavender, model drive sky.
+    if self._carrot_brake_hold_active:
+      return [("text", "오토홀드", LEAD_STATE_SIZE, hs.GREEN)]
+    if self._carrot_carrot_cruise:
+      return [("text", "당근 크루즈", LEAD_STATE_SIZE, hs.CARROT)]
     if self._carrot_long_active:
       if self._carrot_x_state in (3, 5):
         if self._carrot_v_ego < 1.0:
-          return [("text", "Signal Error" if self._carrot_traffic_state >= 1000 else "Signal Ready", LEAD_STATE_SIZE, hs.TEXT)]
-        return [("text", "Signal slowing", LEAD_STATE_SIZE, hs.TEXT)]
+          if self._carrot_traffic_state >= 1000:
+            return [("text", "신호 오류", LEAD_STATE_SIZE, hs.LAVENDER)]
+          return [("text", "신호 대기", LEAD_STATE_SIZE, hs.SOFT_RED)]
+        return [("text", "신호 감속", LEAD_STATE_SIZE, hs.YELLOW)]
       if self._carrot_x_state == 4:
-        return [("text", "E2E주행중", LEAD_STATE_SIZE, hs.TEXT)]
+        return [("text", "E2E주행중", LEAD_STATE_SIZE, hs.SKY)]
 
     text_color = hs.TEXT if self._carrot_x_state == 0 else (hs.rgba(191, 191, 191) if self._carrot_x_state == 1 else hs.GREEN)
     runs: list[tuple] = []
@@ -1001,7 +1006,7 @@ class ModelRenderer(Widget):
     hs.glass_card(left, top, w, h, LEAD_CARD_R, hs.CARD_WARN if closing else hs.CARD_BODY)
     head = cols[0][0]
     if head[0] == "text":
-      t.draw_mid(head[1], cx, mid, head[2], head[3], hs.SEMI, align=0.5)
+      t.draw_mid(head[1], cx, mid, head[2], hs.TEXT if closing else head[3], hs.SEMI, align=0.5)
       return
     extra = (w - self._lead_card_width(cols)) / len(cols)
     figure_base = top + LEAD_NUM_TOP + LEAD_SIZE * hs.INTER_CAP
