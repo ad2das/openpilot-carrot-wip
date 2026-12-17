@@ -24,10 +24,7 @@ def prepare_jit(run):
   # New retargetable artifacts retain GPU kernels but must compile the host
   # dispatch for the current architecture (the export host can be x86).
   if hasattr(getattr(run, 'captured', None), '_linear'):
-    try:
-      from tinygrad.engine.realize import lower_and_compile
-    except ImportError:  # tinygrad 9ae5c0b moved dispatch compilation
-      from tinygrad.codegen.compile import lower_and_compile
+    from tinygrad.engine.realize import lower_and_compile
     run.captured._linear = lower_and_compile(run.captured._linear)
   return run
 

@@ -11,35 +11,15 @@ import numpy as np
 from openpilot.selfdrive.modeld.precompiled_artifact import compile_warp, load_warp, prepare_jit
 
 
-def compile_copy(tensor):
-  # Same construction as upstream #39187. Imports use the worker's pinned runtime.
-  from tinygrad.engine.jit import CapturedJit
-  if hasattr(type(tensor), 'export') and hasattr(type(tensor), 'compile'):
-    # Upstream #39484 captures the exported storage alongside the transfer.
-    fn, externs = type(tensor).export(tensor)
-    jit = CapturedJit(tensor, type(tensor).compile(fn), externs, [], [], {})
-  else:
-    from tinygrad.engine.realize import compile_linear
-    jit = CapturedJit(tensor, compile_linear(tensor.schedule_linear()), [], [])
-  return lambda: jit([], {})
-
-
 def input_view(buffer, shape, dtype, offset=0):
   from tinygrad import Tensor
   from tinygrad.uop.ops import UOp
 
-  if hasattr(buffer, 'dtype'):
-    # Cinque and the earlier MDM runtime carry the dtype on each Buffer.
-    buf = buffer.view(math.prod(shape), dtype, offset).ensure_allocated()
-    uop = UOp.from_buffer(buf)
-  else:
-    # Retrained MDM uses byte-addressed storage; interpretation belongs to UOp.
-    buf = buffer.view(math.prod(shape) * dtype.itemsize, offset).ensure_allocated()
-    uop = UOp.from_buffer(buf, dtype)
-  return Tensor(uop).reshape(shape)
+  buf = buffer.view(math.prod(shape), dtype, offset).ensure_allocated()
+  return Tensor(UOp.from_buffer(buf)).reshape(shape)
 
 
-def model_metadata(jits, *, device='AMD'):
+def model_metadata(jits):
   metadata = jits['metadata']
   specs = jits['input_specs']
   outputs = jits['output_specs']
@@ -49,35 +29,17 @@ def model_metadata(jits, *, device='AMD'):
   if set(specs) != {'new_img', 'desire', 'traffic_convention', 'action_t'} | set(state_pairs):
     raise ValueError('unsupported generic model inputs')
   for name, next_name in state_pairs.items():
-    shape, dtype, state_device = specs[name]
+    shape, dtype, device = specs[name]
     out_shape, out_dtype, out_device = outputs[next_name]
-    if tuple(shape) != tuple(out_shape) or np.dtype(dtype) != np.dtype(out_dtype) or state_device != out_device:
+    if tuple(shape) != tuple(out_shape) or np.dtype(dtype) != np.dtype(out_dtype) or device != out_device:
       raise ValueError('incompatible generic model state feedback')
-  if not state_pairs or any(spec[2] != device for spec in list(specs.values()) + list(outputs.values())):
+  if not state_pairs or any(spec[2] != 'AMD' for spec in list(specs.values()) + list(outputs.values())):
     raise ValueError('unsupported generic model device/state')
   slices = pickle.loads(base64.b64decode(metadata['metadata']['output_slices']))
   count = math.prod(outputs['outputs'][0])
   if any(s.start < 0 or s.stop > count or s.step not in (None, 1) for s in slices.values()):
     raise ValueError('invalid generic model output slices')
   return metadata['metadata']['model_checkpoint'], slices, state_pairs, count
-
-
-def host_input_layout(specs, frame_size, state_pairs):
-  """Pack maps and commands at declared widths, aligned to 128 bytes."""
-  shapes = {name: tuple(spec[0]) for name, spec in specs.items() if name not in state_pairs and name != 'new_img'}
-  sizes = {name: (math.prod(shape) * np.dtype(specs[name][1]).itemsize + 127) // 128 * 128 for name, shape in shapes.items()}
-  packed = np.zeros(128 + sum(sizes.values()) + 2 * frame_size, np.uint8)
-  views = {'tfm': np.ndarray((3, 3), np.float32, buffer=packed, offset=0),
-                'big_tfm': np.ndarray((3, 3), np.float32, buffer=packed, offset=36)}
-  offset = 128
-  for name, shape in shapes.items():
-    views[name] = np.ndarray(shape, np.dtype(specs[name][1]), buffer=packed, offset=offset)
-    offset += sizes[name]
-  frames_offset = offset
-  for name in ('img', 'big_img'):
-    views[name] = np.ndarray((frame_size,), np.uint8, buffer=packed, offset=offset)
-    offset += frame_size
-  return packed, views, frames_offset
 
 
 class GenericModelRuntime:
@@ -138,19 +100,9 @@ class GenericModelRuntime:
 
     for name, value in self.views.items():
       if name not in ('img', 'big_img', 'tfm', 'big_tfm'):
-        self.queues[name] = input_view(self.device_buffer, value.shape, getattr(dtypes, str(value.dtype)), value.ctypes.data - self.packed.ctypes.data)
+        self.queues[name] = input_view(self.device_buffer, value.shape, dtypes.float32, value.ctypes.data - self.packed.ctypes.data)
     self.transforms = input_view(self.device_buffer, (2, 3, 3), dtypes.float32)
     self.frames = input_view(self.device_buffer, (2, self.frame_size), dtypes.uint8, self.frames_offset)
-
-  def reset_state(self):
-    from tinygrad import Device, Tensor
-    # Same initial zero state and buffer identities as construction; captured
-    # recurrent outputs must continue to alias their original inputs.
-    for name in self.state_pairs:
-      tensor = self.queues[name]
-      zeros = Tensor(np.zeros(tensor.shape, dtype=self.specs[name][1]), device='NPY')
-      tensor._buffer().copy_from(zeros._buffer())
-    Device[self.device].synchronize()
 
   def run(self):
     progress = getattr(self, 'progress', lambda stage: None)
