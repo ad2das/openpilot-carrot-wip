@@ -111,14 +111,14 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **188 parameters**. Two driver-monitoring exceptions are search only and are excluded from this map and the public Wiki index; the remaining entries appear in these menus:
+The current `carrot_settings.json` contains **189 parameters**. Two driver-monitoring exceptions are search only and are excluded from this map and the public Wiki index; the remaining entries appear in these menus:
 
 | Category | Count | Groups |
 |---|---:|---|
 | Driving control | 123 | Startup and auto, buttons and presets, steering, speed and deceleration, cruise and following gap |
 | Vehicle and hardware | 17 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
 | Display | 34 | Information, path, brightness/on-road view, external HUD |
-| System | 12 | Recording/power, network/map, sound, software |
+| System | 13 | Recording/power, camera, network/map, sound, software |
 
 ## Driving control
 
@@ -374,14 +374,17 @@ The Replay event timeline also identifies Carrot Navi connection and route-sessi
 <a id="system"></a>
 ## System
 
-The 12 system settings cover recording, power, network, maps, sound, and software menus.
+The 13 system settings cover recording, power, camera, network, maps, sound, and software menus.
 
 | Group | Parameters | Purpose |
 |---|---|---|
 | Recording and power | `RecordRoadCam`, `MaxTimeOffroadMin` | Road-camera storage and delayed shutdown |
+| Camera | `UseWideCamera`, `InternalDrivingModel` | Wide-camera fallback and internal driving model selection |
 | Network and map | `HotspotOnBoot`, `MapboxStyle` | Boot hotspot and map background style |
 | Sound | `SoundLanguageSetting`, `SoundVolumeAdjust`, `SoundVolumeAdjustEngage` | Prompt language and volume |
 | Software | `SoftwareMenu` | Carrot Web software-menu availability |
+
+`InternalDrivingModel` selects the driving model on the comma's internal GPU: `1` is Scarab and `0` is CD210 (default). Park and reboot the comma to apply. After choosing Scarab, it compiles the model on the device on the first boot, so booting may take a few minutes longer. If preparation or execution fails, CD210 is used automatically for that boot. With an external eGPU, this is the standby model used if the eGPU disconnects.
 
 Check storage use for recording and network use, heat, and privacy before enabling live streaming.
 
