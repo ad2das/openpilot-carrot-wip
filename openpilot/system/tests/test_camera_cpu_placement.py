@@ -48,10 +48,9 @@ def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
   states = iter([True, False, True])
   ui_state = SimpleNamespace(started=False)
   ui_state.update = lambda: setattr(ui_state, "started", next(states))
-  def scheduler(core, *, enabled, include_little, extra_onroad_cores):
-    assert core == 6 and enabled
-    assert include_little == (device_type in ('tici', 'tizi'))
-    assert extra_onroad_cores == ((7,) if device_type in ('tici', 'tizi') else ())
+  def scheduler(core, *, enabled):
+    # aa1946d50: C3/C3X onroad UI on core7 only; C4 keeps core6 (ui.py main)
+    assert core == (7 if device_type in ('tici', 'tizi') else 6) and enabled
     return SimpleNamespace(update=lambda onroad, **kw: calls.append(onroad))
   main = load_function("openpilot/selfdrive/ui/ui.py", "main", {
     "TICI": True, "BIG_UI": big_ui, "DisplayScheduler": scheduler,
