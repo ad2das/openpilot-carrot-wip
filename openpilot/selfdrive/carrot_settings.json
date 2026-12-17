@@ -1918,18 +1918,34 @@
     {
       "group": "시스템",
       "name": "InternalDrivingModel",
-      "title": "내부 주행 모델:(0)",
-      "descr": "콤마 내부 GPU로 돌리는 주행 모델입니다. 1=Scarab, 0=CD210(기본). 주차 후 콤마를 재부팅해야 적용됩니다. Scarab을 고른 뒤 첫 부팅 때 기기에서 모델을 컴파일하므로 부팅이 몇 분 더 걸릴 수 있습니다. 준비나 실행에 실패하면 그 부팅 동안 자동으로 CD210을 사용합니다. 외부 eGPU를 쓰는 경우 eGPU가 끊겼을 때 쓰는 대기 모델입니다.",
+      "title": "내부 주행 모델",
+      "descr": "콤마 내부 GPU로 돌리는 주행 모델입니다. 1=Scarab, 0=CD210(기본). 주차 후 콤마를 재부팅해야 적용됩니다. Scarab을 고른 뒤 첫 부팅 때 기기에서 모델을 컴파일하므로 부팅이 몇 분 더 걸릴 수 있습니다. 준비나 실행에 실패하면 그 부팅 동안 자동으로 CD210을 사용합니다. 외부 eGPU를 쓰는 경우 eGPU가 끊겼을 때 쓰는 대기 모델입니다. 모델을 바꾸면 차로 중앙 학습값(LaneCenterBlendMap)이 초기화됩니다.",
       "egroup": "SYSTEM",
-      "etitle": "Internal driving model:(0)",
-      "edescr": "The driving model that runs on the comma's internal GPU. 1=Scarab, 0=CD210 (default). Park and reboot the comma to apply. After choosing Scarab, it compiles the model on the device on the first boot, so booting may take a few minutes longer. If preparation or execution fails, CD210 is used automatically for that boot. When an external eGPU is used, this is the standby model used if the eGPU disconnects.",
+      "etitle": "Internal driving model",
+      "edescr": "The driving model that runs on the comma's internal GPU. 1=Scarab, 0=CD210 (default). Park and reboot the comma to apply. After choosing Scarab, it compiles the model on the device on the first boot, so booting may take a few minutes longer. If preparation or execution fails, CD210 is used automatically for that boot. When an external eGPU is used, this is the standby model used if the eGPU disconnects. Changing the model resets the lane-center learned values (LaneCenterBlendMap).",
       "cgroup": "系统",
-      "ctitle": "内部行驶模型:(0)",
-      "cdescr": "在 comma 内置 GPU 上运行的行驶模型。1=Scarab，0=CD210（默认）。请停车后重启 comma 以应用。选择 Scarab 后，首次启动时会在设备上编译模型，因此启动可能多花几分钟。如果准备或运行失败，该次启动期间会自动使用 CD210。使用外接 eGPU 时，这是 eGPU 断开后使用的备用模型。",
+      "ctitle": "内部行驶模型",
+      "cdescr": "在 comma 内置 GPU 上运行的行驶模型。1=Scarab，0=CD210（默认）。请停车后重启 comma 以应用。选择 Scarab 后，首次启动时会在设备上编译模型，因此启动可能多花几分钟。如果准备或运行失败，该次启动期间会自动使用 CD210。使用外接 eGPU 时，这是 eGPU 断开后使用的备用模型。切换模型会重置车道居中学习值（LaneCenterBlendMap）。",
       "min": 0,
       "max": 1,
       "default": 0,
-      "unit": 1
+      "unit": 1,
+      "control": "select",
+      "options": {
+        "ko": [
+          "CD210 (기본)",
+          "Scarab"
+        ],
+        "en": [
+          "CD210 (default)",
+          "Scarab"
+        ],
+        "zh": [
+          "CD210（默认）",
+          "Scarab"
+        ]
+      },
+      "risk": "high"
     },
     {
       "group": "시작",

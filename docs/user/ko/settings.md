@@ -390,7 +390,7 @@ Carrot Vision에는 `carrot_settings.json` 카탈로그와 별도로 **AR 표시
 
 - `RecordRoadCam`: `0` 녹화 안 함, `1` 일반 카메라, `2` 일반+광각 카메라입니다. 저장 공간 사용량을 확인하세요.
 - `MaxTimeOffroadMin`: 시동이 꺼진 뒤 장치가 자동으로 꺼질 때까지의 시간입니다.
-- `InternalDrivingModel`: 콤마 내부 GPU로 돌리는 주행 모델입니다. `1`은 Scarab, `0`은 CD210(기본)입니다. 주차 후 콤마를 재부팅해야 적용됩니다. Scarab을 고른 뒤 첫 부팅 때 기기에서 모델을 컴파일하므로 부팅이 몇 분 더 걸릴 수 있습니다. 준비나 실행에 실패하면 그 부팅 동안 자동으로 CD210을 사용합니다. 외부 eGPU를 쓰는 경우 eGPU가 끊겼을 때 쓰는 대기 모델입니다.
+- `InternalDrivingModel`: 콤마 내부 GPU로 돌리는 주행 모델입니다. `1`은 Scarab, `0`은 CD210(기본)입니다. 주차 후 콤마를 재부팅해야 적용됩니다. Scarab을 고른 뒤 첫 부팅 때 기기에서 모델을 컴파일하므로 부팅이 몇 분 더 걸릴 수 있습니다. 준비나 실행에 실패하면 그 부팅 동안 자동으로 CD210을 사용합니다. 외부 eGPU를 쓰는 경우 eGPU가 끊겼을 때 쓰는 대기 모델입니다. 모델을 바꾸면 차로 중앙 학습값(LaneCenterBlendMap)이 초기화됩니다.
 - `HotspotOnBoot`: USIM을 장착한 장치에서 자동 핫스팟을 사용할 때의 설정입니다.
 - `SoftwareMenu`: 메모리 문제가 있을 때 끌 수 있는 Carrot Web 메뉴 설정입니다.
 

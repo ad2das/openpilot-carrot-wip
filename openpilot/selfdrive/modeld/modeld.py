@@ -123,6 +123,10 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
                                 shouldStop=bool(should_stop),
                                 desiredVelocity=float(desired_velocity_now))
 
+def is_isolated_internal(model) -> bool:
+  return bool(getattr(getattr(model, 'small', model), 'isolated_runtime', False))
+
+
 class ModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
@@ -345,6 +349,9 @@ def main(demo=False):
     enable_shadow=True) if model is None or USBGPU else None
   cloudlog.warning("model startup internal model: %.3fs, loaded=%s",
                    preload_dt + (time.monotonic() - phase_start), small_model is not None)
+  cloudlog.event("modeld_internal_model",
+                 backend=type(small_model).__name__ if small_model is not None else None,
+                 **internal_model.status())
   if model is None:
     model = small_model
   # Keep the existing eGPU selection unchanged. A separate USB owner handles
@@ -495,7 +502,7 @@ def main(demo=False):
     try:
       model_output = model.run(bufs, transforms, inputs, prepare_only)
     except Exception:
-      if getattr(model, 'isolated_runtime', False):
+      if is_isolated_internal(model):
         cloudlog.exception("internal Scarab failed, CD210 for the rest of this boot")
         internal_model.internal_failed()
         raise
@@ -512,7 +519,13 @@ def main(demo=False):
       # Run the already-loaded internal model for this same camera frame. A
       # missing modelV2 frame during fallback can otherwise cascade into a
       # misleading communication/CAN error while selfdrived waits for modeld.
-      model_output = model.run(bufs, transforms, inputs, prepare_only)
+      try:
+        model_output = model.run(bufs, transforms, inputs, prepare_only)
+      except Exception:
+        if is_isolated_internal(model):
+          cloudlog.exception("internal Scarab failed during eGPU fallback, CD210 for the rest of this boot")
+          internal_model.internal_failed()
+        raise
     mt2 = time.perf_counter()
     inference_cpu_ms = (time.thread_time() - inference_cpu_start) * 1000
     model_execution_time = mt2 - mt1
@@ -581,7 +594,7 @@ def main(demo=False):
         cloudlog.warning("eGPU first model output published; startup complete")
     last_vipc_frame_id = meta_main.frame_id
     diagnostics.record(
-      context={'backend': type(model).__name__, 'usbgpu': model.usbgpu, 'frame_id': meta_main.frame_id},
+      context={'backend': type(getattr(model, 'small', model)).__name__, 'usbgpu': model.usbgpu, 'frame_id': meta_main.frame_id},
       camera_wait_ms=(camera_ready - loop_start) * 1000,
       camera_age_at_run_ms=camera_age_at_run_ms,
       inference_ms=model_execution_time * 1000, inference_thread_cpu_ms=inference_cpu_ms,

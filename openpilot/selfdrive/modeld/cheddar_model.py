@@ -57,7 +57,7 @@ class CheddarModelState:
       # the LLVM renderer. Preserve that choice for runtime transfer kernels.
       if device == 'CPU' and sys.platform != 'darwin':
         device = 'CPU:LLVM'
-      self.inference_timeout = .15 if device.split(':')[0] == 'QCOM' else 10
+      self.inference_timeout = .40 if device.split(':')[0] == 'QCOM' else 10
       env = os.environ | {'DEV': device, 'IMAGE': '1', 'FLOAT16': '1', 'NOLOCALS': '1',
                           'JIT_BATCH_SIZE': '0', 'OPENPILOT_HACKS': '1'}
       self.process = subprocess.Popen([sys.executable, str(worker), str(pkl_path), self.file.name, str(cam_w), str(cam_h)],

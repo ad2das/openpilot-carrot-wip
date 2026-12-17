@@ -384,7 +384,7 @@ The 13 system settings cover recording, power, camera, network, maps, sound, and
 | Sound | `SoundLanguageSetting`, `SoundVolumeAdjust`, `SoundVolumeAdjustEngage` | Prompt language and volume |
 | Software | `SoftwareMenu` | Carrot Web software-menu availability |
 
-`InternalDrivingModel` selects the driving model on the comma's internal GPU: `1` is Scarab and `0` is CD210 (default). Park and reboot the comma to apply. After choosing Scarab, it compiles the model on the device on the first boot, so booting may take a few minutes longer. If preparation or execution fails, CD210 is used automatically for that boot. With an external eGPU, this is the standby model used if the eGPU disconnects.
+`InternalDrivingModel` selects the driving model on the comma's internal GPU: `1` is Scarab and `0` is CD210 (default). Park and reboot the comma to apply. After choosing Scarab, it compiles the model on the device on the first boot, so booting may take a few minutes longer. If preparation or execution fails, CD210 is used automatically for that boot. With an external eGPU, this is the standby model used if the eGPU disconnects. Changing the model resets the lane-center learned values (LaneCenterBlendMap).
 
 Check storage use for recording and network use, heat, and privacy before enabling live streaming.
 

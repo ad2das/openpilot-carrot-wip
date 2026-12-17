@@ -1,3 +1,4 @@
+import ast
 import hashlib
 from pathlib import Path
 import re
@@ -92,6 +93,54 @@ def test_load_failure_falls_back_to_cd210_and_removes_stamp(monkeypatch, tmp_pat
   assert not stamp.exists()
   assert internal_model.internal_id() == 'cd210'
   assert internal_model.status()['failed'] is True
+
+
+def test_is_isolated_internal_unwraps_jetlink_wrapper():
+  tree = ast.parse((MODELD / 'modeld.py').read_text(encoding='utf-8'))
+  node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'is_isolated_internal')
+  namespace = {}
+  exec(compile(ast.Module(body=[node], type_ignores=[]), str(MODELD / 'modeld.py'), 'exec'), namespace)
+  is_isolated_internal = namespace['is_isolated_internal']
+  assert is_isolated_internal(SimpleNamespace(small=SimpleNamespace(isolated_runtime=True))) is True
+  assert is_isolated_internal(SimpleNamespace(isolated_runtime=True)) is True
+  assert is_isolated_internal(SimpleNamespace(usbgpu=False)) is False
+
+
+class RecordingParams:
+  def __init__(self, internal):
+    self.internal = internal
+    self.removed = []
+
+  def get(self, key):
+    assert key == 'InternalDrivingModel'
+    return self.internal
+
+  def remove(self, key):
+    self.removed.append(key)
+
+
+def _freeze_with(monkeypatch, tmp_path, previous, internal):
+  params = RecordingParams(internal)
+  monkeypatch.setattr(internal_model, 'STATE', tmp_path / 'boot-choice.json')
+  monkeypatch.setattr(internal_model, 'boot_id', lambda: 'new-boot')
+  monkeypatch.setattr('openpilot.common.params.Params', lambda: params)
+  if previous is not None:
+    internal_model.atomic_json(internal_model.STATE, {'boot': 'old-boot', 'model': previous, 'failed': False})
+  assert internal_model.freeze_boot() == ('scarab' if internal == 1 else 'cd210')
+  return params.removed
+
+
+def test_freeze_boot_model_change_removes_lane_center_blend_map(monkeypatch, tmp_path):
+  assert _freeze_with(monkeypatch, tmp_path, 'cd210', 1) == ['LaneCenterBlendMap']
+
+
+def test_freeze_boot_same_model_keeps_lane_center_blend_map(monkeypatch, tmp_path):
+  assert _freeze_with(monkeypatch, tmp_path, 'cd210', 0) == []
+  assert _freeze_with(monkeypatch, tmp_path, 'scarab', 1) == []
+
+
+def test_freeze_boot_absent_state_with_cd210_keeps_lane_center_blend_map(monkeypatch, tmp_path):
+  assert _freeze_with(monkeypatch, tmp_path, None, 0) == []
 
 
 def test_model_bytes_match_pins():

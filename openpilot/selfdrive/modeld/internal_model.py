@@ -66,6 +66,13 @@ def freeze_boot():
     if value.get('boot') == boot_id() and value.get('model') in ('scarab', 'cd210'):
       return value['model']
     model = selected()
+    previous = value.get('model', 'cd210')
+    if previous != model:
+      try:
+        from openpilot.common.params import Params
+        Params().remove("LaneCenterBlendMap")
+      except Exception:
+        traceback.print_exc()
     atomic_json(STATE, {'boot': boot_id(), 'model': model, 'failed': False})
     return model
   except Exception:
@@ -110,13 +117,33 @@ def prepare():
   env = os.environ | {'DEV': device, 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1'}
   if device == 'QCOM':
     env.update(IMAGE='1', FLOAT16='1', NOLOCALS='1', JIT_BATCH_SIZE='0', OPENPILOT_HACKS='1')
-  with tempfile.TemporaryDirectory(dir=ARTIFACT.parent, prefix='.scarab-') as directory:
-    output = Path(directory) / ARTIFACT.name
-    subprocess.run([sys.executable, runtime.__file__, '--onnx', str(ROOT / 'models/scarab.onnx'),
-                    '--output', str(output), '--camera-resolutions', '1928x1208', '1344x760'],
-                   env=env, check=True, timeout=600)
-    output.replace(ARTIFACT)
-    marker.write_text(identity.hexdigest())
+  spinner = None
+  try:
+    try:
+      from openpilot.common.spinner import Spinner
+      spinner = Spinner()
+      spinner.update("Preparing Scarab driving model\nThis can take up to 10 minutes")
+    except Exception:
+      traceback.print_exc()
+      if spinner is not None:
+        try:
+          spinner.close()
+        except Exception:
+          traceback.print_exc()
+      spinner = None
+    with tempfile.TemporaryDirectory(dir=ARTIFACT.parent, prefix='.scarab-') as directory:
+      output = Path(directory) / ARTIFACT.name
+      subprocess.run([sys.executable, runtime.__file__, '--onnx', str(ROOT / 'models/scarab.onnx'),
+                      '--output', str(output), '--camera-resolutions', '1928x1208', '1344x760'],
+                     env=env, check=True, timeout=600)
+      output.replace(ARTIFACT)
+      marker.write_text(identity.hexdigest())
+  finally:
+    if spinner is not None:
+      try:
+        spinner.close()
+      except Exception:
+        traceback.print_exc()
 
 
 def load(width, height, default, *, enable_shadow):
