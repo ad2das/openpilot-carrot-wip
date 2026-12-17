@@ -816,10 +816,14 @@ def _row_payload(row, data, fails):
   }
 
 
-def test_butter_real_offset_sweep():
+def test_butter_real_offset_sweep(monkeypatch):
   out_path = os.environ.get("BUTTER_REAL_SWEEP_OUT")
   if not out_path:
     pytest.skip("offset sweep runs only when BUTTER_REAL_SWEEP_OUT is set")
+  # Criterion f) re-runs the v3.1 suite criteria, which judge the ButterStop smoothing layer alone
+  # (test_butter_stop_maneuver does the same since 301f1d706); the final stop has its own gates in
+  # test_final_stop_sim.
+  monkeypatch.setattr(longcontrol, "FINAL_STOP_ENABLED", False)
   titles = {m.title for _, m in _CASES}
   missing = [t for t in _CAP_LEAD_DECEL if t not in titles]
   assert not missing, f"lead-decel titles missing from _CASES: {missing}"
