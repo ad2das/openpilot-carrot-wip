@@ -21,6 +21,7 @@ from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (
   CurveLaneHybrid, CausalMedian, HybridFrame, RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A,
 )
 from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuard
+from openpilot.selfdrive.controls.lib.s_arc_io import SArcShadow
 
 DEFAULT_SOURCE = Path(__file__).parents[1] / 'lib/lateral_planner.py'
 
@@ -118,6 +119,7 @@ def make_planner(param_value=0, source=None):
     'LateralMpc': StubMpc,
     'LanePlanner': StubLanePlanner,
     'LaneModelSpeedGuard': LaneModelSpeedGuard,
+    'SArcShadow': SArcShadow,
     'LaneCenterBlend': StubLaneCenterBlend,
     'CurveLaneHybrid': CurveLaneHybrid,
     'CausalMedian': CausalMedian,

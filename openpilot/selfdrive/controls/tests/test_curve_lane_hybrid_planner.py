@@ -27,6 +27,7 @@ from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (
   CurveLaneHybrid, CausalMedian, HybridFrame, RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A,
 )
 from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuard
+from openpilot.selfdrive.controls.lib.s_arc_io import SArcShadow
 
 SOURCE = Path(__file__).parents[1] / 'lib/lateral_planner.py'
 
@@ -186,6 +187,7 @@ def build_planner(lra=0, path_offset=0, curve_hybrid=True):
     'LateralMpc': StubMpc,
     'LanePlanner': StubLanePlanner,
     'LaneModelSpeedGuard': LaneModelSpeedGuard,
+    'SArcShadow': SArcShadow,
     'LaneCenterBlend': StubLaneCenterBlend,
     'CurveLaneHybrid': CurveLaneHybrid,
     'CausalMedian': CausalMedian,
@@ -506,7 +508,7 @@ def _p0_fields(lp):
           if k not in ('laneCenterBlendCurvature', 'curveHybridCurvature', 'curveHybridActive',
                        'curveHybridGuards', 'curveHybridSolveTime',
                        # the message stub's own members: not something publish() writes
-                       'position', 'solverState')}
+                       'position', 'solverState') and not k.startswith('sArc')}
 
 
 def test_hybrid_exception_is_contained_and_p0_is_unchanged(monkeypatch):

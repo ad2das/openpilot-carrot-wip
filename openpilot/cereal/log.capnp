@@ -1395,6 +1395,28 @@ struct LateralPlan @0xe1e9318e2ae8b51e {
   laneRecenterChecks @56 :UInt16;  # simultaneous diagnostic bits in lane_center_blend.py
   laneCenterStartTable @57 :List(Float64);  # pre-update learning state at planner startup
 
+  # S-arc compound-curve smoothing, SHADOW ONLY (s_arc_io.py): what it would command; nothing here is applied.
+  sArcStatus @58 :UInt8;            # 0 not run, 1 ran, 2 skipped (model array shapes), 3 exception (state reset)
+  sArcAlpha @59 :Float32;
+  sArcU @60 :Float32;               # would-be curvature add [1/m, +right]; NOT applied
+  sArcKArc @61 :Float32;
+  sArcKFf @62 :Float32;
+  sArcBeta @63 :Float32;
+  sArcKBarS @64 :Float32;
+  sArcAI @65 :Float32;
+  sArcABar @66 :Float32;
+  sArcMaxDev @67 :Float32;
+  sArcBits @68 :UInt32;             # bit i = s_arc.BIT_NAMES[i]
+  sArcEntryFail @69 :UInt16;        # bit i = s_arc.ENTRY_FAIL_NAMES[i]
+  sArcCok @70 :Bool;
+  sArcEntryOk @71 :Bool;
+  sArcIn @72 :List(Float32);        # s_arc_io.SARC_IN_KEYS order; empty unless sArcStatus == 1
+  sArcMs @73 :Float32;
+  sArcErrors @74 :UInt32;
+  sArcRadarMonoTime @75 :UInt64;    # sm.logMonoTime['radarState'] this frame used
+  sArcControlsMonoTime @76 :UInt64; # sm.logMonoTime['controlsState'] this frame used
+  sArcSrcFlags @77 :UInt16;         # s_arc_io.src_flags: bit 2i alive, bit 2i+1 valid of SRC_FLAG_SERVICES[i]
+
   struct SolverState {
     x @0 :List(List(Float32));
     u @1 :List(Float32);

@@ -18,6 +18,7 @@ from openpilot.selfdrive.controls.lib.lane_center_blend import (LaneCenterBlend,
                                                                 FIT_HORIZON_S, FIT_MIN_M)
 from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (CurveLaneHybrid, CausalMedian, HybridFrame,
                                                                 RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A)
+from openpilot.selfdrive.controls.lib.s_arc_io import SArcShadow
 from collections import deque
 
 TRAJECTORY_SIZE = 33
@@ -293,6 +294,7 @@ class LateralPlanner:
     self.hybrid_lagdelay = float('nan')
     self.hybrid_prev = False
     self.hybrid_errors = 0
+    self.sarc_shadow = SArcShadow()  # S-arc compound-curve smoothing: shadow only, logs, never applied
     # V4's own cost set: path/motion from the store, accel 0 (never the module globals).
     self.hybrid_path_cost = self.params.get_float("LatMpcPathCost") * 0.01
     self.hybrid_motion_cost = self.params.get_float("LatMpcMotionCost") * 0.01
@@ -714,6 +716,7 @@ class LateralPlanner:
     lateralPlan.curveHybridActive = bool(rec_enabled and self.curve_hybrid.on)
     lateralPlan.curveHybridGuards = int(self.curve_hybrid.guard_bits)
     lateralPlan.curveHybridSolveTime = float(self.hybrid_solve_ms)
+    self.sarc_shadow.step(sm, lateralPlan)
 
     # Record the actual inputs and internal state. Offline consumers must not
     # approximate recenter intent by looking for a nonzero curvature.

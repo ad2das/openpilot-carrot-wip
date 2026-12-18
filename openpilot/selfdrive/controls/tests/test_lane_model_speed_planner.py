@@ -11,6 +11,11 @@ from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (CurveLaneHybrid,
                                                                 PREWARM_ROAD_A, PREWARM_CURVE_A)
 
 
+class _NoShadow:
+  def step(self, sm, lp):
+    pass
+
+
 class StubMpc:
   def reset(self, x0):
     self.x_sol = np.zeros((33, 4))
@@ -86,6 +91,7 @@ def make_planner():
     'LateralMpc': StubMpc,
     'LanePlanner': StubLanePlanner,
     'LaneModelSpeedGuard': LaneModelSpeedGuard,
+    'SArcShadow': _NoShadow,
     'LaneCenterBlend': StubLaneCenterBlend,
     'dump_table': lambda table: '[]',
     'load_table': lambda text: None,
