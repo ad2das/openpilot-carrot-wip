@@ -88,6 +88,11 @@ LEAD_DIV = rl.Color(255, 255, 255, 46)
 LEAD_NUM_TOP = 35.0  # card top to the figures' cap line
 LEAD_CAPTION_GAP = 25.0  # figure baseline to the caption's cap line
 LEAD_LIFT = 22.0  # card bottom above the roof estimate
+# A state word (Signal Ready, AUTOHOLD, ...) rides on the lead's roof only once the lead has stayed this long, and
+# leaves it only after the lead has been gone this long; otherwise it sits over the path end. At a red light a far
+# car can blink in and out of the lead slot (12-19: 105 blinks in 100 s, the longest 0.95 s), which dragged the
+# word up and down the screen. The word describes our car, so a late move onto a real lead costs nothing.
+LEAD_PIN_S = 2.0
 # Speed tags over the other tracked cars: the same card, smaller, the radar state as a dot before the figure.
 TAG_SIZE_NEAR, TAG_SIZE_FAR = 46, 42
 TAG_H_NEAR, TAG_H_FAR = 64.0, 58.0
@@ -504,6 +509,15 @@ class ModelRenderer(Widget):
     self._carrot_path_fy = 0.0
     self._carrot_path_fwidth = 120.0
     self._carrot_path_alpha = 0.85
+    # Path-end anchor (never the lead) and the state word's own smoothed position (see LEAD_PIN_S).
+    self._carrot_end_fx = 0.0
+    self._carrot_end_fy = 0.0
+    self._carrot_end_fwidth = 120.0
+    self._carrot_lead_seen_since = None
+    self._carrot_lead_gone_since = None
+    self._carrot_card_on_lead = False
+    self._carrot_last_lead_roof = None
+    self._carrot_card_pos = None
 
     self._carrot_radar_track_id = -1
     self._carrot_lead_status = False
@@ -831,6 +845,7 @@ class ModelRenderer(Widget):
     idx = self._get_path_length_idx(line[:, 0], max_distance)
     y = float(line[idx, 1])
     z = float(line[idx, 2])
+    self._update_end_anchor_carrot(max_distance, y, z)
 
     if len(model.leadsV3) > 0 and model.leadsV3[0].prob > 0.5:
       self._carrot_vision_dist = model.leadsV3[0].x[0] - 1.52
@@ -860,6 +875,7 @@ class ModelRenderer(Widget):
     else:
       self._carrot_lead_closing = False
       self._carrot_lead_trend = 0
+    self._update_card_on_lead_carrot(self._carrot_lead_status, time.monotonic())
 
     left_pt = self._map_to_screen(max_distance, y - 1.2, z + 1.22)
     right_pt = self._map_to_screen(max_distance, y + 1.2, z + 1.22)
@@ -916,6 +932,52 @@ class ModelRenderer(Widget):
     else:
       self._carrot_lead_two_status = 0
 
+
+  def _update_end_anchor_carrot(self, distance: float, y: float, z: float) -> None:
+    """Smoothed roof point over the path end, built like the lead anchor but never moved by a lead."""
+    left_pt = self._map_to_screen(distance, y - 1.2, z + 1.22)
+    right_pt = self._map_to_screen(distance, y + 1.2, z + 1.22)
+    if left_pt is None or right_pt is None:
+      return
+    x = float(np.clip((left_pt[0] + right_pt[0]) / 2.0, 350.0, self._rect.width - 350.0))
+    yy = float(np.clip((left_pt[1] + right_pt[1]) / 2.0, 200.0, self._rect.height - 80.0))
+    width = float(np.clip(right_pt[0] - left_pt[0], 120.0, 800.0))
+    a = self._carrot_path_alpha
+    self._carrot_end_fx = self._carrot_end_fx * a + x * (1.0 - a)
+    self._carrot_end_fy = self._carrot_end_fy * a + yy * (1.0 - a)
+    self._carrot_end_fwidth = self._carrot_end_fwidth * a + width * (1.0 - a)
+
+  def _update_card_on_lead_carrot(self, lead: bool, now: float) -> None:
+    """On after the lead has been seen LEAD_PIN_S without a break, off after it has been gone LEAD_PIN_S."""
+    if lead:
+      self._carrot_lead_gone_since = None
+      if self._carrot_lead_seen_since is None:
+        self._carrot_lead_seen_since = now
+      if now - self._carrot_lead_seen_since >= LEAD_PIN_S:
+        self._carrot_card_on_lead = True
+    else:
+      self._carrot_lead_seen_since = None
+      if self._carrot_lead_gone_since is None:
+        self._carrot_lead_gone_since = now
+      if now - self._carrot_lead_gone_since >= LEAD_PIN_S:
+        self._carrot_card_on_lead = False
+
+  def _state_card_anchor_carrot(self, lead_x: float, lead_top: float) -> tuple[float, float]:
+    """Where a state word sits: the lead's roof while the lead is settled, else over the path end, eased between."""
+    if self._carrot_lead_status:
+      self._carrot_last_lead_roof = (lead_x, lead_top)
+    if self._carrot_card_on_lead and self._carrot_last_lead_roof is not None:
+      # Through a short dropout the word keeps the lead's last roof instead of dropping to the path end.
+      tx, ty = self._carrot_last_lead_roof
+    else:
+      tx, ty = self._carrot_end_fx, self._carrot_end_fy - self._carrot_end_fwidth * LEAD_ROOF
+    if self._carrot_card_pos is None:
+      self._carrot_card_pos = (tx, ty)
+    else:
+      a = self._carrot_path_alpha
+      px, py = self._carrot_card_pos
+      self._carrot_card_pos = (px * a + tx * (1.0 - a), py * a + ty * (1.0 - a))
+    return self._carrot_card_pos
 
   def _lead_runs_carrot(self) -> list[tuple]:
     """Readout contents: ('num'/'text'/'unit', text, size, colour); a ('bar',) splits the lead's speed from the gap.
@@ -982,8 +1044,13 @@ class ModelRenderer(Widget):
     runs = self._lead_runs_carrot()
     if not runs:
       self._lead_w = 0.0
+      self._carrot_card_pos = None
       return
     cols = self._lead_columns_carrot(runs)
+    if cols[0][0][0] == "text":
+      cx, car_top = self._state_card_anchor_carrot(cx, car_top)
+    else:
+      self._carrot_card_pos = None
     h = LEAD_STATE_H if cols[0][0][0] == "text" else LEAD_CARD_H
     target = self._lead_card_width(cols)
     # A figure gaining a digit widens the card at once; losing one eases it back.

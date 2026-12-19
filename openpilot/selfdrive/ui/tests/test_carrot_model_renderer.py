@@ -548,6 +548,15 @@ def lead_renderer(**overrides):
     "_carrot_lead_closing": False,
     "_carrot_lead_vrel": 0.0,
     "_carrot_lead_trend": 0,
+    "_carrot_path_alpha": 0.85,
+    "_carrot_end_fx": 960.0,
+    "_carrot_end_fy": 600.0,
+    "_carrot_end_fwidth": 200.0,
+    "_carrot_lead_seen_since": None,
+    "_carrot_lead_gone_since": None,
+    "_carrot_card_on_lead": False,
+    "_carrot_last_lead_roof": None,
+    "_carrot_card_pos": None,
   }
   for key, value in {**defaults, **overrides}.items():
     setattr(renderer, key, value)
@@ -710,6 +719,98 @@ def test_lead_card_shows_a_state_word_alone(monkeypatch):
 
   assert renderer._lead_capsule[4] == model_renderer.LEAD_STATE_H
   assert [d[0] for d in renderer._type.drawn] == ["오토홀드"]
+
+
+def _signal_wait_renderer(monkeypatch):
+  return card_renderer(monkeypatch, _carrot_long_active=True, _carrot_x_state=5, _carrot_v_ego=0.0,
+                       _carrot_traffic_state=1)
+
+
+def _end_roof(renderer):
+  return renderer._carrot_end_fx, renderer._carrot_end_fy - renderer._carrot_end_fwidth * model_renderer.LEAD_ROOF
+
+
+def test_signal_wait_stays_put_while_a_far_car_blinks_in_and_out_of_the_lead_slot(monkeypatch):
+  # 12-19 red light (route 576 seg 67-68): the lead blinked on 105 times in 100 s, the longest for 0.95 s.
+  renderer = _signal_wait_renderer(monkeypatch)
+  end_x, end_top = _end_roof(renderer)
+  lead_x, lead_top = 900.0, 380.0  # the far car's roof, well away from the path end
+  now, positions = 0.0, []
+  for on_s, off_s in [(0.05, 0.15), (0.95, 0.05), (0.3, 0.1), (0.75, 0.15), (0.05, 0.05)] * 6:
+    for lead, span in ((True, on_s), (False, off_s)):
+      for _ in range(max(1, round(span / 0.05))):
+        renderer._update_card_on_lead_carrot(lead, now)
+        renderer._layout_lead_capsule_carrot(lead_x if lead else end_x, lead_top if lead else end_top)
+        positions.append(renderer._lead_capsule[1:3])
+        now += 0.05
+
+  assert not renderer._carrot_card_on_lead
+  xs = [p[0] for p in positions]
+  mids = [p[1] for p in positions]
+  # Never pulled towards the blinking car: the word holds its place over the path end.
+  assert max(xs) - min(xs) < 1e-6
+  assert max(mids) - min(mids) < 1e-6
+  assert mids[0] == pytest.approx(end_top - model_renderer.LEAD_LIFT - model_renderer.LEAD_STATE_H / 2)
+
+
+def test_signal_wait_moves_onto_a_settled_lead_and_ignores_short_dropouts(monkeypatch):
+  renderer = _signal_wait_renderer(monkeypatch)
+  n = round(model_renderer.LEAD_PIN_S * 20)  # frames at 20 Hz in one pin time
+  for i in range(n):  # seen for one frame less than the pin time: not yet
+    renderer._update_card_on_lead_carrot(True, i / 20)
+  assert not renderer._carrot_card_on_lead
+  t = n / 20
+  renderer._update_card_on_lead_carrot(True, t)  # the full pin time without a break
+  assert renderer._carrot_card_on_lead
+  for i in range(1, 11):  # a 0.5 s dropout keeps it on the lead
+    renderer._update_card_on_lead_carrot(False, t + i / 20)
+  assert renderer._carrot_card_on_lead
+  t += 11 / 20
+  renderer._update_card_on_lead_carrot(True, t)
+  for i in range(1, n):  # gone for one frame less than the pin time: still on
+    renderer._update_card_on_lead_carrot(False, t + i / 20)
+  assert renderer._carrot_card_on_lead
+  renderer._update_card_on_lead_carrot(False, t + (n + 2) / 20)  # gone past the pin time: back to the path end
+  assert not renderer._carrot_card_on_lead
+
+
+def test_signal_wait_eases_onto_the_lead_roof_once_settled(monkeypatch):
+  renderer = _signal_wait_renderer(monkeypatch)
+  renderer._carrot_card_on_lead = True
+  renderer._carrot_lead_status = True
+  lead_x, lead_top = 900.0, 380.0
+  renderer._layout_lead_capsule_carrot(lead_x, lead_top)  # first frame starts at the target
+  for _ in range(60):
+    renderer._layout_lead_capsule_carrot(lead_x, lead_top)
+
+  cx, mid = renderer._lead_capsule[1:3]
+  assert cx == pytest.approx(lead_x)
+  assert mid == pytest.approx(lead_top - model_renderer.LEAD_LIFT - model_renderer.LEAD_STATE_H / 2)
+
+
+def test_signal_wait_keeps_the_lead_roof_through_a_dropout(monkeypatch):
+  renderer = _signal_wait_renderer(monkeypatch)
+  renderer._carrot_card_on_lead = True
+  renderer._carrot_lead_status = True
+  for _ in range(5):
+    renderer._layout_lead_capsule_carrot(900.0, 380.0)
+  held = renderer._lead_capsule[1:3]
+  # The lead drops out for a few frames; the caller then passes the path-end point.
+  renderer._carrot_lead_status = False
+  end_x, end_top = _end_roof(renderer)
+  for _ in range(5):
+    renderer._layout_lead_capsule_carrot(end_x, end_top)
+
+  assert renderer._lead_capsule[1:3] == pytest.approx(held)
+
+
+def test_figure_card_still_follows_the_lead_directly(monkeypatch):
+  renderer = card_renderer(monkeypatch, _carrot_radar_dist=30.0, _carrot_radar_track_id=0, _carrot_lead_status=True,
+                           _carrot_lead_speed=0.0, _carrot_card_pos=(1.0, 2.0))
+  renderer._layout_lead_capsule_carrot(900.0, 380.0)
+
+  assert renderer._lead_capsule[1] == 900.0
+  assert renderer._carrot_card_pos is None
 
 
 def test_lead_runs_vision_only_shows_vision_distance_with_tenths_up_close(monkeypatch):
