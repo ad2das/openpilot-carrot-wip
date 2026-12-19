@@ -134,17 +134,21 @@ function install_python_deps() {
 
   cd "$ROOT"
 
+  # Pinned: uv 0.14.0 rejects the locked capnproto wheel
+  # ("Invalid entry point name in [console_scripts]: capnpc-c++"). Unpin once that wheel is fixed.
+  export UV_PIN_VERSION="0.13.17"
+
   if ! command -v "uv" > /dev/null 2>&1; then
-    echo "installing uv..."
+    echo "installing uv ${UV_PIN_VERSION}..."
     # TODO: outer retry can be removed once https://github.com/axodotdev/cargo-dist/pull/2311 is merged
-    retry 3 sh -c 'curl --retry 5 --retry-delay 5 --retry-all-errors -LsSf https://astral.sh/uv/install.sh | UV_GITHUB_TOKEN="${GITHUB_TOKEN:-}" sh'
+    retry 3 sh -c 'curl --retry 5 --retry-delay 5 --retry-all-errors -LsSf "https://astral.sh/uv/${UV_PIN_VERSION}/install.sh" | UV_GITHUB_TOKEN="${GITHUB_TOKEN:-}" sh'
     UV_BIN="$HOME/.local/bin"
     PATH="$UV_BIN:$PATH"
   fi
 
-  echo "updating uv..."
+  echo "setting uv to ${UV_PIN_VERSION}..."
   # ok to fail, can also fail due to installing with brew
-  uv self update || true
+  uv self update "$UV_PIN_VERSION" || true
 
   echo "installing python packages..."
   uv sync --frozen --all-extras
