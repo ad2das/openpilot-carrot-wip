@@ -1,3 +1,6 @@
+// defined in panda/board/drivers/can_common.h on firmware; referenced by safety_hyundai_canfd.h
+bool safety_tx_buffered_for_fwd = false;
+
 void safety_tick_current_safety_config() {
   safety_tick(&current_safety_config);
 }
