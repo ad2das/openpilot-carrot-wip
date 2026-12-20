@@ -3,7 +3,7 @@ import pickle
 import numpy as np
 
 from openpilot.selfdrive.modeld.cheddar_runtime import CHECKPOINT, MODEL_SHA256, REVISION
-from openpilot.selfdrive.modeld.generic_model_runtime import GenericModelRuntime, host_input_layout, input_view, model_metadata
+from openpilot.selfdrive.modeld.generic_model_runtime import GenericModelRuntime, host_input_layout, model_metadata
 from openpilot.selfdrive.modeld.precompiled_artifact import prepare_jit
 
 
@@ -34,10 +34,8 @@ class CheddarAdapter(GenericModelRuntime):
     self.queues = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize()
                    for name, (shape, dtype, device) in self.specs.items() if name in self.state_pairs}
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize()
-                    for name, (shape, dtype, device) in bundle['output_specs'].items() if name not in self.state_pairs.values()}
-    for name, next_name in self.state_pairs.items():
-      state = self.queues[name]
-      self.outputs[next_name] = input_view(state._buffer(), state.shape, state.dtype)
+                    for name, (shape, dtype, device) in bundle['output_specs'].items()}
+    self.swap_states = True
     self.run_model = prepare_jit(bundle['run'])
     self.run_warp = prepare_jit(pickle.loads(bundle['warps'][(width, height)])['run'])
     self.compiled_copies = True

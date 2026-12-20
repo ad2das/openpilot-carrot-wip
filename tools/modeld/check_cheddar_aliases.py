@@ -20,6 +20,7 @@ def check(path):
     adapter.views['action_t'][:] = [.3, .3]
     for name in ('tfm', 'big_tfm'):
       adapter.views[name][:] = np.diag([1928 / 512, 1208 / 256, 1]).astype(np.float32)
+  reference.swap_states = False
   for name, next_name in reference.state_pairs.items():
     shape, dtype, device = reference.specs[name]
     reference.outputs[next_name] = Tensor(np.zeros(shape, dtype=dtype), device=device).realize()

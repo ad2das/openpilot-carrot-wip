@@ -154,3 +154,89 @@ def test_venus_frame_uses_only_image_planes_not_kernel_padding():
   np.testing.assert_array_equal(destination, source[:destination.size])
 
 
+def test_cheddar_adapter_swaps_state_buffers_each_run_and_resets_both(monkeypatch):
+  import base64
+  import pickle
+  import sys
+
+  class FakeTensor:
+    def __init__(self, array, device=None):
+      self.array = np.asarray(array)
+      self.shape, self.dtype = self.array.shape, self.array.dtype
+
+    def realize(self):
+      return self
+
+    def _buffer(self):
+      return self
+
+    def copy_from(self, other):
+      self.array[...] = other.array
+
+    def numpy(self):
+      return self.array
+
+  class FakeDevice:
+    synced = 0
+
+    def synchronize(self):
+      self.synced += 1
+
+  fake_device = FakeDevice()
+  monkeypatch.setitem(sys.modules, 'tinygrad', SimpleNamespace(Tensor=FakeTensor, Device={'CPU': fake_device}))
+  from openpilot.selfdrive.modeld import cheddar_adapter as adapter_module
+  monkeypatch.setattr(adapter_module, 'prepare_jit', lambda run: run)
+
+  states = {'state_img_q': ((2, 5, 6, 128, 256), 'uint8'),
+            'state_desire_q': ((132, 1, 8), 'float32'), 'state_feat_q': ((128, 1, 512), 'float32')}
+  inputs = {'new_img': ((2, 6, 128, 256), 'uint8', 'CPU'), 'desire': ((132, 1, 8), 'float32', 'CPU'),
+            'traffic_convention': ((1, 2), 'float32', 'CPU'), 'action_t': ((1, 2), 'float32', 'CPU')}
+  for name, (shape, dtype) in states.items():
+    inputs[name] = (shape, dtype, 'CPU')
+  outputs = {'outputs': ((2580,), 'float32', 'CPU')}
+  for name, (shape, dtype) in states.items():
+    outputs[f'next_{name}'] = (shape, dtype, 'CPU')
+  metadata = {'metadata': {'model_checkpoint': runtime.CHECKPOINT,
+                           'output_slices': base64.b64encode(pickle.dumps({'outputs': slice(0, 2580)})).decode()}}
+  bundle = {'model_sha256': runtime.MODEL_SHA256, 'runtime_revision': runtime.REVISION,
+            'input_specs': inputs, 'output_specs': outputs, 'metadata': metadata,
+            'run': object(), 'warps': {(1928, 1208): pickle.dumps({'run': object()})}}
+
+  adapter = adapter_module.CheddarAdapter(bundle, 1928, 1208)
+  assert adapter.swap_states is True
+  for name, next_name in adapter.state_pairs.items():
+    assert all(adapter.outputs[next_name]._buffer() is not queue._buffer() for queue in adapter.queues.values())
+  assert len({id(adapter.outputs[next_name]._buffer()) for next_name in adapter.state_pairs.values()}) == 3
+
+  adapter.host = FakeTensor(np.zeros_like(adapter.packed))
+  adapter.device_buffer = FakeTensor(np.zeros_like(adapter.packed))
+  adapter.transforms = FakeTensor(np.zeros((2, 3, 3), np.float32))
+  adapter.frames = FakeTensor(np.zeros((2, 1), np.uint8))
+  adapter.run_warp = lambda input_frame, M_inv: FakeTensor(np.zeros((2, 6, 128, 256), np.uint8))
+
+  def run_model(output_buffers, **queues):
+    for name, next_name in adapter.state_pairs.items():
+      output_buffers[next_name].array[...] = queues[name].array + 1
+    output_buffers['outputs'].array[...] = 7
+  adapter.run_model = run_model
+
+  initial = {name: (adapter.queues[name]._buffer(), adapter.outputs[next_name]._buffer())
+             for name, next_name in adapter.state_pairs.items()}
+  np.testing.assert_array_equal(adapter.run(), np.full(2580, 7, np.float32))
+  for name, next_name in adapter.state_pairs.items():
+    assert adapter.queues[name]._buffer() is initial[name][1]
+    assert adapter.outputs[next_name]._buffer() is initial[name][0]
+    assert adapter.queues[name].array.all()
+  np.testing.assert_array_equal(adapter.run(), np.full(2580, 7, np.float32))
+  for name, next_name in adapter.state_pairs.items():
+    assert adapter.queues[name]._buffer() is initial[name][0]
+    assert adapter.outputs[next_name]._buffer() is initial[name][1]
+
+  for name, next_name in adapter.state_pairs.items():
+    adapter.queues[name].array[...] = 3
+    adapter.outputs[next_name].array[...] = 5
+  adapter.reset_state()
+  for name, next_name in adapter.state_pairs.items():
+    assert not adapter.queues[name].array.any()
+    assert not adapter.outputs[next_name].array.any()
+  assert fake_device.synced == 1

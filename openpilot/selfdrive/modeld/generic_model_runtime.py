@@ -144,12 +144,14 @@ class GenericModelRuntime:
 
   def reset_state(self):
     from tinygrad import Device, Tensor
-    # Same initial zero state and buffer identities as construction; captured
-    # recurrent outputs must continue to alias their original inputs.
-    for name in self.state_pairs:
-      tensor = self.queues[name]
-      zeros = Tensor(np.zeros(tensor.shape, dtype=self.specs[name][1]), device='NPY')
-      tensor._buffer().copy_from(zeros._buffer())
+    # Zero the alias source only in alias mode; in swap mode the state and its
+    # next_state destination are distinct buffers and both banks start empty.
+    swap = getattr(self, 'swap_states', False)
+    for name, next_name in self.state_pairs.items():
+      tensors = (self.queues[name], self.outputs[next_name]) if swap else (self.queues[name],)
+      for tensor in tensors:
+        zeros = Tensor(np.zeros(tensor.shape, dtype=self.specs[name][1]), device='NPY')
+        tensor._buffer().copy_from(zeros._buffer())
     Device[self.device].synchronize()
 
   def run(self):
@@ -166,6 +168,9 @@ class GenericModelRuntime:
     dispatched, cpu_dispatched = time.monotonic(), time.thread_time()
     progress('output_read')
     result = self.outputs['outputs'].numpy().reshape(-1)
+    if getattr(self, 'swap_states', False):
+      for name, next_name in self.state_pairs.items():
+        self.queues[name], self.outputs[next_name] = self.outputs[next_name], self.queues[name]
     finished, cpu_finished = time.monotonic(), time.thread_time()
     # Call boundaries only: GPU work may finish in a later call. Do not insert
     # synchronizations that change pipelining or label these as kernel timings.
