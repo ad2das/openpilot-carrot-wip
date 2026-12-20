@@ -28,6 +28,7 @@ from openpilot.common.file_chunker import open_file_chunked
 from openpilot.selfdrive.modeld.camera_sync import FrameMeta, receive_camera_pair
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.signal_shadow import ShadowClient
+from openpilot.selfdrive.modeld import internal_model
 from openpilot.selfdrive.modeld.helpers import (get_tg_input_devices, load_oob, modeld_pkl_path,
                                                 refresh_usbgpu_device_cache, select_vision_streams, usbgpu_compiled_path,
                                                 usbgpu_pcie_not_ready, usbgpu_present, wait_for_usbgpu_present)
@@ -107,7 +108,7 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
                                                 lat_action_t)
   else:
     desired_accel = model_output['action'][0,1]
-    desired_curvature = model_output['action'][0,0] / (max(1.0, v_ego))**2
+    desired_curvature = model_output['action'][0,0] / (max(2.5, v_ego))**2
     #should_stop = (v_ego < 0.3 and desired_accel < 0.1)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   desired_velocity_now = smooth_value(desired_velocity_now, prev_action.desiredVelocity, LONG_SMOOTH_SECONDS)
@@ -121,6 +122,10 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
                                 desiredAcceleration=float(desired_accel),
                                 shouldStop=bool(should_stop),
                                 desiredVelocity=float(desired_velocity_now))
+
+def is_isolated_internal(model) -> bool:
+  return bool(getattr(getattr(model, 'small', model), 'isolated_runtime', False))
+
 
 class ModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
@@ -253,7 +258,7 @@ def main(demo=False):
   # on core 6 instead of idling in the VisionIPC poll loop first.
   preloaded_internal_jits = None
   preload_dt = 0.0
-  if not USBGPU:
+  if not USBGPU and internal_model.internal_id() == 'cd210':
     preload_start = time.monotonic()
     cloudlog.warning("preloading internal model while waiting for camerad")
     preloaded_internal_jits = load_oob(open_file_chunked(modeld_pkl_path(False)))
@@ -338,10 +343,15 @@ def main(demo=False):
   # Keep the internal-GPU model ready so a USB disconnect or runtime error does
   # not take modeld down while driving.
   phase_start = time.monotonic()
-  small_model = ModelState(vipc_client_main.width, vipc_client_main.height, False,
-                           jits=preloaded_internal_jits) if model is None or USBGPU else None
+  small_model = internal_model.load(
+    vipc_client_main.width, vipc_client_main.height,
+    lambda w, h, usb, enable_shadow: ModelState(w, h, usb, jits=preloaded_internal_jits),
+    enable_shadow=True) if model is None or USBGPU else None
   cloudlog.warning("model startup internal model: %.3fs, loaded=%s",
                    preload_dt + (time.monotonic() - phase_start), small_model is not None)
+  cloudlog.event("modeld_internal_model",
+                 backend=type(small_model).__name__ if small_model is not None else None,
+                 **internal_model.status())
   if model is None:
     model = small_model
   # Keep the existing eGPU selection unchanged. A separate USB owner handles
@@ -492,6 +502,10 @@ def main(demo=False):
     try:
       model_output = model.run(bufs, transforms, inputs, prepare_only)
     except Exception:
+      if is_isolated_internal(model):
+        cloudlog.exception("internal Scarab failed, CD210 for the rest of this boot")
+        internal_model.internal_failed()
+        raise
       if not params.get_bool("UsbGpuActive") or small_model is None:
         raise
       cloudlog.exception("eGPU model failed, falling back to internal GPU")
@@ -505,7 +519,13 @@ def main(demo=False):
       # Run the already-loaded internal model for this same camera frame. A
       # missing modelV2 frame during fallback can otherwise cascade into a
       # misleading communication/CAN error while selfdrived waits for modeld.
-      model_output = model.run(bufs, transforms, inputs, prepare_only)
+      try:
+        model_output = model.run(bufs, transforms, inputs, prepare_only)
+      except Exception:
+        if is_isolated_internal(model):
+          cloudlog.exception("internal Scarab failed during eGPU fallback, CD210 for the rest of this boot")
+          internal_model.internal_failed()
+        raise
     mt2 = time.perf_counter()
     inference_cpu_ms = (time.thread_time() - inference_cpu_start) * 1000
     model_execution_time = mt2 - mt1
@@ -574,7 +594,7 @@ def main(demo=False):
         cloudlog.warning("eGPU first model output published; startup complete")
     last_vipc_frame_id = meta_main.frame_id
     diagnostics.record(
-      context={'backend': type(model).__name__, 'usbgpu': model.usbgpu, 'frame_id': meta_main.frame_id},
+      context={'backend': type(getattr(model, 'small', model)).__name__, 'usbgpu': model.usbgpu, 'frame_id': meta_main.frame_id},
       camera_wait_ms=(camera_ready - loop_start) * 1000,
       camera_age_at_run_ms=camera_age_at_run_ms,
       inference_ms=model_execution_time * 1000, inference_thread_cpu_ms=inference_cpu_ms,

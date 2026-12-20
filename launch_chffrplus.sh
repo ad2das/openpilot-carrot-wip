@@ -914,6 +914,7 @@ function launch {
     carrot_drop_fastpath_stamp
     show_startup_failure "Native Params do not match this checkout"
   fi
+  python3 -m openpilot.selfdrive.modeld.internal_model || show_startup_failure "Internal model selection failed"
   if [ "$fast_boot" = "0" ]; then
     # All build steps succeeded: remember this exact checkout so the next boot
     # can take the fast path. The build has finished, so the fingerprint now
