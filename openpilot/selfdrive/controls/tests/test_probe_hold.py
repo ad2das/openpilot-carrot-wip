@@ -217,8 +217,11 @@ def test_t3_prefix(monkeypatch):
   out_h, c_h = results[2]
   out_0, c_0 = results[0]
   assert c_h is not None and c_0 == c_h
-  assert np.array_equal(out_h[:c_h + 1], out_0[:c_h + 1])
-  assert np.all(out_h[c_h + 1:] <= out_0[c_h + 1:] + 1e-12)
+  # Bit-identical through C-1; at C the bookkeeping confirms the hold before the output branch,
+  # so C55 switches to the confirmed ramp there and H may already be stronger (but never weaker).
+  assert np.array_equal(out_h[:c_h], out_0[:c_h])
+  assert np.all(out_h[c_h:] <= out_0[c_h:] + 1e-12)
+  assert out_h[c_h] < out_0[c_h]   # this law stop sits below the floor before C: H starts at C
 
 
 # ---------------------------------------------------------------------------
