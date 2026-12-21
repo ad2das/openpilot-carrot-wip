@@ -69,7 +69,8 @@ STOP_LAW_LOG_RESET_V = 4.0                      # m/s, re-arms the once-per-stop
 # On-road A/B probe for confirmed post-standstill hold (Arm H, Palisade StopLaw only).
 # PROBE_H_PHASE_OVERRIDE: None = per-boot 0/1 parity, 0/1 = fixed.
 # 0 = OFF (C55 identity), 1 = ALTERNATE A/H per direct StopLaw->stopping episode, 2 = FORCE_H, 3 = FORCE_A (tests/replay)
-PROBE_H_MODE = 1
+# Off: every stop gets the same hold, so the early start of the stop law (stop_law.py V_LATE) can be judged before/after.
+PROBE_H_MODE = 0
 PROBE_H_EXPIRY_UTC = 1803049200   # 2027-02-20 00:00 KST: the probe switches itself off
 PROBE_H_PHASE_OVERRIDE = None
 PROBE_H_STAGE1_U = -0.50       # m/s^2, fast ramp ceiling (matches C55 HOLD_RAMP)
