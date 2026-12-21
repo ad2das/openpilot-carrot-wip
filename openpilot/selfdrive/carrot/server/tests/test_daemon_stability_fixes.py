@@ -137,6 +137,8 @@ def test_time_sync_rejects_traversal_and_uses_argv_with_timeout(tmp_path, monkey
   seoul.write_bytes(b"TZif2")
   monkeypatch.setattr(time_sync, "ZONEINFO_ROOT", str(zone_root))
 
+  installed = []
+  monkeypatch.setattr(time_sync, "install_zone", lambda name: installed.append(name) or True)
   res = time_sync.sync_system_time_from_browser(1_700_000_000_000, "Asia/Seoul")
   assert res["ok"] is True
   assert res["applied"] is True
@@ -146,6 +148,7 @@ def test_time_sync_rejects_traversal_and_uses_argv_with_timeout(tmp_path, monkey
     assert not kwargs.get("shell", False)
     assert kwargs.get("timeout") == time_sync.SUBPROCESS_TIMEOUT_SEC
   assert calls[-1][0][:4] == ["sudo", "env", "TZ=UTC", "date"]
+  assert installed == ["Asia/Seoul"]
 
 
 def test_api_time_sync_rejects_bool_and_non_finite_epoch_ms():
@@ -220,7 +223,7 @@ def test_carrot_serv_set_time_invalid_timezone_preserves_localtime_and_uses_time
 
   monkeypatch.setattr(carrot_serv.subprocess, "run", fake_run)
   serv = carrot_serv.CarrotServ.__new__(carrot_serv.CarrotServ)
-  serv.params = SimpleNamespace(put=lambda k, v: puts.append((k, v)))
+  serv.params = SimpleNamespace(put=lambda k, v: puts.append((k, v)), get=lambda k: None)
 
   # Invalid traversal timezone must NEVER call rm/ln on /data/etc/localtime
   serv.set_time(1_700_000_000, "../../../etc/passwd")
@@ -231,6 +234,54 @@ def test_carrot_serv_set_time_invalid_timezone_preserves_localtime_and_uses_time
   assert not kwargs.get("shell", False)
   assert kwargs.get("timeout") == 10
   assert kwargs.get("env", {}).get("TZ") == "UTC"
+
+
+def test_carrot_serv_set_time_localtime_regular_file(tmp_path, monkeypatch):
+  from openpilot.selfdrive.carrot import carrot_serv
+  import time
+
+  timezone_calls = []
+  subprocess_calls = []
+
+  def fake_apply(tz, source, params):
+    timezone_calls.append((tz, source))
+    return True
+
+  def fake_run(cmd, **kwargs):
+    subprocess_calls.append((cmd, kwargs))
+    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+  monkeypatch.setattr(carrot_serv, "apply_timezone", fake_apply)
+  monkeypatch.setattr(carrot_serv.subprocess, "run", fake_run)
+  serv = carrot_serv.CarrotServ.__new__(carrot_serv.CarrotServ)
+  serv.params = SimpleNamespace(put=lambda k, v: None, get=lambda k: None)
+
+  # (a) stale clock: apply timezone once and set date once
+  serv.set_time(1_700_000_000, "Asia/Seoul")
+  assert timezone_calls == [("Asia/Seoul", "app")]
+  assert len(subprocess_calls) == 1
+
+  # (b) fresh clock, non-empty regular localtime file: no work
+  timezone_calls.clear()
+  subprocess_calls.clear()
+  regular = tmp_path / "localtime_regular"
+  regular.write_bytes(b"TZif2")
+  monkeypatch.setattr(carrot_serv, "LOCALTIME_PATH", regular)
+  serv.set_time(int(time.time()), "Asia/Seoul")
+  assert timezone_calls == []
+  assert subprocess_calls == []
+
+  # (c) fresh clock, localtime is a symlink: reinstall zone, no date call
+  timezone_calls.clear()
+  subprocess_calls.clear()
+  target = tmp_path / "localtime_target"
+  target.write_bytes(b"TZif2")
+  link = tmp_path / "localtime_link"
+  os.symlink(str(target), str(link))
+  monkeypatch.setattr(carrot_serv, "LOCALTIME_PATH", link)
+  serv.set_time(int(time.time()), "Asia/Seoul")
+  assert timezone_calls == [("Asia/Seoul", "app")]
+  assert subprocess_calls == []
 
 
 def test_carrot_man_make_tmux_data_uses_timeout(monkeypatch):

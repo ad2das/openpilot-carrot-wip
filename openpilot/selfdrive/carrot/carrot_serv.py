@@ -16,6 +16,8 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.params import Params
 from openpilot.common.filter_simple import MyMovingAverage
 from openpilot.system.hardware import PC, TICI
+from openpilot.system.timezone_helper import apply_timezone
+from openpilot.system.zone_file import LOCALTIME_PATH
 from openpilot.selfdrive.navd.helpers import Coordinate
 from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
@@ -2207,68 +2209,26 @@ class CarrotServ:
 
     pm.send('navInstructionCarrot', inst)
 
-  def _update_system_time(self, epoch_time_remote, timezone_remote):
-    epoch_time = int(time.time())
-    if epoch_time_remote > 0:
-      epoch_time_offset = epoch_time_remote - epoch_time
-      print(f"epoch_time_offset = {epoch_time_offset}")
-      if abs(epoch_time_offset) > 60:
-        os.system(f"sudo timedatectl set-timezone {timezone_remote}")
-        formatted_time = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(epoch_time_remote))
-        print(f"Setting system time to: {formatted_time}")
-        os.system(f'sudo date -s "{formatted_time}"')
-
   def set_time(self, epoch_time, timezone):
     import datetime
     try:
       new_time = datetime.datetime.fromtimestamp(epoch_time, tz=datetime.timezone.utc)
     except (OSError, OverflowError, TypeError, ValueError):
       return
-    localtime_path = "/data/etc/localtime"
-
-    no_timezone = False
-    try:
-      if os.path.getsize(localtime_path) == 0:
-        no_timezone = True
-    except (FileNotFoundError, OSError):
-      no_timezone = True
 
     diff = datetime.datetime.now(datetime.timezone.utc) - new_time
-    if abs(diff) < datetime.timedelta(seconds=10) and not no_timezone:
-      #print(f"Time diff too small: {diff}")
+    close = abs(diff) < datetime.timedelta(seconds=10)
+    # AGNOS 20.8 boot.service fails on a symlinked localtime: it must be a non-empty regular file.
+    if close and not LOCALTIME_PATH.is_symlink() and LOCALTIME_PATH.is_file() and LOCALTIME_PATH.stat().st_size:
       return
 
     print(f"Setting time to {new_time}, diff={diff}")
     tz_clean = str(timezone or "").strip()
-    zoneinfo_root = os.path.realpath("/usr/share/zoneinfo")
-    zoneinfo_path = None
-    if tz_clean and "\x00" not in tz_clean and not tz_clean.startswith("/") and "\\" not in tz_clean:
-      if not any(part in ("", ".", "..") for part in tz_clean.split("/")):
-        candidate = os.path.realpath(os.path.join(zoneinfo_root, tz_clean))
-        try:
-          if os.path.commonpath([zoneinfo_root, candidate]) == zoneinfo_root and candidate != zoneinfo_root and os.path.isfile(candidate):
-            zoneinfo_path = candidate
-        except ValueError:
-          zoneinfo_path = None
-
-    if zoneinfo_path is not None:
-      if os.path.exists(localtime_path) or os.path.islink(localtime_path):
-        try:
-          subprocess.run(["sudo", "rm", "-f", localtime_path], check=True, timeout=10)
-          print(f"Removed existing file or link: {localtime_path}")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
-          print(f"Error removing {localtime_path}: {e}")
-          return
-      try:
-        subprocess.run(["sudo", "ln", "-s", zoneinfo_path, localtime_path], check=True, timeout=10)
-        print(f"Timezone successfully set to: {tz_clean}")
-        # 앱이 보낸 타임존은 최고 우선순위로 기록 -> timed.py의 wifi/gps 추정이 덮어쓰지 않음
-        self.params.put("TimezoneName", tz_clean)
-        self.params.put("TimezoneSource", "app")
-      except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
-        print(f"Failed to set timezone to {tz_clean}: {e}")
-    else:
+    # apply_timezone validates the name (zone_file.zone_path), writes a regular file and records TimezoneName/Source.
+    if not apply_timezone(tz_clean, "app", self.params):
       print(f"Skipping invalid timezone: {timezone!r}")
+    if close:
+      return
 
     formatted_time = new_time.strftime("%Y-%m-%d %H:%M:%S")
     try:
@@ -2297,8 +2257,6 @@ class CarrotServ:
 
         if not PC:
           self.set_time(int(epoch), timezone_remote)
-
-      #self._update_system_time(int(json.get("epochTime")), timezone_remote)
 
     if "carrotCmd" in json:
       #print(json.get("carrotCmd"), json.get("carrotArg"))
