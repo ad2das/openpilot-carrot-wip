@@ -669,7 +669,7 @@ class LongControl:
       self._stop_logged = False
       self._stop_drop_logged = False
     if u is not None and not was_on and not self._stop_logged:
-      cloudlog.event("butterStopLaw", vEgo=v_ego, dStop=float(ctl.d_stop), q=float(ctl.q))
+      cloudlog.event("butterStopLaw", vEgo=v_ego, dStop=float(ctl.d_stop), q=float(ctl.q), late=bool(ctl.late))
       self._stop_logged = True
     elif u is None and was_on and not self._stop_drop_logged:
       cloudlog.event("butterStopLawDrop", why=str(ctl.why), vEgo=v_ego)

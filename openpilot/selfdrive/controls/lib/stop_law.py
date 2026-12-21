@@ -293,6 +293,14 @@ CFG = dict(
   LEAD_RAW_ALLOW=0.5,  # m (butter_stop.LEAD_RAW_ALLOW)
   JUMP_VERIFY_S=0.5,   # s (butter_stop.LeadPosFilter.JUMP_VERIFY_S)
   TOL_LOCK=0.3,        # m, once locked the hold may run this far past the stop point before braking firmer than A_H
+  # Late approach: at V_ENTER most over-braked stops already need 1.4-1.9 x |A_H|, too late to arrive at A_H. Such a stop
+  # may start earlier. Above V_ENTER it only adds braking to the plan, and it aims GAP_LATE farther back.
+  V_LATE=5.5,          # m/s, a late approach may start the law at or below this speed ...
+  Q_LATE_LO=1.0,       # ... while the needed decel / |A_H| stays inside [Q_LATE_LO, Q_LATE_HI] ...
+  Q_LATE_HI=2.0,       # ... (above it the plan and the driver own the approach) ...
+  T_LATE=0.2,          # s, ... for this long
+  V_LATE_EXIT=6.0,     # m/s, replaces V_EXIT until the car is down to V_ENTER
+  GAP_LATE=0.1,        # m, extra rest gap of a stop started this way
 )
 UH_KEEP = 64           # applied-command history kept for seeding the law (>= ND + 1)
 
@@ -368,6 +376,9 @@ class StopCtl:
     self.t_creep = 0.0
     self.t_plan_go = 0.0
     self.creep_lock = False  # set by a lead_go drop: no new start until idle, lead loss, v > V_EXIT or v_lead < VL_REIN
+    self.t_late = 0.0        # time the late-approach gate has held
+    self.late = False        # this stop started above V_ENTER ...
+    self.late_fast = False   # ... and is still above it: the command is never softer than u_plan
     # telemetry
     self.d_eff = None
     self.d_stop = float("nan")
@@ -392,6 +403,9 @@ class StopCtl:
     self.x_creep_ref = None
     self.t_creep = 0.0
     self.t_plan_go = 0.0
+    self.t_late = 0.0
+    self.late = False
+    self.late_fast = False
     self.creep_lock = why == "lead_go"
 
   def idle(self):
@@ -415,7 +429,8 @@ class StopCtl:
       return None
     d_eff = self.filt.update(d_rel, self.s_ego)
     self.d_eff = d_eff
-    d_stop = d_eff - v * c["T_RADAR"] - c["GAP"]
+    gap = c["GAP"] + (c["GAP_LATE"] if self.late else 0.0)
+    d_stop = d_eff - v * c["T_RADAR"] - gap
     den = d_stop - X_CORR
     if den < DEN_FLOOR:
       den = DEN_FLOOR
@@ -426,7 +441,12 @@ class StopCtl:
       if self.creep_lock and (v > c["V_EXIT"] or v_lead < c["VL_REIN"]):
         self.creep_lock = False
       lead_stopping = v_lead < c["VL_STILL"] or (v_lead < c["VL_IN"] and (v - v_lead) >= c["DV_ENTER"])
-      if not (c["V_ENTER_MIN"] < v <= c["V_ENTER"] and lead_stopping and d_rel >= c["D_MIN"]
+      if v <= c["V_LATE"] and lead_stopping and c["Q_LATE_LO"] <= q <= c["Q_LATE_HI"]:
+        self.t_late += DT
+      else:
+        self.t_late = 0.0
+      late = v > c["V_ENTER"] and self.t_late >= c["T_LATE"] - 1e-9
+      if not (c["V_ENTER_MIN"] < v and (v <= c["V_ENTER"] or late) and lead_stopping and d_rel >= c["D_MIN"]
               and q >= c["Q_ENTER"] and (a_target < 0.0 or not c["NEED_PLAN_BRAKE"])
               and len(self.uh) >= ND + 1 and not self.creep_lock):
         return None
@@ -438,11 +458,15 @@ class StopCtl:
       self.u_ease_cap = U_EASE_MAX
       self.ease_acted = False
       self.n_enter += 1
+      self.late = late
+      self.late_fast = late
       self.vl_min = v_lead if v_lead > 0.0 else 0.0
       self.x_creep_ref = self.filt.x_f
       self.t_creep = 0.0
       self.t_plan_go = 0.0
     else:
+      if v <= c["V_ENTER"]:
+        self.late_fast = False
       if v_lead >= c["VL_OUT"]:
         self._drop("lead_go")
         return None
@@ -466,7 +490,7 @@ class StopCtl:
           and self.filt.x_f - self.x_creep_ref >= c["DX_CREEP"]):
         self._drop("lead_go")
         return None
-      if v > c["V_EXIT"]:
+      if v > (c["V_LATE_EXIT"] if self.late_fast else c["V_EXIT"]):
         self._drop("fast")
         return None
     if v < c["V_FLAG"]:
@@ -491,7 +515,7 @@ class StopCtl:
       self._drop("plan_go")
       return None
     d_min_live = d_eff if d_eff < d_rel else d_rel
-    d_ease_min = max(c["D_MIN"] + 0.5, c["GAP"] - EASE_GAP_MARGIN)
+    d_ease_min = max(c["D_MIN"] + 0.5, gap - EASE_GAP_MARGIN)
     room_ease = d_eff - v * c["T_RADAR"] - d_ease_min   # filtered like d_stop (:377); a raw dip is the hard veto below
     ease_veto = d_min_live < d_ease_min or room_ease <= 0.05 or v_lead < EASE_VL_CLOSE
     u_kin = None
@@ -522,15 +546,17 @@ class StopCtl:
         self.ease_acted = True
     else:
       u = self.law.step(v, a, d_stop)
-    # Lead guard: only when stopping short of D_MIN needs more than |A_H|. It never eases.
+    # Lead guard: only when stopping short of D_MIN needs more than |A_H|. It never eases. An early start inside its q
+    # window is already firming toward more than g at DU_LIM, so the guard would only turn that ramp into a step.
     room = d_min_live - c["D_MIN"]
     g = -v * v / (2.0 * (room if room > 0.05 else 0.05))
-    if g < A_H and g < u:
+    if g < A_H and g < u and not (self.late_fast and q <= c["Q_LATE_HI"]):
       u = g
       self.ease_aborted = True
       self.n_guard += 1
-    # Plan floor: in a late approach (q above Q_PLAN) the command is never softer than the ordinary path.
-    if q > c["Q_PLAN"] and u_plan < u:
+    # Plan floor: in a late approach (q above Q_PLAN, or started early and still above V_ENTER) the command is never
+    # softer than the ordinary path.
+    if (q > c["Q_PLAN"] or self.late_fast) and u_plan < u:
       u = u_plan
       self.n_plan += 1
     self.u_out = u

@@ -675,6 +675,148 @@ def test_p6_plan_floor():
   assert u > -3.0
 
 
+# --- late approach: a stop that already needs 1-2 x |A_H| may start the law between V_ENTER and V_LATE ---
+def _late_d(v, q, gap=C["GAP"]):
+  """Radar range at which the needed decel is q * |A_H| at speed v."""
+  return gap + v * C["T_RADAR"] + S.X_CORR + v * v / (2.0 * q * -S.A_H)
+
+
+def _late_ctl(**kw):
+  """StopCtl without the lead position filter lag, so a frozen range is a frozen q."""
+  return K.StopCtl(TAU_LEAD=S.DT, **kw)
+
+
+def _late_run(ctl, n, v=5.0, q=1.5, **kw):
+  """n ticks at a frozen speed and range; returns the first tick (1-based) that owned the command."""
+  _warm(ctl)
+  for k in range(n):
+    u = _tick(ctl, v=v, d_rel=_late_d(v, q), **kw)
+    if u is not None:
+      return k + 1, u
+    ctl.commit(-0.8)
+  return None, None
+
+
+def test_late_starts_after_its_gate_held():
+  n_gate = round(C["T_LATE"] / S.DT)
+  for v in (C["V_ENTER"] + 0.01, 5.0, C["V_LATE"]):
+    for q in (1.01, 1.5, 1.99):
+      c = _late_ctl()
+      k, u = _late_run(c, 3 * n_gate, v=v, q=q)
+      assert k == n_gate and c.late and c.late_fast and c.n_enter == 1
+      assert abs(u + 0.8) <= S.DU_LIM * S.DT + 1e-12
+
+
+@pytest.mark.parametrize("kw", [dict(q=0.98), dict(q=2.02), dict(v=C["V_LATE"] + 0.01), dict(v_lead=C["VL_IN"]),
+                                dict(a_target=0.0), dict(allow=False), dict(lead_status=False)])
+def test_late_gate_blocks(kw):
+  c = _late_ctl()
+  assert _late_run(c, 100, **kw) == (None, None) and c.law is None and not c.late
+
+
+def test_late_gate_must_hold_without_a_break():
+  c = _late_ctl()
+  _warm(c)
+  n_gate = round(C["T_LATE"] / S.DT)
+  for k in range(4 * n_gate):
+    q = 0.98 if k % (n_gate - 1) == n_gate - 2 else 1.02   # < LEAD_JUMP_M apart, so the lead filter follows
+    assert _tick(c, v=5.0, d_rel=_late_d(5.0, q)) is None
+    c.commit(-0.8)
+  # A lost lead clears it too.
+  c = _late_ctl()
+  _warm(c)
+  for k in range(4 * n_gate):
+    assert _tick(c, v=5.0, d_rel=_late_d(5.0, 1.5), lead_status=k % (n_gate - 1) != n_gate - 2) is None
+    c.commit(-0.8)
+
+
+def test_late_only_adds_braking_above_v_enter():
+  c = _late_ctl()
+  _, u = _late_run(c, 40, u_plan=-1.9)
+  assert u == -1.9 and c.n_plan == 1                     # the plan brakes harder: the plan stays
+  c.commit(u)
+  u = _tick(c, v=5.0, d_rel=_late_d(5.0, 1.5), u_plan=-0.2)
+  assert u < -0.2 and c.n_plan == 1                      # the law brakes harder: the law
+  c.commit(u)
+  u = _tick(c, v=C["V_ENTER"], d_rel=_late_d(C["V_ENTER"], 1.5), u_plan=-3.0)
+  assert u > -3.0 and c.late and not c.late_fast         # from V_ENTER down the law owns the command, as before
+
+
+def test_late_lead_guard():
+  # Inside the q window the start ramps at DU_LIM; a lead that jumps closer still gets the guard at once.
+  c = _late_ctl()
+  _, u = _late_run(c, 40, v=C["V_LATE"], q=1.95)
+  for _ in range(20):
+    u_prev = u
+    c.commit(u)
+    u = _tick(c, v=C["V_LATE"], d_rel=_late_d(C["V_LATE"], 1.95))
+    assert u_prev - u <= S.DU_LIM * S.DT + 1e-12
+  assert c.n_guard == 0
+  c.commit(u)
+  u = _tick(c, v=C["V_LATE"], d_rel=8.0)
+  assert c.n_guard == 1 and u == pytest.approx(-C["V_LATE"] ** 2 / (2.0 * (8.0 - C["D_MIN"])))
+
+
+def test_late_exit_speed_and_reset():
+  c = _late_ctl()
+  _late_run(c, 40)
+  assert _tick(c, v=C["V_LATE_EXIT"], d_rel=_late_d(5.0, 1.5)) is not None
+  assert _tick(c, v=C["V_LATE_EXIT"] + 0.01, d_rel=_late_d(5.0, 1.5)) is None and c.why == "fast"
+  assert not c.late and not c.late_fast and c.t_late == 0.0
+  c = _late_ctl()
+  _late_run(c, 40)
+  assert _tick(c, v=C["V_ENTER"], d_rel=_late_d(C["V_ENTER"], 1.5)) is not None
+  assert _tick(c, v=C["V_EXIT"] + 0.01, d_rel=_late_d(4.0, 1.5)) is None and c.why == "fast"
+
+
+def test_late_stop_aims_farther_back():
+  c = _late_ctl()
+  _late_run(c, 40)
+  _tick(c, v=5.0, d_rel=_late_d(5.0, 1.5))
+  assert c.d_stop == pytest.approx(c.d_eff - 5.0 * C["T_RADAR"] - C["GAP"] - C["GAP_LATE"], abs=1e-12)
+  c.idle()
+  _warm(c)
+  _tick(c)                                               # an ordinary stop right after it aims at GAP again
+  assert not c.late and c.d_stop == pytest.approx(c.d_eff - 3.0 * C["T_RADAR"] - C["GAP"], abs=1e-12)
+
+
+def _closed_loop(ctl, v, gap, u0, a0=None, n=1500, plan=lambda v, d: -0.8):
+  """First-order brake plant behind a parked lead; returns [(v, u, u_plan, law owned)], final gap."""
+  a, hist, out = u0 if a0 is None else a0, [u0] * (S.ND + 1), []
+  _warm(ctl, u=u0)
+  for _ in range(n):
+    up = plan(v, gap)
+    u = ctl.update(True, v, a, True, gap + v * C["T_RADAR"], 0.0, min(up, -0.01), up)
+    out.append((v, up if u is None else u, up, u is not None))
+    ctl.commit(out[-1][1])
+    hist.append(out[-1][1])
+    a += (S.G * hist[-1 - S.ND] + S.C - a) * S.BETA
+    v = max(0.0, v + min(a, 0.0) * S.DT)
+    gap -= v * S.DT
+    if v <= 0.0:
+      break
+  return out, gap
+
+
+def test_late_off_and_ordinary_stops_are_unchanged():
+  # An ordinary approach (q < 1 all the way down to V_ENTER) must not see the new gate at all.
+  plan = lambda v, d: -v * v / (2.0 * max(0.5, d - 5.6))
+  a = _closed_loop(K.StopCtl(), 6.0, 40.0, -0.4, plan=plan)
+  b = _closed_loop(K.StopCtl(T_LATE=INF), 6.0, 40.0, -0.4, plan=plan)
+  assert a == b and any(x[3] for x in a[0])
+
+
+@pytest.mark.parametrize("q0", [1.2, 1.5, 1.8])
+def test_late_stop_arrives_softer_and_no_closer(q0):
+  # The plan brakes too little until V_ENTER: today's start arrives over-braked.
+  run = lambda **kw: _closed_loop(K.StopCtl(**kw), 5.4, _late_d(5.4, q0) - 5.4 * C["T_RADAR"], -0.7, plan=lambda v, d: -0.7)
+  new, gap_new = run()
+  old, gap_old = run(T_LATE=INF)
+  hard = lambda tr: min(u for v, u, _, _ in tr if v < C["V_ENTER"])
+  assert hard(new) > hard(old) and gap_new >= gap_old - 0.02
+  assert all(u <= up + 1e-12 for v, u, up, own in new if own and v > C["V_ENTER"])
+
+
 def test_p7_commit_feeds_applied_command_back():
   c = K.StopCtl()
   _warm(c)
