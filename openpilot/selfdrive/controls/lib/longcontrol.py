@@ -1,4 +1,5 @@
 import math
+import time
 import numpy as np
 from openpilot.cereal import car
 from opendbc.car.hyundai.values import CAR as HYUNDAI_CAR, HyundaiFlags
@@ -64,6 +65,56 @@ STOP_LAW_RELEASE_JERK = 2.0                     # m/s^3, relax rate back to the 
 STOP_LAW_RELEASE_GO_JERK = 4.0                  # m/s^3, faster brake release when plan actively requests acceleration
 STOP_LAW_GO_JERK = 3.0                          # m/s^3, positive accel slew after brake release finishes (no 1-tick surge)
 STOP_LAW_LOG_RESET_V = 4.0                      # m/s, re-arms the once-per-stop log events
+
+# On-road A/B probe for confirmed post-standstill hold (Arm H, Palisade StopLaw only).
+# PROBE_H_PHASE_OVERRIDE: None = per-boot 0/1 parity, 0/1 = fixed.
+# 0 = OFF (C55 identity), 1 = ALTERNATE A/H per direct StopLaw->stopping episode, 2 = FORCE_H, 3 = FORCE_A (tests/replay)
+PROBE_H_MODE = 1
+PROBE_H_EXPIRY_UTC = 1803049200   # 2027-02-20 00:00 KST: the probe switches itself off
+PROBE_H_PHASE_OVERRIDE = None
+PROBE_H_STAGE1_U = -0.50       # m/s^2, fast ramp ceiling (matches C55 HOLD_RAMP)
+PROBE_H_TARGET_U = -0.85       # m/s^2, Arm H steady hold target (never unwinds stronger braking)
+PROBE_H_RATE1 = HOLD_RAMP      # 2.0 m/s^3 (0.020/tick) down to PROBE_H_STAGE1_U
+PROBE_H_RATE2 = 1.0            # m/s^3 (0.010/tick) from PROBE_H_STAGE1_U down to PROBE_H_TARGET_U
+PROBE_H_MIN_GAP_M = 3.50       # m, minimum stationary lead dRel to arm or keep Arm H
+PROBE_H_MAX_VLEAD = 0.50       # m/s, |vLead| ceiling for stationary lead continuity
+PROBE_H_HANG_V = 0.15          # m/s, launch-hang speed ceiling after stopping -> pid
+PROBE_H_HANG_ATGT = 0.20       # m/s^2, positive plan acceleration needed to count launch hang
+PROBE_H_HANG_T = 2.50          # s, sustained non-launch threshold that trips boot self-guard
+
+
+def probe_h_lead_snapshot(radarState):
+  """Return (ok, track_id, d_rel, v_lead) for a fresh stationary radar leadOne."""
+  lead = getattr(radarState, "leadOne", None) if radarState is not None else None
+  if lead is None or not bool(getattr(lead, "status", False)) or not bool(getattr(lead, "radar", False)):
+    return False, -1, float("nan"), float("nan")
+  try:
+    tid = int(getattr(lead, "radarTrackId", -1))
+    d_rel = float(lead.dRel)
+    v_lead = float(lead.vLead)
+  except (TypeError, ValueError, AttributeError):
+    return False, -1, float("nan"), float("nan")
+  ok = (tid >= 0 and math.isfinite(d_rel) and math.isfinite(v_lead) and abs(v_lead) < PROBE_H_MAX_VLEAD)
+  return ok, tid, d_rel, v_lead
+
+
+def probe_h_step(u_prev, stopping_accel):
+  """Two-rate one-way post-confirm ramp: 2.0/s to -0.50, then 1.0/s to min(stopping_accel, -0.85)."""
+  target = min(float(stopping_accel), PROBE_H_TARGET_U)
+  u = min(float(u_prev), 0.0)
+  if u <= target:
+    return float(u_prev)
+  if u > PROBE_H_STAGE1_U:
+    u_next = u - PROBE_H_RATE1 * DT_CTRL
+    if u_next < PROBE_H_STAGE1_U:
+      rem = (PROBE_H_STAGE1_U - u_next) / PROBE_H_RATE1
+      u_next = PROBE_H_STAGE1_U - PROBE_H_RATE2 * rem
+    return max(target, u_next)
+  return max(target, u - PROBE_H_RATE2 * DT_CTRL)
+
+
+def probe_h_enabled():
+  return PROBE_H_MODE != 0 and time.time() < PROBE_H_EXPIRY_UTC
 
 
 def firm_plan_ok(firm_a, a_target, plan_speeds, t_since_plan, gas, brake, cruise_standstill):
@@ -249,6 +300,28 @@ class LongControl:
     self._probe_extra = 0.0
     self._probe_zero_t = 0.0
     self._probe_low_extra = 0.0
+    # Arm H probe state (Palisade StopLaw only; zero effect when PROBE_H_MODE == 0 or non-Palisade).
+    self._probe_phase = (
+      int(PROBE_H_PHASE_OVERRIDE) & 1 if PROBE_H_PHASE_OVERRIDE is not None
+      else ((int(time.monotonic_ns() // 1000) ^ int(time.time())) & 1)
+    )
+    self._probe_ep = 0
+    self._probe_arm = None              # None | "A" | "H"
+    self._probe_ep_id = -1              # active stopping episode index (>= 1 while in direct-law stopping)
+    self._probe_direct_handoff = False
+    self._probe_h_disabled = False      # boot-level one-way self-guard latch
+    self._probe_h_disable_why = ""
+    self._probe_h_active = False        # True while Arm H command law owns post-C ramp this stop
+    self._probe_h_used = False          # True if Arm H actually altered u on this stop
+    self._probe_h_lead_tid = -1         # radarTrackId locked during the 20-tick C confirmation window
+    self._probe_h_lead_ok_ticks = 0     # consecutive <0.05 ticks with same stationary radar lead
+    self._probe_confirm_logged = False
+    self._probe_init_logged = False
+    self._probe_hang_t = 0.0            # launch-hang monitor timer after an Arm H stop leaves stopping
+    self._probe_hang_armed = False      # armed on stopping -> pid exit after an Arm H stop
+    self._probe_hang_ep_id = -1
+    self._probe_u_at_c = float("nan")
+    self._probe_u_min = float("nan")
     self._refresh_stopping_accel()
     self._refresh_butter_stop()
     self._firm_cap = None
@@ -351,6 +424,11 @@ class LongControl:
       self._stop_ctl = None
     elif self._stop_ctl is None:
       self._stop_ctl = StopCtl()
+      if not self._probe_init_logged and probe_h_enabled():
+        cloudlog.event("butterStopProbeInit", mode=int(PROBE_H_MODE), phase=int(self._probe_phase),
+                       uTarget=float(PROBE_H_TARGET_U), rate1=float(PROBE_H_RATE1),
+                       rate2=float(PROBE_H_RATE2), minGap=float(PROBE_H_MIN_GAP_M))
+        self._probe_init_logged = True
     self.final_window = self.final_stop and self._final_window_capable and FINAL_WINDOW_ENABLED
     try:
       dist = float(self.params.get_float("StopDistanceCarrot")) * 0.01
@@ -726,6 +804,30 @@ class LongControl:
       self._depart_t = None
       self._depart_floor = None
 
+    # Launch-hang self-guard after an Arm H stop transitions stopping -> pid.
+    if self._probe_hang_armed:
+      try:
+        v_hang = float(CS.vEgo)
+        a_tgt = float(a_target_ff)
+      except (TypeError, ValueError):
+        v_hang = a_tgt = float("nan")
+      if (not active or self.long_control_state != LongCtrlState.pid
+          or bool(CS.gasPressed) or bool(CS.brakePressed)
+          or bool(should_stop) or (math.isfinite(v_hang) and v_hang >= PROBE_H_HANG_V)):
+        self._probe_hang_armed = False
+        self._probe_hang_t = 0.0
+      elif math.isfinite(a_tgt) and a_tgt > PROBE_H_HANG_ATGT and 0.0 <= float(t_since_plan) <= MAX_PLAN_AGE:
+        self._probe_hang_t += DT_CTRL
+        if self._probe_hang_t > PROBE_H_HANG_T and not self._probe_h_disabled:
+          self._probe_h_disabled = True
+          self._probe_h_disable_why = "launch_hang"
+          cloudlog.event("butterStopProbeDisable", ep=int(self._probe_hang_ep_id), why="launch_hang",
+                         vEgo=v_hang, aTarget=a_tgt, hangT=float(self._probe_hang_t))
+          self._probe_hang_armed = False
+          self._probe_hang_t = 0.0
+      else:
+        self._probe_hang_t = 0.0
+
     if self._stop_ctl is not None and self.long_control_state != LongCtrlState.pid:
       if self._stop_ctl.law is not None and not self._stop_drop_logged:
         cloudlog.event("butterStopLawDrop", why="state", vEgo=float(CS.vEgo))
@@ -751,6 +853,32 @@ class LongControl:
         self._butter_ease_gap = float("nan")
         self._butter_ease_exit = False
         self._butter_v_min = float("inf")
+        if self._probe_arm is not None:
+          exit_why = ("inactive" if not active
+                      else ("brake" if bool(CS.brakePressed)
+                            else ("gas" if bool(CS.gasPressed)
+                                  else ("go" if self.long_control_state == LongCtrlState.pid else "state"))))
+          cloudlog.event("butterStopProbeEnd", ep=int(self._probe_ep_id), arm=str(self._probe_arm),
+                         hUsed=bool(self._probe_h_used), confirmed=bool(self._butter_standstill_confirmed),
+                         exitWhy=exit_why, vEgo=float(CS.vEgo), uAtC=float(self._probe_u_at_c),
+                         uMin=float(self._probe_u_min), uEnd=float(self.last_output_accel),
+                         creep=bool(self._butter_creep_latched), disabled=bool(self._probe_h_disabled))
+          if (self._probe_arm == "H" and self._probe_h_used and active
+              and self.long_control_state == LongCtrlState.pid and not bool(CS.gasPressed)
+              and not bool(CS.brakePressed)):
+            self._probe_hang_armed = True
+            self._probe_hang_t = 0.0
+            self._probe_hang_ep_id = self._probe_ep_id
+        self._probe_arm = None
+        self._probe_ep_id = -1
+        self._probe_direct_handoff = False
+        self._probe_h_active = False
+        self._probe_h_used = False
+        self._probe_h_lead_tid = -1
+        self._probe_h_lead_ok_ticks = 0
+        self._probe_confirm_logged = False
+        self._probe_u_at_c = float("nan")
+        self._probe_u_min = float("nan")
       else:
         # A law / firm-cap / soft-release hand-off owns the first stopping tick. The
         # background-slewed taper floor must not re-limit that command.
@@ -763,6 +891,19 @@ class LongControl:
           # Snapshot the law gap: a StopDistanceCarrot refresh may rewrite c["GAP"] once the law idles (:349-350).
           self._butter_ease_gap = (float(self._stop_ctl.c["GAP"]) if self._stop_ctl is not None
                                    else stop_law_gap(self.stop_distance_orig))
+        if (self.stop_law_last and self.stop_law and not soft_hold_active
+            and prev_long_control_state == LongCtrlState.pid and not self._probe_direct_handoff):
+          self._probe_direct_handoff = True
+          if probe_h_enabled() and not self._probe_h_disabled:
+            self._probe_ep += 1
+            self._probe_ep_id = self._probe_ep
+            self._probe_arm = "H" if PROBE_H_MODE == 2 else ("A" if PROBE_H_MODE == 3 else ("H" if ((self._probe_ep + self._probe_phase) & 1) == 1 else "A"))
+            self._probe_u_min = float(self.last_output_accel)
+            _l_ok, _l_tid, _l_d, _l_v = probe_h_lead_snapshot(radarState)
+            cloudlog.event("butterStopProbeAssign", ep=int(self._probe_ep_id), arm=str(self._probe_arm),
+                           phase=int(self._probe_phase), vEgo=float(CS.vEgo), u0=float(self.last_output_accel),
+                           eased=bool(self._stop_law_eased), dRel=float(_l_d), vLead=float(_l_v),
+                           tid=int(_l_tid), leadOk=bool(_l_ok))
         try:
           v_ego_now = float(CS.vEgo)
         except (TypeError, ValueError):
@@ -772,14 +913,49 @@ class LongControl:
         # confirming on it ramped to the hold decel while still rolling (K5 6d5/6d6).
         if v_ego_now < STANDSTILL_V:
           self._butter_standstill_time = min(STANDSTILL_T, self._butter_standstill_time + DT_CTRL)
+          if self._probe_arm is not None and not self._butter_standstill_confirmed:
+            _l_ok, _l_tid, _l_d, _l_v = probe_h_lead_snapshot(radarState)
+            _plan_ok = (0.0 <= float(t_since_plan) <= MAX_PLAN_AGE and bool(should_stop)
+                        and not bool(getattr(long_plan, "fcw", False))
+                        and not bool(CS.gasPressed) and not bool(CS.brakePressed) and not soft_hold_active)
+            if _l_ok and _plan_ok and _l_d >= PROBE_H_MIN_GAP_M:
+              if self._probe_h_lead_ok_ticks == 0 or _l_tid == self._probe_h_lead_tid:
+                self._probe_h_lead_tid = _l_tid
+                self._probe_h_lead_ok_ticks += 1
+              else:
+                self._probe_h_lead_tid = _l_tid
+                self._probe_h_lead_ok_ticks = 1
+            else:
+              self._probe_h_lead_tid = -1
+              self._probe_h_lead_ok_ticks = 0
         else:
           self._butter_standstill_time = 0.0
+          self._probe_h_lead_tid = -1
+          self._probe_h_lead_ok_ticks = 0
         if v_ego_now < STANDSTILL_V or bool(getattr(CS, "standstill", False)):
           self._butter_near_rest = True
         if math.isfinite(v_ego_now):
           self._butter_v_min = min(self._butter_v_min, v_ego_now)
         if self._butter_standstill_time >= STANDSTILL_T:
           self._butter_standstill_confirmed = True
+        if self._butter_standstill_confirmed and self._probe_arm is not None and not self._probe_confirm_logged:
+          self._probe_confirm_logged = True
+          self._probe_u_at_c = float(self.last_output_accel)
+          _need_ticks = int(round(STANDSTILL_T / DT_CTRL))
+          _l_ok, _l_tid, _l_d, _l_v = probe_h_lead_snapshot(radarState)
+          _c_elig = (self._probe_direct_handoff and not self._probe_h_disabled
+                     and self._probe_h_lead_ok_ticks >= _need_ticks
+                     and _l_ok and _l_tid == self._probe_h_lead_tid and _l_d >= PROBE_H_MIN_GAP_M
+                     and bool(should_stop) and not bool(getattr(long_plan, "fcw", False))
+                     and not bool(CS.gasPressed) and not bool(CS.brakePressed) and not soft_hold_active
+                     and 0.0 <= float(t_since_plan) <= MAX_PLAN_AGE)
+          if self._probe_arm == "H" and _c_elig:
+            self._probe_h_active = True
+          cloudlog.event("butterStopProbeConfirm", ep=int(self._probe_ep_id), arm=str(self._probe_arm),
+                         elig=bool(_c_elig), hActive=bool(self._probe_h_active),
+                         uAtC=float(self._probe_u_at_c), dRel=float(_l_d), vLead=float(_l_v),
+                         tid=int(_l_tid), leadTicks=int(self._probe_h_lead_ok_ticks),
+                         vMin=float(self._butter_v_min))
       floor_live = (self.long_control_state == LongCtrlState.pid
                     or (self.long_control_state == LongCtrlState.stopping
                         and not self._butter_standstill_confirmed))
@@ -832,6 +1008,7 @@ class LongControl:
 
     elif self.long_control_state == LongCtrlState.stopping:
       output_accel = self.last_output_accel
+      u_hold_prev = output_accel
 
       if soft_hold_active:
         output_accel = self.CP.stopAccel
@@ -875,6 +1052,26 @@ class LongControl:
           self._butter_ease_exit = True
           cloudlog.event("butterStopEaseHoldEnd", why=why, vEgo=v_now, dRel=float(_d_rel),
                          n=int(self._butter_ease_n), u=float(output_accel))
+      # Arm H per-tick continuity check (instant cancel to C55 on any guard break).
+      if self._probe_h_active:
+        _l_ok, _l_tid, _l_d, _l_v = probe_h_lead_snapshot(radarState)
+        _fcw_now = bool(getattr(long_plan, "fcw", False))
+        _brk_roll = bool(CS.brakePressed) and float(CS.vEgo) >= STANDSTILL_V
+        _gap_bad = _l_ok and _l_d < PROBE_H_MIN_GAP_M
+        if (_fcw_now or _brk_roll or _gap_bad) and not self._probe_h_disabled:
+          _why = "fcw" if _fcw_now else ("brake_roll" if _brk_roll else "gap_lt_3p5")
+          self._probe_h_disabled = True
+          self._probe_h_disable_why = _why
+          cloudlog.event("butterStopProbeDisable", ep=int(self._probe_ep_id), why=_why,
+                         vEgo=float(CS.vEgo), dRel=float(_l_d), u=float(output_accel))
+        _keep_h = (not self._probe_h_disabled and self._butter_standstill_confirmed
+                   and not soft_hold_active and bool(should_stop)
+                   and not bool(CS.gasPressed) and not bool(CS.brakePressed)
+                   and 0.0 <= float(t_since_plan) <= MAX_PLAN_AGE
+                   and _l_ok and _l_tid == self._probe_h_lead_tid and _l_d >= PROBE_H_MIN_GAP_M)
+        if not _keep_h:
+          self._probe_h_active = False
+
       ramp_floor = self.stopping_accel
       if self._butter_ease_exit and not self._butter_standstill_confirmed:
         ramp_floor = min(self.stopping_accel, EASE_EXIT_ACCEL)
@@ -882,6 +1079,12 @@ class LongControl:
       if output_accel > ramp_floor and not ease_roll_hold:
         output_accel = min(output_accel, 0.0)
         output_accel -= ramp_rate * DT_CTRL
+      # Arm H: never weaker than the C55 command computed above.
+      if self._probe_h_active and not ease_roll_hold:
+        u_h = probe_h_step(u_hold_prev, self.stopping_accel)
+        if u_h < output_accel - 1e-9:
+          self._probe_h_used = True
+          output_accel = u_h
       if self.butter_stop and not self._butter_standstill_confirmed and not self._butter_no_taper_stop:
         floor = None
         if butter_floor_value is not None:
@@ -906,6 +1109,15 @@ class LongControl:
           if not self._butter_creep_logged:
             cloudlog.event("butterStopCreepGuard", vEgo=float(CS.vEgo))
             self._butter_creep_logged = True
+            if self._probe_arm == "H" and self._butter_standstill_confirmed and not self._probe_h_disabled:
+              self._probe_h_disabled = True
+              self._probe_h_disable_why = "post_c_creep"
+              self._probe_h_active = False
+              cloudlog.event("butterStopProbeDisable", ep=int(self._probe_ep_id), why="post_c_creep",
+                             vEgo=float(CS.vEgo), u=float(output_accel))
+      if self._probe_arm is not None and math.isfinite(float(output_accel)):
+        self._probe_u_min = (float(output_accel) if not math.isfinite(self._probe_u_min)
+                             else min(self._probe_u_min, float(output_accel)))
       self.reset()
 
     elif self.long_control_state == LongCtrlState.starting:
