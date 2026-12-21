@@ -298,7 +298,8 @@ CFG = dict(
   V_LATE=5.5,          # m/s, a late approach may start the law at or below this speed ...
   Q_LATE_LO=1.0,       # ... while the needed decel / |A_H| stays inside [Q_LATE_LO, Q_LATE_HI] ...
   Q_LATE_HI=2.0,       # ... (above it the plan and the driver own the approach) ...
-  T_LATE=0.2,          # s, ... for this long
+  VL_LATE_MIN=-0.5,    # m/s, ... behind a lead that is not coming closer (oncoming and crossing radar tracks read below this) ...
+  T_LATE=0.3,          # s, ... for this long
   V_LATE_EXIT=6.0,     # m/s, replaces V_EXIT until the car is down to V_ENTER
   GAP_LATE=0.1,        # m, extra rest gap of a stop started this way
 )
@@ -441,7 +442,7 @@ class StopCtl:
       if self.creep_lock and (v > c["V_EXIT"] or v_lead < c["VL_REIN"]):
         self.creep_lock = False
       lead_stopping = v_lead < c["VL_STILL"] or (v_lead < c["VL_IN"] and (v - v_lead) >= c["DV_ENTER"])
-      if v <= c["V_LATE"] and lead_stopping and c["Q_LATE_LO"] <= q <= c["Q_LATE_HI"]:
+      if v <= c["V_LATE"] and lead_stopping and v_lead > c["VL_LATE_MIN"] and c["Q_LATE_LO"] <= q <= c["Q_LATE_HI"]:
         self.t_late += DT
       else:
         self.t_late = 0.0

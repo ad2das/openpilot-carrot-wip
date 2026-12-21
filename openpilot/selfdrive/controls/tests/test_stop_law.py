@@ -708,10 +708,26 @@ def test_late_starts_after_its_gate_held():
 
 
 @pytest.mark.parametrize("kw", [dict(q=0.98), dict(q=2.02), dict(v=C["V_LATE"] + 0.01), dict(v_lead=C["VL_IN"]),
+                                dict(v_lead=C["VL_LATE_MIN"]), dict(v_lead=-4.2),
                                 dict(a_target=0.0), dict(allow=False), dict(lead_status=False)])
 def test_late_gate_blocks(kw):
   c = _late_ctl()
   assert _late_run(c, 100, **kw) == (None, None) and c.law is None and not c.late
+
+
+def test_late_gate_accepts_a_stopped_lead_with_radar_noise():
+  for v_lead in (C["VL_LATE_MIN"] + 0.01, 0.0, C["VL_IN"] - 0.01):
+    c = _late_ctl()
+    assert _late_run(c, 100, v_lead=v_lead)[0] == round(C["T_LATE"] / S.DT)
+
+
+def test_late_closing_lead_does_not_release_a_running_stop():
+  c = _late_ctl()
+  _, u = _late_run(c, 100)
+  for _ in range(20):
+    c.commit(u)
+    u_prev, u = u, _tick(c, v=5.0, d_rel=_late_d(5.0, 1.5), v_lead=-1.0)
+    assert u is not None and u <= u_prev + 1e-12 and c.late
 
 
 def test_late_gate_must_hold_without_a_break():
