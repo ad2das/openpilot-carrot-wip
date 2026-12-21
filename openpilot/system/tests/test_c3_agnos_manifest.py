@@ -122,6 +122,49 @@ def test_offline_raylib_matches_lock():
   assert "comma-deps-raylib==6.0.0.1.post103" in (Path(BASEDIR) / "launch_chffrplus.sh").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(("os_version", "raylib_version", "installs"), [
+  ("20.8-carrot-bt1", "6.0.0.1.post105", True),   # field 12-22: pydeps kept from 19.8, raylib from the new OS
+  ("20.8-carrot-bt1", None, True),
+  ("20.8-carrot-bt1", "6.0.0.1.post103", False),
+  ("19.8-carrot-bt1", "6.0.0.1.post105", False),
+])
+def test_bundled_raylib_is_installed_when_every_other_dependency_is_present(tmp_path, os_version, raylib_version, installs):
+  bash = shutil.which("bash")
+  if bash is None:
+    pytest.skip("bash is unavailable")
+  pydeps = tmp_path / "pydeps"
+  modules = ("serial msgpack aiohttp aiortc av pylibsrtp psutil crcmod jsonrpc qrcode brotli usb eigen libjpeg json11 catch2 shapely raylib").split()
+  stubs = dict.fromkeys(modules, "")
+  stubs |= {
+    "cv2": "class dnn: readNetFromONNX = None\n__version__ = '4.13.0'\n", "onnxruntime": "__version__ = '1.31.0'\n",
+    "acados": "", "acados/acados_template": "AcadosOcpSolver = None\n", "casadi": "SX = None\n",
+  }
+  for name, body in stubs.items():
+    (pydeps / name).mkdir(parents=True, exist_ok=True)
+    (pydeps / name / "__init__.py").write_text(body, encoding="utf-8")
+  if raylib_version is not None:
+    info = pydeps / f"comma_deps_raylib-{raylib_version}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: comma-deps-raylib\nVersion: {raylib_version}\n", encoding="utf-8")
+  (tmp_path / "AGNOS").touch()
+  (tmp_path / "VERSION").write_bytes(os_version.encode() + b"\n")
+
+  source = (Path(BASEDIR) / "launch_chffrplus.sh").read_text(encoding="utf-8")
+  body = source[source.index("function bootstrap_runtime_dependencies {"):source.index("function show_agnos_update_failure {")]
+  body = body.replace("/VERSION", "./VERSION").replace("/AGNOS", "./AGNOS")
+  # -S keeps the raylib of the test environment out of sight, like a device without the wheel.
+  script = f"""
+DIR=.
+python3() {{ PYTHONPATH={pydeps.as_posix()!r} {Path(sys.executable).as_posix()!r} -S "$@"; }}
+ensure_python_package() {{ echo "ENSURE:$2"; }}
+{body}
+bootstrap_runtime_dependencies
+"""
+  out = subprocess.run([bash, "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=60, check=True).stdout
+  assert ("ENSURE:comma-deps-raylib==6.0.0.1.post103" in out) == installs
+  assert ("already installed" in out) != installs
+
+
 @pytest.mark.parametrize("shared", [True, False])
 def test_logger_uses_selected_ffmpeg_libraries(shared):
   # AGNOS 20.8 ships shared FFmpeg without a standalone x264 development library.

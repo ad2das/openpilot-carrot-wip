@@ -245,11 +245,18 @@ function bootstrap_runtime_dependencies {
   if [ -f "$DIR/.gitattributes" ]; then
     check_catch2=1
   fi
-  if python3 - "$check_agnos" "$check_catch2" > /dev/null 2>&1 <<'PY'
+  # AGNOS 20.8 ships its own raylib, whose EGL context the camera view cannot see: the UI then crash-loops behind the
+  # boot logo. pydeps outlives the OS update, so the fast check must ask for the bundled wheel too.
+  local check_raylib=0
+  if [ -f /AGNOS ] && [ "$(< /VERSION)" = "20.8-carrot-bt1" ]; then
+    check_raylib=1
+  fi
+  if python3 - "$check_agnos" "$check_catch2" "$check_raylib" > /dev/null 2>&1 <<'PY'
 import sys
 
 check_agnos = sys.argv[1] == "1"
 check_catch2 = sys.argv[2] == "1"
+check_raylib = sys.argv[3] == "1"
 
 import serial, msgpack, aiohttp, aiortc, av, pylibsrtp, psutil, crcmod, jsonrpc, qrcode
 import brotli, usb
@@ -266,6 +273,10 @@ import json11
 if check_catch2:
   import catch2
 import shapely
+if check_raylib:
+  from importlib.metadata import version
+  assert version("comma-deps-raylib") == "6.0.0.1.post103"
+  import raylib
 PY
   then
     echo "Runtime Python dependencies already installed."
@@ -284,7 +295,7 @@ PY
   fi
 
   # Carrot imports external EGL images. Use its locked wheel before SCons and UI startup.
-  if [ -f /AGNOS ] && [ "$(< /VERSION)" = "20.8-carrot-bt1" ]; then
+  if [ "$check_raylib" = "1" ]; then
     if ! ensure_python_package "importlib.metadata as md; assert md.version('comma-deps-raylib') == '6.0.0.1.post103'; import raylib" \
           "comma-deps-raylib==6.0.0.1.post103" 1; then
       return 1
