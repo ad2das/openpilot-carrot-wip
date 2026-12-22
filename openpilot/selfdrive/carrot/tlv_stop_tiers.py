@@ -8,7 +8,9 @@ model's own slowdown cue the cap is the range cap scaled into [-0.5, 0.0];
 only the cue unlocks -1.0 m/s^2. A no-cue tier 1 that started at 80 km/h or
 above releases after 4.5 s of braking. A new no-cue tier 1 then waits 10 s
 (the cue bypasses that). When no range is available, tier 1
-falls back to -0.5 m/s^2 until the model cue.
+falls back to -0.5 m/s^2 until the model cue. Without the model's agreement
+the brake eases to a coast SOFT_NOCUE_H_S after the last red; everything else
+keeps the full red hold.
 Tier 2 (stop) is the existing commit: it stops at the driving model's own stop
 distance, allowed up to 100 km/h and, at 40 km/h and above, gated on the
 model's own slowdown cue (rx = x_end / (10 * v0)).
@@ -22,6 +24,7 @@ import math
 import statistics
 
 TIER_H_S = 2.5                 # red hold; 0000049c had a 2.249 s gap
+SOFT_NOCUE_H_S = 1.0           # tier 1 brakes this long after the last red until the model agrees, then coasts to TIER_H_S
 SOFT_DECEL = 0.5               # m/s^2 fallback cap when range is unknown and no cue
 SOFT_FIRM_DECEL = 1.0          # m/s^2 max tier-1 decel cap
 SOFT_MIN_MPS = 30.0 / 3.6
@@ -223,6 +226,10 @@ class TlvStopTiers:
         self.soft_moving_s = 0.0
       elif self.soft_cap <= -SOFT_TIMER_MIN_DECEL:
         self.soft_moving_s += dt
+      # False reds vanish within about 2 s. After the timer, so that a flickering one times out as before.
+      if (gated_held and i.t - self.last_gated_t > SOFT_NOCUE_H_S
+          and not (self._soft_cue_latched or self.soft_stop_seen or self.committed)):
+        self.soft_cap = 0.0
       fast_timeout = (not self._soft_cue_latched and not self.soft_stop_seen and self.soft_v0 is not None
                       and self.soft_v0 >= SOFT_FAST_MPS and self.soft_moving_s >= SOFT_FAST_NOCUE_S - 1e-9)
       r = ('disabled' if not i.enabled else 'go' if i.go else 'red_end' if not gated_held else
