@@ -375,6 +375,8 @@ SNPE_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
   os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))), "third_party", "snpe_tlv")
 DSP_SERVER_SRC = os.path.join(SNPE_ROOT, "src", "tlv_snpe_server.cc")
 DSP_CACHE_ROOT = "/data/carrot_tlv_snpe"
+# The FastRPC driver, its buffers and the process image the CDSP starts for us.
+DSP_OS_FILES = ("/dev/adsprpc-smd", "/dev/ion", "/dsp/cdsp/fastrpc_shell_3")
 DSP_READY_TIMEOUT_S = 20.0
 # The server inherits tlvd's SCHED_IDLE/nice 19, so a busy C3X can delay a
 # 16 ms frame; one miss retires the DSP for the whole drive, so allow 2 s.
@@ -421,6 +423,13 @@ def _dsp_server_hash() -> str:
 
 def dsp_server_path() -> str:
   return os.path.join(DSP_CACHE_ROOT, _dsp_server_hash(), "tlv_snpe_server")
+
+
+def dsp_diagnostics() -> str:
+  """Is each thing the DSP needs from the OS there? SNPE reports every one of
+  them as the same runtime_unavailable."""
+  return " ".join(f"{path}:{'ok' if os.access(path, os.R_OK) else 'denied' if os.path.exists(path) else 'missing'}"
+                  for path in DSP_OS_FILES)
 
 
 def _dsp_shm_dir() -> str:
@@ -545,6 +554,7 @@ class DspBackend:
     self._fallback = None
     self._active = "dsp"
     self.fallback_reason = ""
+    self._log_start: tuple[str, int] | None = None   # server log and its size before this server
     self._proc = None
     self._rbuf = b""
     self._seq = 0
@@ -594,6 +604,7 @@ class DspBackend:
     log_path = self._log_path()
     _cap_server_log(log_path)
     log = open(log_path, "ab")
+    self._log_start = log_path, os.path.getsize(log_path)
     try:
       self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=log, env=dsp_server_env())
@@ -712,11 +723,22 @@ class DspBackend:
       except OSError:
         pass
 
+  def _server_log_tail(self) -> str:
+    """The last words of this server, not of one from an earlier drive."""
+    if self._log_start is None:
+      return ""
+    try:
+      with open(self._log_start[0], "rb") as f:
+        f.seek(self._log_start[1])
+        return " ".join(f.read().decode("utf-8", "replace").split())[-300:]
+    except OSError:
+      return ""
+
   def _switch_to_fallback(self, reason: str) -> None:
     self._reap()
     self._close_shm()
     self._active = "cpu_fallback"
-    self.fallback_reason = str(reason)
+    self.fallback_reason = " | ".join(filter(None, (str(reason), dsp_diagnostics(), self._server_log_tail())))
     fallback = self._fallback_factory()
     fallback.warmup()
     self._fallback = fallback

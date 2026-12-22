@@ -13,7 +13,8 @@ its own blocking, not the system's; field route 447 measured those gaps as
 Suspend triggers (per task spec):
   - modelV2.frameDropPerc rises > 1.0 above its rolling baseline (intrinsic),
   - modelV2 modelExecutionTime p95 rises > 10% above baseline (intrinsic),
-  - deviceState.thermalStatus >= yellow (intrinsic),
+  - device temperature: deviceState.maxTempC >= 85 C (until it is below 82 C)
+    while thermalStatus is yellow, or thermalStatus >= red (intrinsic),
   - carState.cumLagMs (card loop lateness, written per message by card.py:338)
     p99 exceeds its baseline + controls_lag_slack_ms (intrinsic).
 Baseline = rolling window of samples observed while tlvd was NOT inferring.
@@ -32,6 +33,16 @@ STATUS_RUNNING = "running"
 STATUS_SUSPENDED = "suspended"
 
 THERMAL_YELLOW = 1
+THERMAL_RED = 2
+# Yellow alone (entered above 80 C, left below 75 C) is the normal highway
+# temperature of a C3X: 12-12..12-21 lost 21 % of the moving time to it, while
+# suspending tlvd cooled the device by about 1 C (two suspensions of 51 and
+# 62 min never passed 82.7 C). 228 routes from October to December peaked at
+# 82.7 C, so 85 C costs nothing there and leaves 11 C to red (96 C). The gap to
+# the resume temperature is wider than that 1 C, so tlvd cannot cycle on its
+# own heat.
+THERMAL_SUSPEND_C = 85.0
+THERMAL_RESUME_C = 82.0
 
 
 class SuspendWatchdog:
@@ -39,7 +50,7 @@ class SuspendWatchdog:
                frame_drop_delta: float = 1.0, exec_p95_ratio: float = 1.10,
                controls_lag_slack_ms: float = 4.0,
                clean_resume_s: float = 30.0, rearm_window_s: float = 60.0, max_clean_resume_s: float = 240.0,
-               thermal_suspend: int = THERMAL_YELLOW) -> None:
+               thermal_suspend_c: float = THERMAL_SUSPEND_C, thermal_resume_c: float = THERMAL_RESUME_C) -> None:
     self.baseline_min_s = float(baseline_min_s)
     self.baseline_min_samples = int(baseline_min_samples)
     self.frame_drop_delta = float(frame_drop_delta)
@@ -50,7 +61,8 @@ class SuspendWatchdog:
     self.clean_resume_s = float(clean_resume_s)
     self.rearm_window_s = float(rearm_window_s)
     self.max_clean_resume_s = float(max_clean_resume_s)
-    self.thermal_suspend = int(thermal_suspend)
+    self.thermal_suspend_c = float(thermal_suspend_c)
+    self.thermal_resume_c = float(thermal_resume_c)
 
     self._window = int(window)
     # Keep exactly the samples used by the live tests. Baseline windows
@@ -68,6 +80,7 @@ class SuspendWatchdog:
     self._last_sample_t: float | None = None
     self._samples = 0
     self._thermal = 0
+    self._too_hot = False
 
     self._inferring = False
     self._status = STATUS_BASELINE
@@ -94,7 +107,8 @@ class SuspendWatchdog:
     return self._clean_required
 
   def update(self, now: float, *, frame_drop: float | None = None, exec_time: float | None = None,
-             thermal: int | None = None, controls_lag_ms: float | None = None) -> bool:
+             thermal: int | None = None, controls_lag_ms: float | None = None,
+             max_temp_c: float | None = None) -> bool:
     """Feed one loop tick; returns whether inference may run."""
     if frame_drop is not None:
       value = float(frame_drop)
@@ -110,6 +124,11 @@ class SuspendWatchdog:
           self._exec_base.append(value)
     if thermal is not None:
       self._thermal = int(thermal)
+      # The temperature comes from the same deviceState as the status; when it
+      # is unusable the status alone decides.
+      usable = max_temp_c is not None and math.isfinite(max_temp_c) and max_temp_c > 0.0
+      limit = self.thermal_resume_c if self._too_hot else self.thermal_suspend_c
+      self._too_hot = self._thermal >= THERMAL_RED or (self._thermal >= THERMAL_YELLOW and (not usable or max_temp_c >= limit))
     if controls_lag_ms is not None:
       value = float(controls_lag_ms)
       if math.isfinite(value) and value > 0.0:
@@ -184,7 +203,7 @@ class SuspendWatchdog:
     self._running_baseline = None
 
   def _trigger_reason(self) -> str | None:
-    if self._thermal >= self.thermal_suspend:
+    if self._too_hot:
       return f"thermal({self._thermal})"
     baseline = self._running_baseline
     if len(self._fd_live) >= 20 and len(self._fd_base) >= 20:

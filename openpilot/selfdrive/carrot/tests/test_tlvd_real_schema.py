@@ -70,6 +70,7 @@ def real_services(now: float):
 
   device = messaging.new_message("deviceState")
   device.deviceState.thermalStatus = "green"
+  device.deviceState.maxTempC = 74.5
 
   controls = messaging.new_message("controlsState")
   controls.logMonoTime = 950_000_000
@@ -151,6 +152,7 @@ def test_runner_helpers_accept_real_cereal_messages(monkeypatch):
   assert updates and updates[-1]["exec_time"] == pytest.approx(0.031)
   assert updates[-1]["frame_drop"] == pytest.approx(0.5)
   assert updates[-1]["thermal"] == 0  # real _DynamicEnum -> ordinal, not int()
+  assert updates[-1]["max_temp_c"] == pytest.approx(74.5)
   # carState.cumLagMs (card.py:338) is the intrinsic controls-stress signal.
   assert updates[-1]["controls_lag_ms"] == pytest.approx(20.5)
   assert "camera_frame_id" not in updates[-1]

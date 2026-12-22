@@ -12,6 +12,12 @@ runner that loads a DLC, runs it N times and writes a JSON report.
   - `third_party/snpe/dsp/` → `dsp/`
   - `third_party/snpe/include/` → `include/`
   - `models/dmonitoring_model_q.dlc` → `models/dmonitoring_model_q.dlc`
+- `larch64/libcdsprpc.so` and `larch64/libadsprpc.so` (170,080 B each) are not from that commit. They are
+  byte-exact copies of `/usr/lib/aarch64-linux-gnu/` in ajouatom's `agnos-19.8-carrot-bt1` system image
+  (`system-375c5d22…e44.img.xz`). AGNOS 20.8 no longer ships them, and without them SNPE reports
+  `runtime_unavailable`. Its `boot.sh` still starts the CDSP, mounts `/dsp` and opens `/dev/adsprpc-smd`
+  to group `gpu`. The system directory comes first in `LD_LIBRARY_PATH`, so an OS that has the libraries
+  keeps using its own.
 - In upstream, `third_party/snpe/larch64` is a symlink to `aarch64-linux-gcc4.9`;
   here it is a real directory so the bundle needs no symlink.
 - `SHA256SUMS` lists the sha256 of every copied file; each was checked against
@@ -21,7 +27,7 @@ runner that loads a DLC, runs it N times and writes a JSON report.
 
 | path | files | bytes | what |
 | --- | --- | --- | --- |
-| `larch64/` | 8 | 11,452,270 | SNPE host runtime (aarch64-linux-gcc4.9) |
+| `larch64/` | 10 | 11,739,121 | SNPE host runtime (aarch64-linux-gcc4.9) + the FastRPC user libraries of AGNOS 19.8 |
 | `dsp/` | 6 | 5,883,380 | Hexagon DSP skel libraries (`libsnpe_dsp_skel.so`, `libsnpe_dsp_v65/v66_domains_v2_skel.so`, calculator skels) |
 | `include/` | 41 | 188,231 | SNPE C++ headers (`DlContainer/`, `DlSystem/`, `SNPE/`, `SnpeUdo/`, `DiagLog/`, `PlatformValidator/`) |
 | `models/` | 1 | 1,145,921 | comma's quantized driver-monitoring model, used as the test model |

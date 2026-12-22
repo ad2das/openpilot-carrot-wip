@@ -6,7 +6,8 @@ from collections import deque
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.carrot.tlv.watchdog import STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, SuspendWatchdog, _quantile
+from openpilot.selfdrive.carrot.tlv.watchdog import (STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, THERMAL_RESUME_C, THERMAL_SUSPEND_C,
+                                                      SuspendWatchdog, _quantile)
 
 DT = 0.05
 BASE_FD = 0.2
@@ -111,6 +112,59 @@ def test_exec_p95_suspend():
   t = feed(wd, t, 4.0, frame_drop=BASE_FD, exec_time=BASE_EXEC * 1.35, thermal=0)
   assert not wd.inferring
   assert wd.reason == "model_exec_time"
+
+
+def test_yellow_below_the_suspend_temperature_keeps_running():
+  wd, t = armed_watchdog()
+  for temp in (75.0, 80.1, 82.7, 84.9):
+    assert wd.update(t := t + DT, thermal=1, max_temp_c=temp)
+  assert wd.status == STATUS_RUNNING
+  # A drive that starts on a yellow device arms like any other.
+  wd = SuspendWatchdog(baseline_min_s=1., baseline_min_samples=20)
+  for i in range(41):
+    wd.update(i * DT, frame_drop=BASE_FD, exec_time=BASE_EXEC, thermal=1, max_temp_c=79.)
+  assert wd.inferring
+
+
+def test_hot_device_suspends_until_30s_below_the_resume_temperature():
+  wd, t = armed_watchdog()
+  assert not wd.update(t := t + DT, thermal=1, max_temp_c=THERMAL_SUSPEND_C)
+  assert wd.reason == "thermal(1)"
+  # Ticks without a new deviceState keep the last temperature.
+  t = feed(wd, t, 60.0, frame_drop=BASE_FD, exec_time=BASE_EXEC)
+  assert not wd.inferring
+  # Cooling by the 1 C that suspending gains is not a reason to resume.
+  wd.update(t := t + DT, thermal=1, max_temp_c=THERMAL_RESUME_C)
+  t = feed(wd, t, 60.0, frame_drop=BASE_FD, exec_time=BASE_EXEC)
+  assert not wd.inferring
+  wd.update(t := t + DT, thermal=1, max_temp_c=THERMAL_RESUME_C - 0.1)
+  t = feed(wd, t, 29.0, frame_drop=BASE_FD, exec_time=BASE_EXEC)
+  assert not wd.inferring
+  t = feed(wd, t, 1.5, frame_drop=BASE_FD, exec_time=BASE_EXEC)
+  assert wd.inferring
+
+
+@pytest.mark.parametrize("thermal, temp", [(2, 70.0), (3, 70.0), (1, None), (1, 0.0), (1, float("nan"))])
+def test_red_or_an_unusable_temperature_follows_the_status(thermal, temp):
+  wd, t = armed_watchdog()
+  assert not wd.update(t + DT, thermal=thermal, max_temp_c=temp)
+  assert wd.reason == f"thermal({thermal})"
+
+
+def test_leaving_red_does_not_resume_a_hot_device():
+  # hardwared leaves red below 88 C, also when tlvd was suspended for another reason.
+  wd, t = armed_watchdog()
+  t = feed(wd, t, 4.0, frame_drop=BASE_FD, exec_time=BASE_EXEC * 1.35)
+  assert wd.reason == "model_exec_time"
+  wd.update(t := t + DT, thermal=2, max_temp_c=96.5)
+  wd.update(t := t + DT, thermal=1, max_temp_c=87.9)
+  t = feed(wd, t, 300.0, frame_drop=BASE_FD, exec_time=BASE_EXEC)
+  assert not wd.inferring
+
+
+def test_suspend_temperature_stays_below_hardwared_red():
+  from openpilot.system.hardware.hardwared import THERMAL_BANDS, ThermalStatus
+  assert THERMAL_RESUME_C < THERMAL_SUSPEND_C <= THERMAL_BANDS[ThermalStatus.red].min_temp < THERMAL_BANDS[ThermalStatus.yellow].max_temp
 
 
 def test_thermal_suspend_and_recovery():

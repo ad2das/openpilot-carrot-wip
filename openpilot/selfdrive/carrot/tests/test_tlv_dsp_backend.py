@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import struct
 import sys
 import textwrap
 import time
@@ -563,3 +564,87 @@ def test_d16_a_backend_that_fails_its_build_step_is_closed(monkeypatch):
   assert built[0].closed == 1  # the dsp backend released its server and shm
   assert built[1].closed == 0  # the onnx backend is the one in use
   assert runner.runtime_name == "onnx"
+
+
+# ---------------------------------------------------------------------------
+# D19-D22: the SNPE bundle must carry what the OS no longer does
+# ---------------------------------------------------------------------------
+
+# Present in /usr/lib/aarch64-linux-gnu of both 19.8-carrot-bt1 and
+# 20.8-carrot-bt1. Check the new system image before adding a name here.
+AGNOS_LIBS = {
+  "ld-linux-aarch64.so.1", "libc.so.6", "libcutils.so.0", "libdl.so.2", "libgcc_s.so.1", "libgomp.so.1",
+  "liblog.so.0", "libm.so.6", "libpthread.so.0", "libstdc++.so.6",
+}
+
+
+def _elf64_needed(path: str) -> list[str]:
+  """DT_NEEDED entries of a little-endian ELF64 file."""
+  with open(path, "rb") as f:
+    data = f.read()
+  assert data[:6] == b"\x7fELF\x02\x01", path
+  phoff, = struct.unpack_from("<Q", data, 32)
+  phentsize, phnum = struct.unpack_from("<HH", data, 54)
+  segments = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize) for i in range(phnum)]
+  loads = [(vaddr, offset, size) for kind, _, offset, vaddr, _, size, _, _ in segments if kind == 1]
+  offset, size = next((offset, size) for kind, _, offset, _, _, size, _, _ in segments if kind == 2)
+  tags = [struct.unpack_from("<qQ", data, offset + i) for i in range(0, size, 16)]
+  strtab = next(value for tag, value in tags if tag == 5)
+  base = next(strtab - vaddr + off for vaddr, off, length in loads if vaddr <= strtab < vaddr + length)
+  return [data[base + value:data.index(b"\0", base + value)].decode() for tag, value in tags if tag == 1]
+
+
+def test_d19_every_dsp_library_loads_from_the_bundle_and_agnos():
+  # AGNOS 20.8 dropped libcdsprpc.so: SNPE said runtime_unavailable and the
+  # detector ran on the CPU at 1.5 Hz.
+  lib_dir = os.path.join(backends.SNPE_ROOT, "larch64")
+  bundled = set(os.listdir(lib_dir))
+  for name in ("libSNPE.so", "libsnpe_dsp_domains_v2.so", "libsnpe_adsp.so", "libcdsprpc.so", "libadsprpc.so"):
+    missing = set(_elf64_needed(os.path.join(lib_dir, name))) - bundled - AGNOS_LIBS
+    assert not missing, f"{name} needs {sorted(missing)}"
+
+
+def test_d20_snpe_bundle_matches_its_checksums():
+  with open(os.path.join(backends.SNPE_ROOT, "SHA256SUMS"), encoding="utf-8") as f:
+    sums = dict(reversed(line.split()) for line in f if line.strip())
+  for name in os.listdir(os.path.join(backends.SNPE_ROOT, "larch64")):
+    with open(os.path.join(backends.SNPE_ROOT, "larch64", name), "rb") as f:
+      assert hashlib.sha256(f.read()).hexdigest() == sums[f"larch64/{name}"], name
+
+
+def test_d22_failure_reason_carries_the_os_files_and_only_this_servers_log(tmp_path, monkeypatch):
+  present = tmp_path / "ion"
+  present.write_bytes(b"")
+  monkeypatch.setattr(backends, "DSP_OS_FILES", (str(present), str(tmp_path / "absent")))
+  server = _write_server(tmp_path, 'import sys\nsys.stderr.write("cannot open shared object file\\n")\nprint("ERR init runtime_unavailable")\n')
+  backend, fallback = _backend(tmp_path, server, monkeypatch)
+  (tmp_path / "cache").mkdir()
+  (tmp_path / "cache" / "server.log").write_text("an earlier drive\n")
+  try:
+    backend.warmup()
+    _assert_on_fallback(backend, fallback)
+    assert backend.fallback_reason == (f"ERR init runtime_unavailable | {present}:ok {tmp_path / 'absent'}:missing"
+                                       " | cannot open shared object file")
+  finally:
+    backend.close()
+
+
+def test_d21_runtime_changes_reach_the_drive_log_once(monkeypatch):
+  from types import SimpleNamespace
+
+  from openpilot.common.swaglog import cloudlog
+  from openpilot.selfdrive.carrot.tlv.tlvd import TlvRunner
+  events = []
+  monkeypatch.setattr(cloudlog, "event", lambda name, **kwargs: events.append((name, kwargs)))
+  runner = object.__new__(TlvRunner)
+  runner.backend = SimpleNamespace(active="dsp", fallback_reason="")
+  runner.runtime_name, runner.dsp_error, runner.backend_error, runner._logged_runtime = "dsp", "", "", None
+  runner._log_detector_runtime()
+  runner._log_detector_runtime()
+  runner.backend = SimpleNamespace(active="cpu_fallback", fallback_reason=backends.BackendError("ERR init runtime_unavailable"))
+  runner._log_detector_runtime()
+  runner._log_detector_runtime()
+  assert events == [
+    ("tlvDetectorRuntime", {"runtime": "dsp", "reason": ""}),
+    ("tlvDetectorRuntime", {"runtime": "cpu_fallback", "reason": "ERR init runtime_unavailable", "error": True}),
+  ]

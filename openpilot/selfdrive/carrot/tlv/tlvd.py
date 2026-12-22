@@ -220,6 +220,8 @@ class TlvRunner:
     self.classifier = backends.NullClassifier()
     self.classifier_error = ""
     self.runtime_name = ""
+    self.dsp_error = ""
+    self._logged_runtime: str | None = None
     # W129: vision is always on while tlvd runs (gated by TrafficLightDetectMode
     # in the manager); the mode toggle no longer exists.
     is_tici = _host_is_tici()
@@ -288,6 +290,7 @@ class TlvRunner:
       # it stays an error so the tests keep their meaning.
       self.backend_error = str(exc) if isinstance(exc, backends.BackendError) else f"detector build failed: {exc!r}"
       if name == "dsp" and is_tici:
+        self.dsp_error = str(exc)
         print(f"tlvd: dsp backend unavailable ({exc}); retrying with the onnx CPU detector", flush=True)
         try:
           self.backend, self.decoder, self.classifier, self.classifier_error = _build_backend("onnx")
@@ -741,18 +744,21 @@ class TlvRunner:
     frame_drop = None
     exec_time = None
     thermal = None
+    max_temp_c = None
     controls_lag_ms = None
     if self.sm.updated["modelV2"]:
       model = self.sm["modelV2"]
       frame_drop = float(model.frameDropPerc)
       exec_time = _as_float(model.modelExecutionTime)
     if self.sm.updated["deviceState"]:
-      thermal = _enum_ordinal(self.sm["deviceState"].thermalStatus)
+      device = self.sm["deviceState"]
+      thermal = _enum_ordinal(device.thermalStatus)
+      max_temp_c = _as_float(getattr(device, "maxTempC", None))
     if self.sm.seen["carState"] and self.sm.updated["carState"]:
       controls_lag_ms = _as_float(getattr(self.sm["carState"], "cumLagMs", None))
     self.watchdog.update(
       now, frame_drop=frame_drop, exec_time=exec_time, thermal=thermal,
-      controls_lag_ms=controls_lag_ms,
+      controls_lag_ms=controls_lag_ms, max_temp_c=max_temp_c,
     )
 
   # -- publish --------------------------------------------------------------
@@ -934,6 +940,21 @@ class TlvRunner:
       self._last_error_log = now
       print(text, flush=True)
 
+  def _log_detector_runtime(self) -> None:
+    """One rlog event when the detector runtime is first known or changes.
+
+    A lost DSP only shows as a ~250 ms detector on the CPU (1.5 Hz instead of
+    9), and stdout is not uploaded: AGNOS 20.8 dropped libcdsprpc.so and three
+    drives ran like that with no trace of the reason."""
+    runtime = getattr(self.backend, "active", None) or self.runtime_name or "none"
+    if runtime == self._logged_runtime:
+      return
+    self._logged_runtime = runtime
+    from openpilot.common.swaglog import cloudlog
+    reason = str(getattr(self.backend, "fallback_reason", "") or self.dsp_error or self.backend_error)[:900]
+    # event() logs at error level whenever the key `error` is present.
+    cloudlog.event("tlvDetectorRuntime", runtime=runtime, reason=reason, **({"error": True} if reason else {}))
+
   def _frame_rate(self, kind: str, now: float) -> float:
     """Frames per second of `kind` over the last STATS_INTERVAL_S seconds."""
     times = self._frame_times[kind]
@@ -1052,6 +1073,7 @@ class TlvRunner:
       self.sm.update(0)
       self._update_odometry(now)
       self._feed_watchdog(now)
+      self._log_detector_runtime()
       self._poll_system(now)
       # Keep credit/duty live even across suspensions (all process CPU charged).
       self.budget.tick(now)
