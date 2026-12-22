@@ -181,6 +181,33 @@ static void thread_signal(uint32_t tid) {
   #endif
 }
 
+static bool thread_gone(uint32_t tid) {
+  #if defined(SYS_tkill) && !defined(__APPLE__)
+    return syscall(SYS_tkill, tid, 0) == -1 && errno == ESRCH;
+  #else
+    (void)tid;
+    return false;
+  #endif
+}
+
+// Slots are never handed back, so a process that keeps restarting fills the queue with dead readers.
+// Take one of those over instead of evicting everybody: an evicted reader loses the message in flight.
+static bool msgq_take_dead_slot(msgq_queue_t * q, uint64_t uid) {
+  for (size_t i = 0; i < NUM_READERS; i++){
+    uint64_t old_uid = *q->read_uids[i];
+    if (old_uid == 0 || !thread_gone(old_uid & 0xFFFFFFFF)) continue;
+
+    // Fails if another subscriber was faster, or if a new publisher or an eviction has just cleared the slot.
+    // The caller's msgq_reset_reader moves the old read pointer to the newest message.
+    if (std::atomic_compare_exchange_strong(q->read_uids[i], &old_uid, uid)){
+      q->reader_id = i;
+      q->read_uid_local = uid;
+      return true;
+    }
+  }
+  return false;
+}
+
 void msgq_init_subscriber(msgq_queue_t * q) {
   assert(q != NULL);
   assert(q->num_readers != NULL);
@@ -192,8 +219,10 @@ void msgq_init_subscriber(msgq_queue_t * q) {
     uint64_t cur_num_readers = *q->num_readers;
     uint64_t new_num_readers = cur_num_readers + 1;
 
-    // No more slots available. Reset all subscribers to kick out inactive ones
+    // No more slots available. Reuse the slot of a dead reader, or reset all subscribers if every reader is alive
     if (new_num_readers > NUM_READERS){
+      if (msgq_take_dead_slot(q, uid)) break;
+
       //std::cout << "Warning, evicting all subscribers!" << std::endl;
       *q->num_readers = 0;
 
