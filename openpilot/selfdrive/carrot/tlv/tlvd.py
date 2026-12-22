@@ -951,7 +951,7 @@ class TlvRunner:
       return
     self._logged_runtime = runtime
     from openpilot.common.swaglog import cloudlog
-    reason = str(getattr(self.backend, "fallback_reason", "") or self.dsp_error or self.backend_error)[:900]
+    reason = str(getattr(self.backend, "fallback_reason", "") or self.dsp_error or self.backend_error)[:1200]
     # event() logs at error level whenever the key `error` is present.
     cloudlog.event("tlvDetectorRuntime", runtime=runtime, reason=reason, **({"error": True} if reason else {}))
 

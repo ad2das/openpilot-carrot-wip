@@ -14,8 +14,9 @@ imports, no os.environ writes. The manager preimports every process module
 (process.py:181-187, manager.py:194-195) and anything imported here would leak
 into the manager and every process it starts later.
 
-main() order is load-bearing: env -> CPU policy -> OOM score -> import tlvd ->
-tlvd.main(). tlvd pulls numpy (through backends) and must find both the thread
+main() order is load-bearing: env -> DSP listener -> CPU policy -> OOM score ->
+import tlvd -> tlvd.main(). The listener must not inherit SCHED_IDLE or the OOM
+score. tlvd pulls numpy (through backends) and must find both the thread
 caps and DEV=CPU already in the environment.
 """
 from __future__ import annotations
@@ -121,6 +122,12 @@ def write_oom_score_adj(value: int = 1000, path: str = "/proc/self/oom_score_adj
     return False
 
 
+def start_cdsp_listener() -> bool:
+  """AGNOS 20.8 has no cdsprpcd; the DSP detector does not start without one."""
+  from openpilot.selfdrive.carrot.tlv import cdsp_listener
+  return cdsp_listener.start()
+
+
 def _load_tlvd():
   """Import tlvd only AFTER the env/policy/OOM steps above (numpy, tinygrad)."""
   from openpilot.selfdrive.carrot.tlv import tlvd
@@ -129,6 +136,7 @@ def _load_tlvd():
 
 def main() -> None:
   set_process_env()
+  start_cdsp_listener()
   print(f"tlvd_launch: cpu-policy={apply_cpu_policy()}", flush=True)
   if not write_oom_score_adj(1000):
     print("tlvd_launch: oom_score_adj not writable (non-Linux or missing /proc)", flush=True)

@@ -7,6 +7,7 @@ to the onnx CPU backend on any failure.
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import time
 
 import numpy as np
 
+from openpilot.selfdrive.carrot.tlv import cdsp_listener
 from openpilot.selfdrive.carrot.tlv.decode import Decoder, PlaceholderDecoder, make_decoder
 
 GPU_ENV_KEYS = ("QCOM", "GPU", "CL", "CUDA", "OPENCL", "ROCM", "VULKAN", "TINY_GPU", "TINYGPU")
@@ -377,6 +379,7 @@ DSP_SERVER_SRC = os.path.join(SNPE_ROOT, "src", "tlv_snpe_server.cc")
 DSP_CACHE_ROOT = "/data/carrot_tlv_snpe"
 # The FastRPC driver, its buffers and the process image the CDSP starts for us.
 DSP_OS_FILES = ("/dev/adsprpc-smd", "/dev/ion", "/dsp/cdsp/fastrpc_shell_3")
+DSP_SUBSYSTEMS = "/sys/bus/msm_subsys/devices/subsys*"
 DSP_READY_TIMEOUT_S = 20.0
 # The server inherits tlvd's SCHED_IDLE/nice 19, so a busy C3X can delay a
 # 16 ms frame; one miss retires the DSP for the whole drive, so allow 2 s.
@@ -428,8 +431,24 @@ def dsp_server_path() -> str:
 def dsp_diagnostics() -> str:
   """Is each thing the DSP needs from the OS there? SNPE reports every one of
   them as the same runtime_unavailable."""
-  return " ".join(f"{path}:{'ok' if os.access(path, os.R_OK) else 'denied' if os.path.exists(path) else 'missing'}"
-                  for path in DSP_OS_FILES)
+  files = [f"{path}:{'ok' if os.access(path, os.R_OK) else 'denied' if os.path.exists(path) else 'missing'}"
+           for path in DSP_OS_FILES]
+  return " ".join(files + _cdsp_state())
+
+
+def _cdsp_state() -> list[str]:
+  """Is the compute DSP running, and how often did it crash since boot?"""
+  for subsys in glob.glob(DSP_SUBSYSTEMS):
+    values = []
+    for key in ("name", "state", "crash_count"):
+      try:
+        with open(os.path.join(subsys, key), encoding="utf-8") as f:
+          values.append(f.read().strip())
+      except OSError:
+        values.append("?")
+    if values[0] == "cdsp":
+      return [":".join(values)]
+  return []
 
 
 def _dsp_shm_dir() -> str:
@@ -730,15 +749,17 @@ class DspBackend:
     try:
       with open(self._log_start[0], "rb") as f:
         f.seek(self._log_start[1])
-        return " ".join(f.read().decode("utf-8", "replace").split())[-300:]
+        return cdsp_listener.short_log(f.read().decode("utf-8", "replace"))[-600:]
     except OSError:
       return ""
 
   def _switch_to_fallback(self, reason: str) -> None:
+    server = f"server:{cdsp_listener.waits(self._proc.pid)}" if self._proc is not None else ""   # while it still hangs
     self._reap()
     self._close_shm()
     self._active = "cpu_fallback"
-    self.fallback_reason = " | ".join(filter(None, (str(reason), dsp_diagnostics(), self._server_log_tail())))
+    self.fallback_reason = " | ".join(filter(None, (str(reason), dsp_diagnostics(), cdsp_listener.status(), server,
+                                                    self._server_log_tail())))
     fallback = self._fallback_factory()
     fallback.warmup()
     self._fallback = fallback

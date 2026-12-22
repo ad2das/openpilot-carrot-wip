@@ -19,7 +19,7 @@ import time
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.carrot.tlv import backends
+from openpilot.selfdrive.carrot.tlv import backends, cdsp_listener
 
 IN_BYTES = 320 * 640 * 3
 OUT_FLOATS = 273000
@@ -599,7 +599,8 @@ def test_d19_every_dsp_library_loads_from_the_bundle_and_agnos():
   # detector ran on the CPU at 1.5 Hz.
   lib_dir = os.path.join(backends.SNPE_ROOT, "larch64")
   bundled = set(os.listdir(lib_dir))
-  for name in ("libSNPE.so", "libsnpe_dsp_domains_v2.so", "libsnpe_adsp.so", "libcdsprpc.so", "libadsprpc.so"):
+  for name in ("libSNPE.so", "libsnpe_dsp_domains_v2.so", "libsnpe_adsp.so", "libcdsprpc.so", "libadsprpc.so",
+               "libcdsp_default_listener.so"):
     missing = set(_elf64_needed(os.path.join(lib_dir, name))) - bundled - AGNOS_LIBS
     assert not missing, f"{name} needs {sorted(missing)}"
 
@@ -616,7 +617,16 @@ def test_d22_failure_reason_carries_the_os_files_and_only_this_servers_log(tmp_p
   present = tmp_path / "ion"
   present.write_bytes(b"")
   monkeypatch.setattr(backends, "DSP_OS_FILES", (str(present), str(tmp_path / "absent")))
-  server = _write_server(tmp_path, 'import sys\nsys.stderr.write("cannot open shared object file\\n")\nprint("ERR init runtime_unavailable")\n')
+  for name, state in (("adsp", "ONLINE"), ("cdsp", "OFFLINE")):
+    subsys = tmp_path / f"subsys_{name}"
+    subsys.mkdir()
+    for key, value in (("name", name), ("state", state), ("crash_count", "2")):
+      (subsys / key).write_text(value + "\n")
+  monkeypatch.setattr(backends, "DSP_SUBSYSTEMS", str(tmp_path / "subsys_*"))
+  monkeypatch.setattr(backends.cdsp_listener, "status", lambda: "cdsprpcd:missing")
+  # The server must still be there when its threads are looked at.
+  monkeypatch.setattr(backends.cdsp_listener, "waits", lambda pid: f"pid {backend._proc.pid - pid}")
+  server = _write_server(tmp_path, 'import sys\nsys.stderr.write("/local/mnt/a/b/src/x.c:7: cannot open\\n")\nprint("ERR init runtime_unavailable")\n')
   backend, fallback = _backend(tmp_path, server, monkeypatch)
   (tmp_path / "cache").mkdir()
   (tmp_path / "cache" / "server.log").write_text("an earlier drive\n")
@@ -624,9 +634,92 @@ def test_d22_failure_reason_carries_the_os_files_and_only_this_servers_log(tmp_p
     backend.warmup()
     _assert_on_fallback(backend, fallback)
     assert backend.fallback_reason == (f"ERR init runtime_unavailable | {present}:ok {tmp_path / 'absent'}:missing"
-                                       " | cannot open shared object file")
+                                       " cdsp:OFFLINE:2 | cdsprpcd:missing | server:pid 0 | x.c:7: cannot open")
   finally:
     backend.close()
+
+
+def test_d23_listener_starts_only_where_the_os_has_the_driver_but_no_daemon(tmp_path, monkeypatch):
+  started = []
+  monkeypatch.setattr(cdsp_listener.subprocess, "Popen", lambda cmd, **kwargs: started.append((cmd, kwargs)))
+  driver, daemon = tmp_path / "adsprpc-smd", tmp_path / "cdsprpcd"
+  monkeypatch.setattr(cdsp_listener, "DRIVER", str(driver))
+  monkeypatch.setattr(cdsp_listener, "OS_DAEMON", str(daemon))
+  assert not cdsp_listener.start()   # a PC
+  driver.write_bytes(b"")
+  daemon.write_bytes(b"")
+  assert not cdsp_listener.start()   # AGNOS 19.8
+  assert cdsp_listener.status() == "cdsprpcd:os"
+  assert started == []
+  daemon.unlink()
+  assert cdsp_listener.start()       # AGNOS 20.8
+  (cmd, kwargs), = started
+  assert cmd == [sys.executable, "-I", "-S", os.path.abspath(cdsp_listener.__file__)]
+  assert kwargs["start_new_session"]  # it must outlive tlvd
+
+
+def _run_listener(tmp_path, monkeypatch, attach):
+  """The real script with its files in tmp_path and `attach` instead of the library call."""
+  import subprocess
+  with open(cdsp_listener.__file__, encoding="utf-8") as f:
+    source = f.read()
+  for old, new in (("/dev/shm/", f"{tmp_path}/"), ("  import ctypes\n", attach), ("RETRY_MIN_S = 0.2", "RETRY_MIN_S = 0.1")):
+    assert old in source
+    source = source.replace(old, new)
+  script = tmp_path / "listener.py"
+  script.write_text(source, encoding="utf-8")
+  monkeypatch.setattr(cdsp_listener, "OS_DAEMON", str(tmp_path / "absent"))
+  monkeypatch.setattr(cdsp_listener, "LOCK_PATH", str(tmp_path / "carrot_cdsp_listener.lock"))
+  monkeypatch.setattr(cdsp_listener, "LOG_PATH", str(tmp_path / "carrot_cdsp_listener.log"))
+  assert cdsp_listener.status() == "cdsprpcd:missing"
+  cmd = [sys.executable, "-I", "-S", str(script)]
+  return cmd, subprocess.Popen(cmd, start_new_session=True)
+
+
+def _wait_for(condition, seconds=20.0):
+  deadline = time.monotonic() + seconds
+  while not condition() and time.monotonic() < deadline:
+    time.sleep(0.02)
+  assert condition(), cdsp_listener.status()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="flock, fork and rlimits")
+@pytest.mark.parametrize("attach, result", [
+  ("  return 44\n", "exit 0"),
+  ("  os.kill(os.getpid(), 11)\n", "exit -11"),   # a crash inside the library
+  ("  os.write(1, b'x' * LOG_MAX_BYTES)\n  return 44\n", "exit 0"),   # it filled the log
+  ("  os.write(1, b'x' * LOG_MAX_BYTES)\n  os.kill(os.getpid(), 11)\n", "exit -11"),
+])
+def test_d24_failed_attach_is_retried_and_reported(tmp_path, monkeypatch, attach, result):
+  _, listener = _run_listener(tmp_path, monkeypatch, attach)
+  try:
+    _wait_for(lambda: f"cdsp_listener: {result}, again in 0.8 s" in cdsp_listener.status())   # the 4th attempt
+    assert listener.poll() is None
+    assert ("returned 44" in cdsp_listener.status()) == (result == "exit 0")
+  finally:
+    os.killpg(listener.pid, 9)
+    listener.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="flock, fork and rlimits")
+def test_d25_one_attached_listener_serves_the_whole_boot(tmp_path, monkeypatch):
+  import subprocess
+  cmd, listener = _run_listener(tmp_path, monkeypatch, "  time.sleep(60)\n")
+  try:
+    lock = tmp_path / "carrot_cdsp_listener.lock"
+    _wait_for(lambda: lock.exists() and lock.read_text().isdigit())
+    child = int(lock.read_text())
+    assert child != listener.pid
+    with open(f"/proc/{child}/oom_score_adj") as f:
+      assert f.read().strip() == "0"   # not the -500 of the app
+    status = cdsp_listener.status()
+    assert status.startswith("cdsprpcd:") and "missing" not in status and "gone" not in status
+    assert subprocess.run(cmd, timeout=10).returncode == 0   # the second instance leaves at once
+    assert int(lock.read_text()) == child
+  finally:
+    os.killpg(listener.pid, 9)
+    listener.wait()
+  _wait_for(lambda: cdsp_listener.status() == "cdsprpcd:missing")
 
 
 def test_d21_runtime_changes_reach_the_drive_log_once(monkeypatch):

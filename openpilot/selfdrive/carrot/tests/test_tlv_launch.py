@@ -6,7 +6,7 @@ Covers:
   - Fresh-interpreter import purity: importing tlvd_launch must not pull
     numpy/tinygrad/backends or touch os.environ (module level stays stdlib-only,
     the manager preimports every process module).
-  - tlvd_launch.main() order: env -> CPU policy -> OOM score -> tlvd.main().
+  - tlvd_launch.main() order: env -> DSP listener -> CPU policy -> OOM score -> tlvd.main().
   - Linux-only spawn smoke: start the launcher from a parent whose worker
     threads churn a logging handler lock; Process.start() must return in <5 s
     (the deadlock class: a Python 'fork' Process.start() from the multi-threaded
@@ -279,7 +279,7 @@ def test_set_process_env_cachedb_makedirs_oserror_leaves_unset(monkeypatch):
 
 # -- main() step order -------------------------------------------------------
 
-def test_main_sets_env_then_policy_then_oom_then_tlvd(monkeypatch):
+def test_main_sets_env_then_listener_then_policy_then_oom_then_tlvd(monkeypatch):
   calls = []
   env_keys = tuple(tlvd_launch.TLVD_ENV)
   saved = {key: os.environ.get(key) for key in env_keys}
@@ -292,6 +292,8 @@ def test_main_sets_env_then_policy_then_oom_then_tlvd(monkeypatch):
     calls.append("env")
 
   monkeypatch.setattr(tlvd_launch, "set_process_env", record_env)
+
+  monkeypatch.setattr(tlvd_launch, "start_cdsp_listener", lambda: calls.append("listener"))
 
   def record_policy():
     assert os.environ.get("DEV") == "CPU"  # env really precedes the policy
@@ -324,7 +326,7 @@ def test_main_sets_env_then_policy_then_oom_then_tlvd(monkeypatch):
       else:
         os.environ[key] = value
 
-  assert calls == ["env", "policy", "oom", "tlvd"]
+  assert calls == ["env", "listener", "policy", "oom", "tlvd"]
 
 
 # -- Linux-only spawn smoke --------------------------------------------------

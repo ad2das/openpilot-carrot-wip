@@ -18,6 +18,9 @@ runner that loads a DLC, runs it N times and writes a JSON report.
   `runtime_unavailable`. Its `boot.sh` still starts the CDSP, mounts `/dsp` and opens `/dev/adsprpc-smd`
   to group `gpu`. The system directory comes first in `LD_LIBRARY_PATH`, so an OS that has the libraries
   keeps using its own.
+- `larch64/libcdsp_default_listener.so` (10,144 B) is from the same 19.8 image. `cdsprpcd` ran it there: the DSP
+  sends requests to a process attached to its guest OS while it starts a user process, and AGNOS 20.8 has no
+  `cdsprpcd`. `tlv/cdsp_listener.py` runs the same call.
 - In upstream, `third_party/snpe/larch64` is a symlink to `aarch64-linux-gcc4.9`;
   here it is a real directory so the bundle needs no symlink.
 - `SHA256SUMS` lists the sha256 of every copied file; each was checked against
@@ -27,7 +30,7 @@ runner that loads a DLC, runs it N times and writes a JSON report.
 
 | path | files | bytes | what |
 | --- | --- | --- | --- |
-| `larch64/` | 10 | 11,739,121 | SNPE host runtime (aarch64-linux-gcc4.9) + the FastRPC user libraries of AGNOS 19.8 |
+| `larch64/` | 11 | 11,749,265 | SNPE host runtime (aarch64-linux-gcc4.9) + the FastRPC user libraries of AGNOS 19.8 |
 | `dsp/` | 6 | 5,883,380 | Hexagon DSP skel libraries (`libsnpe_dsp_skel.so`, `libsnpe_dsp_v65/v66_domains_v2_skel.so`, calculator skels) |
 | `include/` | 41 | 188,231 | SNPE C++ headers (`DlContainer/`, `DlSystem/`, `SNPE/`, `SnpeUdo/`, `DiagLog/`, `PlatformValidator/`) |
 | `models/` | 1 | 1,145,921 | comma's quantized driver-monitoring model, used as the test model |
