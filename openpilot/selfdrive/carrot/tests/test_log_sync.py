@@ -26,7 +26,8 @@ def write_segment(root, name, files=("rlog.zst", "qcamera.ts"), mtime=None):
   return seg_dir
 
 
-def prepare(monkeypatch, tmp_path, settings, upload_result=True):
+def prepare(monkeypatch, tmp_path, settings, upload_result=True, current_route=None):
+  monkeypatch.setattr(log_sync, "Params", lambda: SimpleNamespace(get={"CurrentRoute": current_route}.get))
   monkeypatch.setattr(log_sync, "DASHCAM_ROOT", str(tmp_path))
   monkeypatch.setattr(catalog, "DASHCAM_ROOT", str(tmp_path))
   monkeypatch.setattr(log_sync, "read_web_settings", lambda: dict(settings))
@@ -88,6 +89,43 @@ def test_locked_segment_is_skipped_until_unlocked(tmp_path, monkeypatch):
   os.remove(os.path.join(seg_dir, "rlog.lock"))
   assert asyncio.run(sync.run_once()) == 0.5
   assert [u["remote_path"] for u in uploads] == [f"{ROUTE}--0"]
+
+
+def test_stale_locks_of_another_route_are_cleared(tmp_path, monkeypatch):
+  # Route 587: the cameras stopped in segment 0, so qcamera.ts.lock was never removed.
+  older = "00000029--1a2b3c4d5e"
+  stale = write_segment(tmp_path, f"{older}--0", files=("rlog.zst", "qcamera.ts", "qcamera.ts.lock", "rlog.lock"))
+  empty = write_segment(tmp_path, f"{older}--1", files=("rlog.lock",))
+  active = write_segment(tmp_path, f"{ROUTE}--0", files=("rlog.zst", "rlog.lock"))
+  uploads = prepare(monkeypatch, tmp_path, ENABLED, current_route=ROUTE)
+  sync = log_sync.LogSync()
+  assert asyncio.run(sync.run_once()) == 0.5
+  asyncio.run(sync.run_once())
+  assert [u["remote_path"] for u in uploads] == [f"{older}--0"]
+  assert not [f for f in os.listdir(stale) if f.endswith(".lock")]
+  assert os.path.isfile(os.path.join(active, "rlog.lock"))
+  assert os.listdir(empty) == []
+
+
+def test_locks_are_kept_while_the_current_route_is_unknown(tmp_path, monkeypatch):
+  # Right after boot or at an onroad transition loggerd may already have made its segment.
+  older = write_segment(tmp_path, "00000029--1a2b3c4d5e--0", files=("rlog.zst", "rlog.lock"))
+  newest = write_segment(tmp_path, f"{ROUTE}--0", files=("rlog.zst", "rlog.lock"))
+  uploads = prepare(monkeypatch, tmp_path, ENABLED)
+  asyncio.run(log_sync.LogSync().run_once())
+  assert uploads == []
+  assert os.path.isfile(os.path.join(older, "rlog.lock")) and os.path.isfile(os.path.join(newest, "rlog.lock"))
+
+
+@pytest.mark.parametrize("other", ["000000ff--1a2b3c4d5e--7", "2024-01-31--12-00-00--3", "boot"])
+def test_live_lock_is_kept_when_another_directory_sorts_newer(tmp_path, monkeypatch, other):
+  # RouteCount restarts from zero after a params reset, so the live route is not always the highest.
+  live = write_segment(tmp_path, "00000000--1a2b3c4d5e--0", files=("rlog.zst", "rlog.lock"))
+  write_segment(tmp_path, other, files=("rlog.zst", "rlog.lock"))
+  uploads = prepare(monkeypatch, tmp_path, ENABLED, current_route="00000000--1a2b3c4d5e")
+  asyncio.run(log_sync.LogSync().run_once())
+  assert os.path.isfile(os.path.join(live, "rlog.lock"))
+  assert [u["remote_path"] for u in uploads] == ([] if other == "boot" else [other])
 
 
 def test_newest_segment_is_uploaded_first(tmp_path, monkeypatch):

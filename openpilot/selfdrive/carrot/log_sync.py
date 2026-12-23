@@ -157,6 +157,15 @@ def next_tlvrec_session(now: float) -> tuple[str, dict[str, int]] | None:
   return None
 
 
+def clear_locks(seg_dir: str) -> bool:
+  removed = False
+  for filename in os.listdir(seg_dir):
+    if filename.endswith(".lock"):
+      os.unlink(os.path.join(seg_dir, filename))
+      removed = True
+  return removed
+
+
 def next_segment(base_url: str, now: float) -> tuple[str, dict[str, int]] | None:
   best: tuple[str, dict[str, int]] | None = None
   best_key: tuple[int, int, str, str, int, str] | None = None
@@ -165,6 +174,7 @@ def next_segment(base_url: str, now: float) -> tuple[str, dict[str, int]] | None
   except OSError as e:
     cloudlog.event("carrot_log_sync_listdir_fail", root=DASHCAM_ROOT, error=repr(e))
     return None
+  current_route = Params().get("CurrentRoute")
   for name in names:
     try:
       seg_dir = os.path.join(DASHCAM_ROOT, name)
@@ -173,7 +183,16 @@ def next_segment(base_url: str, now: float) -> tuple[str, dict[str, int]] | None
       if now - os.path.getmtime(seg_dir) > MAX_AGE_S:
         continue
       if not segment_is_complete(name):
-        continue
+        # loggerd only writes to CurrentRoute. A lock in any other route was left
+        # behind by a power cut or by cameras that stopped mid-segment, and nothing
+        # else removes it because the stock uploader (clear_locks) is disabled here.
+        # The param is empty until loggerd has started, keep every lock until then.
+        route = name.rpartition("--")[0]
+        if not current_route or not route or route == current_route:
+          continue
+        if not clear_locks(seg_dir) or not segment_is_complete(name):
+          continue
+        cloudlog.event("carrot_log_sync_stale_lock", segment=name)
       files = wanted_files(seg_dir)
       if not files:
         continue

@@ -256,9 +256,9 @@ void loggerd_thread() {
   }
 
   LoggerdState s;
-  // init logger
-  logger_rotate(&s);
+  // init logger. Name the route first: log_sync clears the locks of every other route.
   Params().put("CurrentRoute", s.logger.routeName());
+  logger_rotate(&s);
 
   std::map<std::string, EncoderInfo> encoder_infos_dict;
   std::vector<RemoteEncoder*> encoders_with_audio;
