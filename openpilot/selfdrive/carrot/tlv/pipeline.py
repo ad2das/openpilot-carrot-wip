@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from openpilot.selfdrive.carrot.tlv import crops, observations, refine, tracker
+from openpilot.selfdrive.carrot.tlv import beacons, crops, observations, refine, tracker
 
 # CONTRACT.md "High-speed approach" view scheduling thresholds (km/h).
 FAR_RATE_V_KPH = 50.0
@@ -54,6 +54,13 @@ REFINE_TRACKS_2 = True
 # relevance switch). It never creates red from none and never blocks a
 # green/yellow/left transition (the machine still receives those).
 RED_SUSTAIN_MAX_S = 10.0
+
+# Warning lamp pairs (beacons.py) are only looked for on a straight approach. In a
+# turn the picture shows every lamp twice (seen at 0.23 rad/s). Below 20 km/h the
+# car may be stopping for this very light. While the state is red nothing may lift
+# it: another light's green could take its place at once.
+TWIN_MIN_V_MPS = 20.0 / 3.6
+TWIN_MAX_YAW_RPS = 0.05
 
 # Flat-road tail-light gate (user decision: every road is assumed FLAT). On flat
 # ground anything whose whole box lies below the calibrated horizon is closer to
@@ -249,6 +256,7 @@ class FramePipeline:
     self._standstill_s = 0.0
     self._stopped_since: float | None = None
     self.stopped_match_votes = 0
+    self._look_for_twins = False
     self.stopped_match: dict | None = None
     self._stale_box_ids: set[int] = set()
     self.standstill_box_votes = 0
@@ -590,6 +598,10 @@ class FramePipeline:
         self.standstill_box_votes += 1
       if cls in tracker.RED_FAMILY:
         self.red_vote_boxes[track.track_id] = boxes[track_idx]
+      if self._look_for_twins and cls in tracker.TWIN_CLASSES and beacons.twin_lamps(self.luma, self.preprocess, boxes[track_idx], geom):
+        track.twin_times.append(float(now))
+        if self.probe is not None:
+          self.probe.twins.add(track.track_id)
       votes.append((track.track_id, cls, prob))
     self.tracker.record_votes(now, votes)
     return corrected
@@ -672,6 +684,12 @@ class FramePipeline:
                   and now - self._stopped_since >= STANDSTILL_BOX_MIN_S
                   and self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft))
     pending = self._relocalize(now, detect, check_jump=check_jump)
+    self._look_for_twins = (self.luma is not None and self.ego is not None
+                            and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
+                            and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, TWIN_MAX_YAW_RPS))
+    if not self._look_for_twins:
+      for track in self.tracker.tracks:
+        track.twin_times.clear()
     corrected = self._classify_tracks(now, geom, pending)
     if pending is not None:
       if corrected:
@@ -691,7 +709,9 @@ class FramePipeline:
     self.red_vote_onset_strict = onset_strict
     confirmed = self._confirmed(now, onset_strict)
     confirmed_relevant = tracker.select_relevant_tiered(
-      confirmed, self.frame_idx, near_candidates=live,
+      confirmed, self.frame_idx,
+      # A warning lamp pair (two looks at least) must not hide the signal behind it.
+      near_candidates=[c for c in live if not c[0].twin(now, 2)],
       image_width=image_width,
       path_x=path_x, path_y=path_y, left_intent=left_intent,
       odo=self.ego.odo if self.ego is not None else None,

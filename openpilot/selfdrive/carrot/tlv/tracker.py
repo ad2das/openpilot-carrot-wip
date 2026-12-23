@@ -71,6 +71,14 @@ RED_LIKELY_MIN_PROB = 0.6
 ONSET_RED_CLASSES = (LampClass.RED, LampClass.RED_LEFT)
 ONSET_RED_MIN_PROB = 0.6
 ONSET_GATE_S = 2.0
+# Two equal red lamps side by side are a warning gantry, not a signal (beacons.py,
+# route 58b 19:12). Such looks keep a new red or yellow from starting while they are
+# a third of the red/yellow votes in this window: one wrong look costs one vote. The
+# pipeline forgets them all while the state is red, so they never lift a red.
+TWIN_CLASSES = RED_FAMILY + (LampClass.YELLOW,)
+TWIN_VETO_SHARE = 3
+TWIN_WINDOW_S = 0.6
+TWIN_EGO_MAX_AGE_S = 0.5
 # W150: release a held red when the newest votes are all green-family/left at
 # GREEN_RELEASE_PROB with no newer red vote. WREL4 (2026-10-23): N=4/P=0.75
 # replaces CP1's N=3/P=0.80. Route 477 dusk green voted 0.756-0.776 and never
@@ -335,6 +343,8 @@ class Track:
   # (None = no pending credit), and the undecided votes it has taken.
   inherit_pending_since: float | None = None
   inherit_pending_votes: int = 0
+  # Times of the votes whose picture showed two equal red lamps (beacons.py).
+  twin_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
 
   @property
   def cx(self) -> float:
@@ -362,6 +372,12 @@ class Track:
           best = (int(cls), conf)
     return best
 
+  def twin(self, now: float, min_looks: int = 1) -> bool:
+    """The recent red votes of this track come from a pair of warning lamps."""
+    start = now - TWIN_WINDOW_S
+    looks = sum(1 for t in self.twin_times if t > start)
+    return looks >= min_looks and TWIN_VETO_SHARE * looks >= sum(1 for t, c, _ in self.votes if t > start and c in TWIN_CLASSES)
+
   def classifier_confirmed(self, now: float, onset_strict: bool = False) -> tuple[int, float] | None:
     """(cls, confidence) from classifier votes counted by TIME, else None.
 
@@ -371,14 +387,15 @@ class Track:
     yellow keeps the strict >= 6 votes in 1.2 s. Red is evaluated first so a
     stale green cannot delay a safety stop. W175: with onset_strict, only
     ONSET_RED_CLASSES at p >= ONSET_RED_MIN_PROB count as red, and RED_YELLOW is
-    not a green veto either.
+    not a green veto either. A pair of warning lamps (twin) is neither red nor yellow.
     """
+    twin = self.twin(now)
     red_set = ONSET_RED_CLASSES if onset_strict else RED_FAMILY
     min_p = ONSET_RED_MIN_PROB if onset_strict else 0.0
     red_votes = [c for t, c, p in self.votes
                  if t > now - CLASSIFIER_RED_CONFIRM_WINDOW_S and c in red_set and p >= min_p]
     green_votes = [c for t, c, _ in self.votes if t > now - CLASSIFIER_RED_CONFIRM_WINDOW_S and c in GREEN_FAMILY]
-    if len(red_votes) >= CLASSIFIER_RED_VOTES and not green_votes:
+    if len(red_votes) >= CLASSIFIER_RED_VOTES and not green_votes and not twin:
       return int(_most_common(red_votes)), min(1.0, len(red_votes) / CLASSIFIER_RED_VOTES)
     best: tuple[int, float] | None = None
     win = [(t, c) for (t, c, _p) in self.votes if t > now - GREEN_CONFIRM_WINDOW_S]
@@ -397,7 +414,7 @@ class Track:
         if best is None or conf > best[1]:
           best = (int(cls), conf)
     hits = sum(1 for t, c, _ in self.votes if t > now - CLASSIFIER_SLOW_WINDOW_S and c == LampClass.YELLOW)
-    if hits >= CLASSIFIER_SLOW_VOTES:
+    if hits >= CLASSIFIER_SLOW_VOTES and not twin:
       conf = min(1.0, hits / CLASSIFIER_SLOW_VOTES)
       if best is None or conf > best[1]:
         best = (int(LampClass.YELLOW), conf)
@@ -411,7 +428,7 @@ class Track:
     if t <= now - CLASSIFIER_RED_WINDOW_S:
       return False
     red_set = ONSET_RED_CLASSES if onset_strict else RED_FAMILY
-    return cls in red_set and prob >= RED_LIKELY_MIN_PROB
+    return cls in red_set and prob >= RED_LIKELY_MIN_PROB and not self.twin(now)
 
   def det_support(self, now: float, window_s: float = DET_SUPPORT_WINDOW_S) -> int:
     """W139c: detector matches (and creation) within (now - window_s, now]."""
@@ -474,6 +491,12 @@ class EgoOdometry:
     self._last_now: float | None = None
     self._v: float | None = None
     self._yaw: float | None = None
+    self._v_s = self._yaw_s = -math.inf
+
+  def straight_at(self, now: float, min_v_mps: float, max_yaw_rps: float) -> bool:
+    """Moving at least this fast and not turning. False unless both samples are recent."""
+    return (now - min(self._v_s, self._yaw_s) <= TWIN_EGO_MAX_AGE_S
+            and self._v >= min_v_mps and abs(self._yaw) <= max_yaw_rps)
 
   def update(self, now: float, v_ego_mps: float | None, yaw_rate_rps: float | None) -> None:
     now = float(now)
@@ -486,8 +509,10 @@ class EgoOdometry:
     self._last_now = now
     if v_ego_mps is not None and math.isfinite(float(v_ego_mps)):
       self._v = float(v_ego_mps)
+      self._v_s = now
     if yaw_rate_rps is not None and math.isfinite(float(yaw_rate_rps)):
       self._yaw = float(yaw_rate_rps)
+      self._yaw_s = now
 
 
 @dataclass(frozen=True)

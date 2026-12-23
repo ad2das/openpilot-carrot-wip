@@ -51,6 +51,7 @@ class Probe:
   epoch: int = 0
   refinements: dict = field(default_factory=dict)
   votes: list = field(default_factory=list)
+  twins: set = field(default_factory=set)
   comparison: tuple | None = None
   confirmed_id: int = -1
   selection: tuple | None = None
@@ -182,6 +183,8 @@ class History:
       tid = int(track.track_id)
       vote = {"id": tid, "cls": int(cls), "p": round(float(p), 5), "box": list(map(float, box)),
               "source": source, "accepted": accepted}
+      if tid in probe.twins:
+        vote["twin"] = True
       if track.red_confirmed_s is not None:
         vote["red_t"] = float(track.red_confirmed_s)
         vote["hops"] = int(track.red_hops)
