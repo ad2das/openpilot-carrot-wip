@@ -1,6 +1,7 @@
 #include "cdm.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <stdint.h>
 #include <cassert>
 #include <sys/ioctl.h>
@@ -21,6 +22,21 @@
 
 
 // ************** low level camera helpers ****************
+
+// The kernel refused a setup step. Nothing catches it at start-up, so it ends the process
+// like an assert. reopen() catches it: a failed attempt must not end the other cameras.
+struct CameraSetupError : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+static void check(bool ok, const char *step) {
+  if (!ok) throw CameraSetupError(step);
+}
+
+static void close_fd(unique_fd &fd) {
+  if (fd >= 0) close(fd);
+  fd.fd_ = -1;
+}
 
 int get_bps_blob_index(const SensorInfo *sensor) {
   if (sensor->image_sensor == cereal::FrameData::ImageSensor::AR0231) {
@@ -261,8 +277,7 @@ int SpectraCamera::clear_req_queue() {
       .flush_type = CAM_FLUSH_TYPE_ALL,
     };
     int err = do_cam_control(m->icp_fd, CAM_FLUSH_REQ, &cmd, sizeof(cmd));
-    assert(err == 0);
-    LOGD("flushed bps: %d", err);
+    if (err != 0) LOGE("camera %d failed to flush bps: %d", cc.camera_num, err);
   }
 
   // for "realtime" devices
@@ -295,16 +310,64 @@ void SpectraCamera::camera_open(VisionIpcServer *v) {
   std::tie(stride, y_height, uv_height, yuv_size) = get_nv12_info(buf.out_img_width, buf.out_img_height);
   uv_offset = stride * y_height;
 
-  open = true;
-  configISP();
-  if (cc.output_type == ISP_BPS_PROCESSED) configICP();
-  configCSIPHY();
-  linkDevices();
+  configDevices();
 
   LOGD("camera init %d", cc.camera_num);
   buf.init(this, v, ife_buf_depth, cc.stream_type);
   camera_map_bufs();
   clearAndRequeue(1);
+  initialized = true;
+}
+
+void SpectraCamera::configDevices() {
+  open = true;
+  configISP();
+  if (cc.output_type == ISP_BPS_PROCESSED) configICP();
+  configCSIPHY();
+  linkDevices();
+}
+
+void SpectraCamera::closeForReopen() {
+  if (session_handle != -1) {
+    enabled = open;  // an I2C error can have disabled this camera since, release everything that was set up
+    camera_close();
+  }
+
+  // Closing the nodes makes the kernel forget the sensor, even one that failed half way
+  close_fd(sensor_fd);
+  close_fd(csiphy_fd);
+  session_handle = sensor_dev_handle = isp_dev_handle = icp_dev_handle = csiphy_dev_handle = link_handle = -1;
+  std::fill(std::begin(buf_handle_raw), std::end(buf_handle_raw), 0);
+  std::fill(std::begin(buf_handle_yuv), std::end(buf_handle_yuv), 0);
+  open = false;
+}
+
+bool SpectraCamera::reopen() {
+  if (!initialized) return false;  // it never came up since boot and has no buffers
+
+  enabled = true;
+  try {
+    if (openSensor() && enabled) {
+      configDevices();
+      camera_map_bufs();
+      clearAndRequeue(request_id_last + 1);
+    }
+  } catch (const CameraSetupError &e) {
+    LOGE("camera %d failed to reopen: %s", cc.camera_num, e.what());
+    enabled = false;
+  }
+  if (enabled) return true;
+
+  closeForReopen();
+  enabled = false;
+  return false;
+}
+
+void SpectraCamera::restartFrameSync(int cameras) {
+  reopened_cameras = cameras;
+  camera_sync_data.clear();
+  first_frame_synced = false;
+  frame_ids.restart();
 }
 
 void SpectraCamera::sensors_start() {
@@ -748,7 +811,7 @@ void SpectraCamera::config_bps(int idx, int request_id) {
   }
 
   int ret = device_config(m->icp_fd, session_handle, icp_dev_handle, cam_packet_handle);
-  assert(ret == 0);
+  check(ret == 0, "config bps");
 }
 
 void SpectraCamera::config_ife(int idx, int request_id, bool init) {
@@ -946,7 +1009,7 @@ void SpectraCamera::config_ife(int idx, int request_id, bool init) {
   }
 
   int ret = device_config(m->isp_fd, session_handle, isp_dev_handle, cam_packet_handle);
-  assert(ret == 0);
+  check(ret == 0, "config ife");
 }
 
 void SpectraCamera::enqueue_frame(uint64_t request_id) {
@@ -1024,7 +1087,7 @@ void SpectraCamera::camera_map_bufs() {
       // RAW bayer images
       mem_mgr_map_cmd.fd = buf.camera_bufs_raw[i].fd;
       ret = do_cam_control(m->video0_fd, CAM_REQ_MGR_MAP_BUF, &mem_mgr_map_cmd, sizeof(mem_mgr_map_cmd));
-      assert(ret == 0);
+      check(ret == 0, "map raw buffer");
       LOGD("map buf req: (fd: %d) 0x%x %d", buf.camera_bufs_raw[i].fd, mem_mgr_map_cmd.out.buf_handle, ret);
       buf_handle_raw[i] = mem_mgr_map_cmd.out.buf_handle;
     }
@@ -1047,7 +1110,7 @@ bool SpectraCamera::openSensor() {
     enabled = false;
     return false;
   }
-  assert(sensor_fd >= 0);
+  check(sensor_fd >= 0, "open sensor node");
   LOGD("opened sensor for %d", cc.camera_num);
 
   LOGD("-- Probing sensor %d", cc.camera_num);
@@ -1057,10 +1120,11 @@ bool SpectraCamera::openSensor() {
     return (sensors_init() == 0);
   };
 
-  // Figure out which sensor we have
-  if (!init_sensor_lambda(new AR0231) &&
-      !init_sensor_lambda(new OS04C10) &&
-      !init_sensor_lambda(new OX03C10)) {
+  // Figure out which sensor we have. A reopened camera only looks for the one it had.
+  const bool found = sensor ? sensors_init() == 0 : (init_sensor_lambda(new AR0231) ||
+                                                     init_sensor_lambda(new OS04C10) ||
+                                                     init_sensor_lambda(new OX03C10));
+  if (!found) {
     LOGE("** sensor %d FAILED bringup, disabling", cc.camera_num);
     enabled = false;
     return false;
@@ -1076,7 +1140,7 @@ bool SpectraCamera::openSensor() {
   // access the sensor
   LOGD("-- Accessing sensor");
   auto sensor_dev_handle_ = device_acquire(sensor_fd, session_handle, nullptr);
-  assert(sensor_dev_handle_);
+  check(sensor_dev_handle_.has_value(), "acquire sensor");
   sensor_dev_handle = *sensor_dev_handle_;
   LOGD("acquire sensor dev");
 
@@ -1148,7 +1212,7 @@ void SpectraCamera::configISP() {
   };
 
   auto isp_dev_handle_ = device_acquire(m->isp_fd, session_handle, &isp_resource);
-  assert(isp_dev_handle_);
+  check(isp_dev_handle_.has_value(), "acquire isp");
   isp_dev_handle = *isp_dev_handle_;
   LOGD("acquire isp dev");
 
@@ -1209,11 +1273,12 @@ void SpectraCamera::configICP() {
     },
   };
   auto h = device_acquire(m->icp_fd, session_handle, &icp_info);
-  assert(h);
+  munmap(cfg, cfg_size);
+  close((uint32_t)cfg_handle >> 16);
+  release(m->video0_fd, cfg_handle);
+  check(h.has_value(), "acquire icp");
   icp_dev_handle = *h;
   LOGD("acquire icp dev");
-
-  release(m->video0_fd, cfg_handle);
 
   // BPS has a lot of buffers to init
   bps_cmd.init(m, 464, 0x20, true, m->icp_device_iommu, -1, ife_buf_depth);
@@ -1270,12 +1335,12 @@ void SpectraCamera::configICP() {
 
 void SpectraCamera::configCSIPHY() {
   csiphy_fd = open_v4l_by_name_and_index("cam-csiphy-driver", cc.camera_num);
-  assert(csiphy_fd >= 0);
+  check(csiphy_fd >= 0, "open csiphy node");
   LOGD("opened csiphy for %d", cc.camera_num);
 
   struct cam_csiphy_acquire_dev_info csiphy_acquire_dev_info = {.combo_mode = 0};
   auto csiphy_dev_handle_ = device_acquire(csiphy_fd, session_handle, &csiphy_acquire_dev_info);
-  assert(csiphy_dev_handle_);
+  check(csiphy_dev_handle_.has_value(), "acquire csiphy");
   csiphy_dev_handle = *csiphy_dev_handle_;
   LOGD("acquire csiphy dev");
 
@@ -1304,7 +1369,7 @@ void SpectraCamera::configCSIPHY() {
     csiphy_info->data_rate = 48000000;  // Calculated by camera_freqs.py
 
     int ret_ = device_config(csiphy_fd, session_handle, csiphy_dev_handle, cam_packet_handle);
-    assert(ret_ == 0);
+    check(ret_ == 0, "config csiphy");
   }
 }
 
@@ -1316,7 +1381,7 @@ void SpectraCamera::linkDevices() {
   req_mgr_link_info.dev_hdls[0] = isp_dev_handle;
   req_mgr_link_info.dev_hdls[1] = sensor_dev_handle;
   int ret = do_cam_control(m->video0_fd, CAM_REQ_MGR_LINK, &req_mgr_link_info, sizeof(req_mgr_link_info));
-  assert(ret == 0);
+  check(ret == 0, "link");
   link_handle = req_mgr_link_info.link_hdl;
   LOGD("link: %d session: 0x%X isp: 0x%X sensors: 0x%X link: 0x%X", ret, session_handle, isp_dev_handle, sensor_dev_handle, link_handle);
 
@@ -1330,14 +1395,14 @@ void SpectraCamera::linkDevices() {
 
   ret = device_control(csiphy_fd, CAM_START_DEV, session_handle, csiphy_dev_handle);
   LOGD("start csiphy: %d", ret);
-  assert(ret == 0);
+  check(ret == 0, "start csiphy");
   ret = device_control(m->isp_fd, CAM_START_DEV, session_handle, isp_dev_handle);
   LOGD("start isp: %d", ret);
-  assert(ret == 0);
+  check(ret == 0, "start isp");
   if (cc.output_type == ISP_BPS_PROCESSED) {
     ret = device_control(m->icp_fd, CAM_START_DEV, session_handle, icp_dev_handle);
     LOGD("start icp: %d", ret);
-    assert(ret == 0);
+    check(ret == 0, "start icp");
   }
 }
 
@@ -1574,7 +1639,7 @@ bool SpectraCamera::processFrame(int buf_idx, uint64_t request_id, uint64_t fram
   // Update buffer and frame data
   buf.cur_buf_idx = buf_idx;
   buf.cur_frame_data = {
-    .frame_id = (uint32_t)(frame_id_raw - camera_sync_data[cc.camera_num].frame_id_offset),
+    .frame_id = (uint32_t)frame_ids.next(frame_id_raw - camera_sync_data[cc.camera_num].frame_id_offset, timestamp),
     .request_id = (uint32_t)request_id,
     .timestamp_sof = timestamp,
     .timestamp_eof = timestamp_eof,
@@ -1590,7 +1655,8 @@ bool SpectraCamera::syncFirstFrame(int camera_id, uint64_t request_id, uint64_t 
   camera_sync_data[camera_id] = SyncData{timestamp, raw_id + 1, staggered};
 
   // Ensure all cameras are up
-  int enabled_camera_count = std::count_if(std::begin(ALL_CAMERA_CONFIGS), std::end(ALL_CAMERA_CONFIGS),
+  int enabled_camera_count = reopened_cameras > 0 ? reopened_cameras :
+                             std::count_if(std::begin(ALL_CAMERA_CONFIGS), std::end(ALL_CAMERA_CONFIGS),
                                            [](const auto &config) { return config.enabled; });
   bool all_cams_up = camera_sync_data.size() == enabled_camera_count;
 

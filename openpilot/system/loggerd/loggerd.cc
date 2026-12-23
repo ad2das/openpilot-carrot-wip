@@ -187,8 +187,9 @@ int handle_encoder_msg(LoggerdState *s, Message *msg, std::string &name, struct 
     LOGE("%s: encoderd packet has a older segment!!! idx.getSegmentNum():%d s->logger.segment():%d re.encoderd_segment_offset:%d",
       name.c_str(), idx.getSegmentNum(), s->logger.segment(), re.encoderd_segment_offset);
     // free the message, it's useless. this should never happen
-    // actually, this can happen if you restart encoderd
-    re.encoderd_segment_offset = -s->logger.segment();
+    // actually, this can happen if you restart encoderd, or if loggerd rotated on its own
+    // while the cameras were silent. Take this packet's segment as the current one.
+    re.encoderd_segment_offset = idx.getSegmentNum() - s->logger.segment();
     delete msg;
   }
 

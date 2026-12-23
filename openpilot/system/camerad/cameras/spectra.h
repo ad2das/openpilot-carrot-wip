@@ -14,6 +14,7 @@
 #include "system/camerad/cameras/hw.h"
 #include "system/camerad/cameras/camera_common.h"
 #include "system/camerad/cameras/camera_event_timing.h"
+#include "system/camerad/cameras/camera_stall.h"
 #include "system/camerad/cameras/async_frame_wait.h"
 #include "system/camerad/sensors/sensor.h"
 
@@ -102,13 +103,20 @@ public:
   SpectraBuf() = default;
 
   ~SpectraBuf() {
+    free();
+  }
+
+  void free() {
     if (video_fd >= 0 && ptr) {
       munmap(ptr, mmap_size);
+      close((uint32_t)handle >> 16);
       release(video_fd, handle);
+      ptr = nullptr;
     }
   }
 
   void init(SpectraMaster *m, int s, int a, bool shared_access, int mmu_hdl = -1, int mmu_hdl2 = -1, int count = 1) {
+    free();  // a reopened camera allocates again
     video_fd = m->video0_fd;
     size = s;
     alignment = a;
@@ -144,6 +152,13 @@ public:
   bool frame_wait_pending() const { return frame_wait && frame_wait->busy(); }
   bool complete_frame_wait();
   void camera_close();
+
+  // Restart after every camera went silent. Close all cameras before reopening any:
+  // the sensors share their supplies, which only switch off with the last sensor.
+  void closeForReopen();
+  bool reopen();  // false if the camera is not running afterwards, it is closed then
+  static void restartFrameSync(int cameras);
+
   void camera_map_bufs();
   void config_bps(int idx, int request_id);
   void config_ife(int idx, int request_id, bool init=false);
@@ -157,6 +172,7 @@ public:
   void sensors_i2c(const struct i2c_random_wr_payload* dat, int len, int op_code, bool data_word);
 
   bool openSensor();
+  void configDevices();
   void configISP();
   void configICP();
   void configCSIPHY();
@@ -167,6 +183,7 @@ public:
 
   int ife_buf_depth = -1;
   bool open = false;
+  bool initialized = false;  // camera_open finished, the buffers exist
   bool enabled = true;
   CameraConfig cc;
   std::unique_ptr<const SensorInfo> sensor;
@@ -236,6 +253,8 @@ private:
   };
   inline static std::map<int, SyncData> camera_sync_data;
   inline static bool first_frame_synced = false;
+  inline static int reopened_cameras = 0;  // how many to line up after a reopen, 0 = all configured ones
+  inline static FrameIdSequence frame_ids;
 
   // a mode for stressing edge cases: realignment, sync failures, etc.
   inline bool stress_test(std::string log) {

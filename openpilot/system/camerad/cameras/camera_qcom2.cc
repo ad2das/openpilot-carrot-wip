@@ -246,6 +246,20 @@ void CameraState::sendState() {
   pm->send(camera.cc.publish_name, msg);
 }
 
+static void reopen_cameras(std::vector<std::unique_ptr<CameraState>> &cams) {
+  for (auto &cam : cams) {
+    cam->queued_events.clear();
+    cam->camera.closeForReopen();
+  }
+  int reopened = 0;
+  for (auto &cam : cams) {
+    // The others would run on without this one, so give it a second try now
+    reopened += cam->camera.reopen() || (!do_exit && cam->camera.reopen());
+  }
+  SpectraCamera::restartFrameSync(reopened);
+  for (auto &cam : cams) cam->camera.sensors_start();
+}
+
 void camerad_thread() {
   // TODO: centralize enabled handling
 
@@ -271,6 +285,7 @@ void camerad_thread() {
 
   // poll events
   LOG("-- Dequeueing Video events");
+  CameraStall stall;
   while (!do_exit) {
     // Driver IFE/BPS waits must not stall road/wide event delivery. Its result
     // wakes this same owner thread, which still owns all camera state/recovery.
@@ -283,6 +298,17 @@ void camerad_thread() {
       if (errno == EINTR || errno == EAGAIN) continue;
       LOGE("poll failed (%d - %d)", ret, errno);
       break;
+    }
+
+    if (ret == 0) {
+      const bool any_worked = std::any_of(cams.begin(), cams.end(), [](auto &cam) { return cam->camera.initialized; });
+      const bool waiting = std::any_of(cams.begin(), cams.end(), [](auto &cam) { return cam->camera.frame_wait_pending(); });
+      if (any_worked && !waiting && stall.silent(nanos_since_boot())) {
+        LOGE("no camera events for %d s, reopening all cameras (attempt %d)", CameraStall::SILENT_POLLS, stall.attempts());
+        reopen_cameras(cams);
+        LOGE("cameras reopened");
+      }
+      continue;
     }
 
     for (size_t i = 0; i < cams.size(); ++i) {
@@ -305,6 +331,7 @@ void camerad_thread() {
 
           for (auto &cam : cams) {
             if (event_data->session_hdl == cam->camera.session_handle) {
+              stall.event(nanos_since_boot());
               if (cam->camera.cc.stream_type == VISION_STREAM_DRIVER) {
                 // Bound backlog during a failed fence. A discarded event is
                 // detected by the existing raw/request-ID gap recovery.

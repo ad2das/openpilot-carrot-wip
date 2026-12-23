@@ -108,6 +108,8 @@ jobs:
         run: scons
       - name: Check passive camera SOF diagnostics
         run: openpilot/system/camerad/test/test_camera_event_timing
+      - name: Check recovery after every camera went silent
+        run: openpilot/system/camerad/test/test_camera_stall
       - name: Check coherent OS04C10 exposure updates
         run: openpilot/system/camerad/test/test_os04c10_exposure
       - name: Check UI geometry and rendering regressions
