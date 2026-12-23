@@ -330,6 +330,10 @@ class CarrotPlanner:
     self.tlv_soft_firm = True    # unknown = firm (today); tiers.soft_firm overwrites it every tier tick
     self.tlv_soft_cap = None     # single-source-of-truth tier-1 accel cap in [-1.0, 0.0], or None
     self.tlv_tiers = TlvStopTiers()
+    # A red that never comes closer while we follow a lead: lamps on that vehicle.
+    from openpilot.selfdrive.carrot.tlv_ride_along import RideAlong
+    self.tlv_ride_along = RideAlong()
+    self.tlv_red_rides_along = False
     self.lead_follow_arm_frames = 0
     self.lead_follow_d_stop = None
     self.lead_follow_d_prev = 0.0
@@ -1150,7 +1154,7 @@ class CarrotPlanner:
       self.tlv_coast_stop_sign_seen = False
       self.tlv_coast_released = False
     cap = (self.trafficLightDetectMode == 2 and self.tlv_red_active
-           and self.tlv_gas_cooldown_frames == 0)
+           and self.tlv_gas_cooldown_frames == 0 and not getattr(self, 'tlv_red_rides_along', False))
     if cap:
       if self.last_model_stop_sign:
         self.tlv_coast_stop_sign_seen = True
@@ -1168,6 +1172,15 @@ class CarrotPlanner:
       self.tlv_coast_moving_frames = 0
       self.tlv_coast_stop_sign_seen = False
     self.coast_cap_active = cap and not self.tlv_coast_released and not self.lead_follow_active
+
+  def _update_ride_along(self, lead, sm, v_ego: float, tlv_red_raw: bool) -> None:
+    """Tell a red signal from lamps on the vehicle ahead (tlv_ride_along.py). Only the coast cap reads it."""
+    was = self.tlv_red_rides_along
+    d_rel = float(lead.dRel) if lead.status else None
+    self.tlv_red_rides_along = self.tlv_ride_along.update(
+      DT_MDL, float(v_ego), d_rel, int(getattr(lead, 'radarTrackId', -1)), self._read_tlv_range_m(sm) if tlv_red_raw else 0.0)
+    if self.tlv_red_rides_along != was:
+      cloudlog.event('tlvRideAlong', active=self.tlv_red_rides_along, v_ego=float(v_ego), lead_d_rel=d_rel)
 
   def _log_tlv_stop_go(self, action: str, reason: str, v_ego: float, stop_x: float) -> None:
     try:
@@ -1464,6 +1477,7 @@ class CarrotPlanner:
       self.tlv_red_active = self._apply_fast_gate(True, sm, v_ego)
     else:
       self._apply_fast_gate(False, sm, v_ego)
+    self._update_ride_along(radarstate.leadOne, sm, v_ego, tlv_red_raw)
     self._update_coast_cap(v_ego)
     self._update_tlv_stop_go(sm, carstate, v_ego, bool(lead_detected), float(y[-1]), float(stop_model_x_rl),
                              float(mode_comfort_brake), x, v, tlv_red_raw)
