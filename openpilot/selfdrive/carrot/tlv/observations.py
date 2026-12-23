@@ -52,6 +52,7 @@ class Probe:
   refinements: dict = field(default_factory=dict)
   votes: list = field(default_factory=list)
   twins: set = field(default_factory=set)
+  lookalikes: dict = field(default_factory=dict)  # track id -> class before the picture check
   comparison: tuple | None = None
   confirmed_id: int = -1
   selection: tuple | None = None
@@ -87,6 +88,11 @@ def _blocked(probe: Probe) -> dict | None:
   return {"near": _geometry(near, odo, width, path_x, path_y, probe.now),
           "far": _geometry(far[0], odo, width, path_x, path_y, probe.now),
           "far_confirmed_cls": int(far[1]), "far_confidence": round(float(far[2]), 5)}
+
+
+def _looked_red(vote) -> bool:
+  """Red to the classifier, also when the picture check called it something else: those need a photo too."""
+  return vote["accepted"] and (vote["cls"] in tracker.RED_FAMILY or "read_as" in vote)
 
 
 class History:
@@ -185,6 +191,8 @@ class History:
               "source": source, "accepted": accepted}
       if tid in probe.twins:
         vote["twin"] = True
+      if tid in probe.lookalikes:
+        vote["read_as"] = int(probe.lookalikes[tid])
       if track.red_confirmed_s is not None:
         vote["red_t"] = float(track.red_confirmed_s)
         vote["hops"] = int(track.red_hops)
@@ -196,7 +204,7 @@ class History:
         pred, moved = probe.refinements[tid]
         vote["predicted"] = list(map(float, pred))
         vote["matched"] = list(map(float, moved))
-      if accepted and cls in tracker.RED_FAMILY:
+      if _looked_red(vote):
         # Bind native RGB results before JPEG sampling. An explicit null
         # means checked with no hit. Absence means there is no exact match.
         if checks and tid in checks:
@@ -277,7 +285,7 @@ class History:
       return
     for v in row["votes"]:
       tid = v["id"]
-      if not (v["accepted"] and v["cls"] in tracker.RED_FAMILY and tid in self._attempts):
+      if not (_looked_red(v) and tid in self._attempts):
         continue
       if self._attempts[tid] > row["step"]:
         continue

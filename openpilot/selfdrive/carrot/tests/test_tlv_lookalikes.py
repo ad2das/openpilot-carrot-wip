@@ -1,0 +1,257 @@
+"""Speed-limit signs and amber lights that the classifier calls red (route 58c, 12-23 19:41).
+
+A 50 sign started a red, a row of flashing amber lights and a lit 50 sign kept it for
+24 s. The pictures are drawn into a full NV12 frame, so the real conversion is used.
+"""
+import math
+
+import numpy as np
+import pytest
+
+from openpilot.selfdrive.carrot.tests.test_tlv_beacons import FOCAL, H, HORIZON, W, _geom, _view
+from openpilot.selfdrive.carrot.tlv import backends, lookalikes, observations, pipeline, tracker
+
+L, S = tracker.LampClass, tracker.SignalState
+CX, CY = 964, 540
+
+
+def _paint(shapes, night=22, glow=(), at=(CX, CY)):
+  """shapes: (cx, cy, radius, (r, g, b)), painted in order. glow: (reach px, (r, g, b)) added around `at`."""
+  y0, x0 = CY - 160, CX - 200
+  yy, xx = np.mgrid[y0:y0 + 320, x0:x0 + 400].astype(np.float32)
+  rgb = np.full((320, 400, 3), float(night), np.float32)
+  for reach, colour in glow:
+    rgb += np.exp(-np.hypot(xx - at[0], yy - at[1]) / reach)[..., None] * np.array(colour, np.float32)
+  for cx, cy, radius, colour in shapes:
+    a = (.5 - .5 * np.tanh(np.hypot(xx - cx, yy - cy) - radius))[..., None]
+    rgb += a * (np.array(colour, np.float32) - rgb)
+  rgb = np.clip(rgb, 0, 255)
+  r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+  planes = 16 + .257 * r + .504 * g + .098 * b, 128 - .148 * r - .291 * g + .439 * b, 128 + .439 * r - .368 * g - .071 * b
+  y, uv = np.full((H, W), night, np.uint8), np.full((H // 2, W), 128, np.uint8)
+  y[y0:y0 + 320, x0:x0 + 400] = planes[0]
+  for k in (0, 1):
+    uv[y0 // 2:y0 // 2 + 160, x0 + k:x0 + 400:2] = planes[k + 1].reshape(160, 2, 200, 2).mean(axis=(1, 3))
+  return y, uv
+
+
+def lit_sign(radius):
+  return dict(shapes=[(CX, CY, 1.25 * radius, (215, 60, 90)), (CX, CY, radius, (255, 250, 252))])
+
+
+def dark_sign(radius):
+  digits = [(CX + dx * radius, CY + dy * radius, .13 * radius, (45, 42, 45)) for dx in (-.45, -.15, .2, .5) for dy in (-.35, 0., .35)]
+  return dict(shapes=[(CX, CY, 1.25 * radius, (120, 45, 55)), (CX, CY, radius, (125, 118, 112)), *digits])
+
+
+def red_lamp(radius, white=True):
+  core = [(CX, CY, .8 * radius, (255, 250, 240))] if white else []
+  return dict(shapes=[(CX, CY, radius, (255, 60, 40)), *core], glow=[(3.5 * radius, (230, 25, 15))])
+
+
+def amber_lamp(radius):
+  return dict(shapes=[(CX, CY, radius, (255, 165, 8)), (CX, CY, .7 * radius, (255, 250, 225))], glow=[(3.5 * radius, (170, 105, 0))], night=6)
+
+
+def _box(h, cx=CX, cy=CY):
+  return cx - .6 * h, cy - .5 * h, cx + 1.8 * h, cy + .5 * h
+
+
+def _check(check, picture, h, view="far", **box):
+  return check(_view(_paint(**picture), view), _box(h, **box), _geom(view))
+
+
+@pytest.mark.parametrize("view,h", [("far", 14), ("far", 22), ("far", 30), ("near", 22), ("near", 30)])
+@pytest.mark.parametrize("sign", [lit_sign, dark_sign])
+def test_speed_limit_signs_are_recognised(sign, view, h):
+  for size in (.55, .75, .95):   # face radius in box heights
+    # The near view has half the resolution: the rim of a small sign is gone there.
+    if size * h >= (9 if view == "far" else 16):
+      assert _check(lookalikes.sign_face, sign(size * h), h, view) is True
+
+
+@pytest.mark.parametrize("view,h", [("far", 11), ("far", 22), ("far", 40), ("near", 22), ("near", 40)])
+@pytest.mark.parametrize("white", [True, False])
+def test_red_lamps_are_no_signs_and_not_amber(white, view, h):
+  for size in (.25, .4, .55, .8):
+    assert not _check(lookalikes.sign_face, red_lamp(size * h, white), h, view)
+    assert not _check(lookalikes.amber_lamp, red_lamp(size * h, white), h, view)
+
+
+@pytest.mark.parametrize("night", [22, 150])
+@pytest.mark.parametrize("glow", [None, 10, 120])
+@pytest.mark.parametrize("sign", [lit_sign, dark_sign])
+@pytest.mark.parametrize("h,size,dx,dy", [(30, .6, 1.2, .3), (30, .5, 1.1, 0.), (22, .6, 1.25, 0.), (22, .45, -1.1, 0.), (16, .6, 1.3, 0.),
+                                          (22, .75, 1.15, 0.), (30, .95, 1.4, 0.), (30, .95, -1.4, .2), (16, .75, -1.25, 0.), (40, 1.2, 1.7, 0.)])
+def test_red_lamp_beside_a_sign_is_kept(sign, h, size, dx, dy, glow, night):
+  """10-25 18:07 and 11-08 20:20: one box over a lit 50 sign and the red lamp next to it."""
+  lamp = CX + dx * h, CY + dy * h
+  picture = dict(sign(size * h), night=night)
+  picture["shapes"] += [(*lamp, .3 * h, (255, 60, 40)), (*lamp, .15 * h, (255, 250, 240))]
+  if glow is not None:
+    picture.update(glow=[(1.5 * h, (glow, .1 * glow, .1 * glow))], at=lamp)
+  left = min(0., dx) * h    # the box always holds both
+  assert not _check(lookalikes.sign_face, picture, h, cx=CX + left)
+
+
+@pytest.mark.parametrize("view,h", [("far", 11), ("far", 22), ("far", 40), ("near", 22), ("near", 40)])
+def test_amber_lights_are_recognised(view, h):
+  picture = amber_lamp(.3 * h)
+  assert _check(lookalikes.amber_lamp, picture, h, view)
+  assert not _check(lookalikes.sign_face, picture, h, view)
+  # with a green arrow or a red lamp in the same housing it is a signal
+  for colour in ((40, 235, 190), (255, 45, 35)):
+    both = dict(picture, shapes=picture["shapes"] + [(CX + .9 * h, CY, .3 * h, colour)])
+    assert not _check(lookalikes.amber_lamp, both, h, view)
+
+
+@pytest.mark.parametrize("h", [11, 22, 40])
+@pytest.mark.parametrize("sky", [140, 170, 230])
+def test_a_yellow_housing_by_day_is_not_an_amber_light(monkeypatch, sky, h):
+  """Signals with a yellow housing: a weak or blurred lamp leaves only the housing in the box."""
+  housing = [(CX + dx * h, CY + dy * h, .3 * h, colour) for dx in np.arange(-.3, 1.6, .2)
+             for dy, colour in ((-.25, (225, 165, 20)), (.25, (185, 132, 12)))]
+  picture = dict(shapes=housing, night=sky)
+  assert not _check(lookalikes.amber_lamp, picture, h)
+  # Only the surroundings tell: the same colours in the dark are a light.
+  assert _check(lookalikes.amber_lamp, dict(picture, night=22), h)
+  monkeypatch.setattr(lookalikes, "MAX_SURROUND", 255)
+  assert _check(lookalikes.amber_lamp, picture, h)
+
+
+@pytest.mark.parametrize("w,h", [(14, 40), (20, 56), (8, 22)])
+def test_a_small_red_lamp_in_an_upright_housing_is_a_signal(w, h):
+  """The lamp is measured against the short side of the box."""
+  picture = amber_lamp(.4 * w)
+  picture["shapes"] += [(CX, CY - .3 * h, .3 * w, (255, 45, 35))]
+  box = CX - .5 * w, CY - .5 * h, CX + .5 * w, CY + .5 * h
+  assert not lookalikes.amber_lamp(_view(_paint(**picture), "far"), box, _geom("far"))
+
+
+def test_a_sign_leaving_the_view_is_undecided():
+  frame = _paint(**lit_sign(20.))
+  geom = _geom("far")
+  view = _view(frame, "far")
+  top = geom.y0
+  assert lookalikes.sign_face(view, (CX - 13., top - 10., CX + 40., top + 12.), geom) is None
+  # Close to the top with nothing pale in the box: not the sign any more.
+  assert lookalikes.sign_face(view, (CX - 13., top + 5., CX + 40., top + 27.), geom) is False
+  assert lookalikes.sign_face(view, (CX + 60., CY - 11., CX + 113., CY + 11.), geom) is False
+  # Cut off at a side, too large or too small: looked at, and no sign.
+  for box in ((geom.x0 - 5., CY, geom.x0 + 50., CY + 22.), (CX, CY - 40., CX + 200., CY + 40.), (CX, CY, CX + 8., CY + 3.)):
+    assert lookalikes.sign_face(view, box, geom) is False
+
+
+def test_without_opencv_no_sign_is_recognised(monkeypatch):
+  monkeypatch.setattr(lookalikes, "cv2", None)
+  assert _check(lookalikes.sign_face, lit_sign(16.), 22) is False
+  assert _check(lookalikes.amber_lamp, amber_lamp(7.), 22) is True
+
+
+def test_broken_boxes_and_noise():
+  view, geom = _view(_paint(**lit_sign(15.)), "far"), _geom("far")
+  for box in ((math.nan,) * 4, (CX, CY, CX, CY), (W - 5., CY, W + 30., CY + 20.), (CX, CY, CX + 300., CY + 200.)):
+    assert not lookalikes.sign_face(view, box, geom)
+    assert not lookalikes.amber_lamp(view, box, geom)
+  rng = np.random.default_rng(5)
+  view = _view((rng.integers(0, 255, (H, W), np.uint8), rng.integers(0, 255, (H // 2, W), np.uint8)), "near")
+  for x, y, w, h in rng.uniform((-20, -20, 0, 0), (W, H, 200, 60), (300, 4)):
+    lookalikes.sign_face(view, (x, y, x + w, y + h), _geom("near"))
+    lookalikes.amber_lamp(view, (x, y, x + w, y + h), _geom("near"))
+
+
+# -------------------------------------------------------------------- pipeline
+def _drive(picture, seconds=3., v=8., cls=L.RED, h=22, box=None, pipe=None, start=50., before=None):
+  """Published states at 10 Hz while the classifier always says `cls`."""
+  pipe = pipe or pipeline.FramePipeline(None, None, classifier=backends.StubClassifier(cls=int(cls), prob=.95))
+  odo = tracker.EgoOdometry()
+  pipe.ego = tracker.EgoFrame(odo=odo, focal_px=FOCAL, foe_x=W / 2, foe_y=HORIZON, image_w=W, image_h=H)
+  box = box or _box(h)
+  if not pipe.tracker.tracks:
+    pipe.tracker.tracks = [tracker.Track(track_id=7, first_frame=0, last_frame=0, cls=int(L.RED), score=.9, box=box, view="far", focal_px=FOCAL)]
+  track = pipe.tracker.tracks[0]
+  y, uv = _paint(**picture)
+  data = np.concatenate((y.ravel(), uv.ravel()))
+  states = []
+  for i in range(round(seconds * 10)):
+    now = start + .1 * i
+    odo.update(now, v, 0.)
+    track.anchor_box, track.box, track.anchor_s, track.anchor_psi, track.last_frame = box, box, odo.s, odo.psi, pipe.frame_idx
+    pipe.preprocess.capture_nv12(data, W, H, W, W * H, _geom("far"))
+    pipe.capture_luma(y, W)
+    pipe._relocalize = lambda *a, **k: setattr(pipe, "_verified_ids", {7})
+    out = pipe.infer("far", _geom("far"), image_width=W, now=now, detect=False, v_ego_kph=(v or 0.) * 3.6, observe=True)
+    states.append(int(out.state))
+  return states, track, pipe
+
+
+@pytest.mark.parametrize("sign", [lit_sign, dark_sign])
+def test_pipeline_never_publishes_a_sign(sign):
+  states, track, pipe = _drive(sign(16.))
+  assert set(states) == {int(S.none)} and not pipe.last_red_likely
+  assert {c for _, c, _ in track.votes} == {int(L.OFF)} and track.red_confirmed_s is None
+  assert pipe.probe.lookalikes == {7: int(L.RED)}
+
+
+def test_pipeline_reads_an_amber_light_as_yellow():
+  states, track, pipe = _drive(amber_lamp(7.))
+  assert int(S.red) not in states and not pipe.last_red_likely
+  assert {c for _, c, _ in track.votes} == {int(L.YELLOW)}
+
+
+@pytest.mark.parametrize("cls", [L.RED_LEFT, L.RED_YELLOW])
+def test_only_a_lone_red_can_turn_yellow(cls):
+  _, track, _ = _drive(amber_lamp(7.), seconds=1., cls=cls)
+  assert {c for _, c, _ in track.votes} == {int(cls)}
+
+
+@pytest.mark.parametrize("v", [8., 25.])
+def test_pipeline_keeps_a_real_red(v):
+  states, track, pipe = _drive(red_lamp(7.), v=v)
+  assert states[2:] == [int(S.red)] * 28 and not pipe.probe.lookalikes
+  assert {c for _, c, _ in track.votes} == {int(L.RED)}
+
+
+@pytest.mark.parametrize("v", [0., 5., None])
+def test_nothing_is_lifted_when_slow_or_unknown(v):
+  states, _, pipe = _drive(lit_sign(16.), seconds=1., v=v)
+  assert states[-1] == int(S.red) and not pipe.probe.lookalikes
+
+
+@pytest.mark.parametrize("picture", [lit_sign(16.), amber_lamp(7.)])
+def test_a_red_that_is_on_is_never_lifted(picture):
+  """Another light's green could take its place at once."""
+  _, _, pipe = _drive(red_lamp(7.), seconds=1.)
+  states, track, _ = _drive(picture, seconds=2., pipe=pipe, start=51.)
+  assert set(states) == {int(S.red)} and not pipe.probe.lookalikes
+  assert {c for _, c, _ in track.votes} == {int(L.RED)}
+
+
+def test_a_sign_is_forgotten_once_the_picture_shows_something_else():
+  _, track, pipe = _drive(lit_sign(16.), seconds=.5)
+  assert track.sign_s is not None
+  _drive(red_lamp(7.), seconds=.1, pipe=pipe, start=50.5)
+  assert track.sign_s is None
+
+
+def test_a_picture_is_requested_for_a_recognised_sign():
+  _, track, pipe = _drive(lit_sign(16.), seconds=.3)
+  pipe.probe.detect = True    # a full picture was converted
+  history = observations.History()
+  row = history.observe(pipe.probe, frame_id=1, tracks=[track], geom=_geom("far"), selected=7, state=0, strict=True,
+                        exposure=50.2, skipped=0, dropped=0)
+  vote, = row["votes"]
+  assert (vote["cls"], vote["read_as"], vote["request"]) == (int(L.OFF), int(L.RED), "first")
+  assert history.wants_image(row, 50.2)
+
+
+def test_a_sign_is_remembered_while_it_leaves_the_view():
+  sign = lit_sign(16.)
+  _, track, pipe = _drive(sign, seconds=.5)
+  top = _geom("far").y0
+  gone = CX - 13., top - 8., CX + 40., top + 14.
+  states, track, _ = _drive(sign, seconds=1.4, box=gone, pipe=pipe, start=50.5)
+  assert set(states) == {int(S.none)}
+  # An unknown light at the edge of the view is still a red.
+  _, track, pipe = _drive(sign, seconds=1., box=gone)
+  assert {c for _, c, _ in track.votes} == {int(L.RED)}

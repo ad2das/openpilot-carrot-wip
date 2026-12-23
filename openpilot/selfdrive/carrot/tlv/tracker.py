@@ -345,6 +345,8 @@ class Track:
   inherit_pending_votes: int = 0
   # Times of the votes whose picture showed two equal red lamps (beacons.py).
   twin_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
+  # Last look that showed a speed-limit sign (lookalikes.py).
+  sign_s: float | None = None
 
   @property
   def cx(self) -> float:

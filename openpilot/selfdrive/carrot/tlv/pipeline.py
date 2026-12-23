@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from openpilot.selfdrive.carrot.tlv import beacons, crops, observations, refine, tracker
+from openpilot.selfdrive.carrot.tlv import beacons, crops, lookalikes, observations, refine, tracker
 
 # CONTRACT.md "High-speed approach" view scheduling thresholds (km/h).
 FAR_RATE_V_KPH = 50.0
@@ -61,6 +61,9 @@ RED_SUSTAIN_MAX_S = 10.0
 # it: another light's green could take its place at once.
 TWIN_MIN_V_MPS = 20.0 / 3.6
 TWIN_MAX_YAW_RPS = 0.05
+# Signs and amber lights (lookalikes.py) are told apart at the same speeds, also in turns.
+# A sign climbs out of the picture before it is passed; what it was is remembered this long.
+SIGN_MEMORY_S = 1.5
 
 # Flat-road tail-light gate (user decision: every road is assumed FLAT). On flat
 # ground anything whose whole box lies below the calibrated horizon is closer to
@@ -549,6 +552,9 @@ class FramePipeline:
       return False
     _softmax_rows_into(self._classifier_probs[:count], logits[:count])
     votes: list[tuple[int, int, float]] = []
+    # Never while the state is red: these checks keep a red from starting, they do not lift one.
+    look_for_lookalikes = (self.ego is not None and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
+                           and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, math.inf))
     filled = getattr(self.lamp_crops, "filled_indices", None)
     corrected = False
     for i in range(min(count, len(ordered))):
@@ -580,6 +586,12 @@ class FramePipeline:
           cls, prob = alt, float(prior[alt])
           corrected = True
           self.stopped_match_votes += 1
+      if look_for_lookalikes and cls in tracker.RED_FAMILY:
+        seen = self._lookalike(track, cls, boxes[track_idx], geom, now)
+        if seen is not None:
+          if self.probe is not None:
+            self.probe.lookalikes[track.track_id] = cls
+          cls = seen
       if self.probe is not None:
         stale = track.track_id in self._stale_box_ids
         source = "stale" if stale else "refine" if track.track_id in self.probe.refinements else "detect"
@@ -605,6 +617,18 @@ class FramePipeline:
       votes.append((track.track_id, cls, prob))
     self.tracker.record_votes(now, votes)
     return corrected
+
+  def _lookalike(self, track: tracker.Track, cls: int, box, geom: crops.ViewGeometry, now: float) -> int | None:
+    """What a red vote really shows: OFF for a speed-limit sign, YELLOW for an amber light, None for red."""
+    sign = lookalikes.sign_face(self.preprocess, box, geom)
+    if sign is not None:
+      track.sign_s = float(now) if sign else None
+    if sign or (sign is None and track.sign_s is not None and now - track.sign_s <= SIGN_MEMORY_S):
+      return int(tracker.LampClass.OFF)
+    # Red and yellow lit together, or red with an arrow, is a signal.
+    if cls == tracker.LampClass.RED and lookalikes.amber_lamp(self.preprocess, box, geom):
+      return int(tracker.LampClass.YELLOW)
+    return None
 
   def infer(self, view: str, geom: crops.ViewGeometry, *, image_width: int, path_x=(), path_y=(),
             left_intent: bool = False, now: float | None = None, detect: bool = True,

@@ -1,0 +1,162 @@
+"""Lights and signs that the lamp classifier reads as red, told apart by their picture.
+
+sign_face   a round speed-limit sign, dark or lit: a pale face with a thin red rim.
+            A red lamp that is bright enough to look white glows red far beyond its edge.
+amber_lamp  a flashing warning light or a yellow lane arrow: its glow holds half as
+            much green as red and almost no blue.
+
+Both read the current model view, the same picture that the recorder saves.
+
+Checked on 90,451 saved looks (10-13 to 12-23): 0 of 6,018 looks at 310 real reds
+matched sign_face. amber_lamp matched one there, which was a yellow lamp.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from openpilot.selfdrive.carrot.tlv.refine import cv2
+
+LAMP_AREA = .05         # least lit area of a lamp, as a share of the square of the short side of its box
+MIN_FACE_PX = 8
+FACE_H = (.8, 3.)       # face height in box heights; a lamp stays inside its housing
+MAX_OUTSIDE_RED = 35.   # red excess around the sign; the weakest of the bright real reds has 52
+MAX_H_PX = 60           # bounds the work; such a light is passed within a second
+FULL_H_PX = 30          # larger lights are looked at with every second pixel
+MAX_SURROUND = 110      # amber glows in the dark. By day a yellow housing has the same colour
+
+
+def _in_view(view, box, geom):
+  """The box as x, y, w, h in view pixels, None when it is cut off or has no usable size."""
+  if not all(math.isfinite(v) for v in box):
+    return None
+  x, y, x2, y2 = (round((v - o) / geom.scale) for v, o in zip(box, (geom.x0, geom.y0, geom.x0, geom.y0), strict=True))
+  if not 5 <= y2 - y <= MAX_H_PX or x2 - x < 4 or x < 0 or y < 0 or x2 > view.model_w or y2 > view.model_h:
+    return None
+  return x, y, x2 - x, y2 - y
+
+
+def _planes(view, top, bottom, left, right, step=1):
+  rgb = view.rgb_rows(top, bottom)[::step, left:right:step]
+  return [rgb[:, :, i].astype(np.int16) for i in range(3)]
+
+
+def _pale(r, g, b, peak):
+  high, low = np.maximum(np.maximum(r, g), b), np.minimum(np.minimum(r, g), b)
+  return (high >= .45 * peak) & (low >= .62 * high)
+
+
+def amber_lamp(view, box, geom) -> bool:
+  spot = _in_view(view, box, geom)
+  if spot is None:
+    return False
+  x, y, w, h = spot
+  r, g, b = _planes(view, y, y + h, x, x + w)
+  peak = int(r.max())
+  if peak < 180:
+    return False
+  # A green or a red lamp in the same housing: this is a signal.
+  green_lamp, red_lamp = (g > r + 20) & (g > 90), (r >= .45 * peak) & (g < .38 * r) & (b < .6 * r)
+  if max(np.count_nonzero(green_lamp), np.count_nonzero(red_lamp)) >= LAMP_AREA * min(w, h) ** 2:
+    return False
+  # The glow only. The middle of any bright lamp is white.
+  glow = (r >= .45 * peak) & (r <= .9 * peak) & (r - b >= .25 * r)
+  if np.count_nonzero(glow) < 4:
+    return False
+  red = r[glow].astype(np.float32)
+  green, blue = g[glow] / red, b[glow] / red
+  if np.median(green) < .5 or np.percentile(green, 25) < .45 or np.median(blue) > .15:
+    return False
+  return _surround(view, x, y, w, h) <= MAX_SURROUND
+
+
+def _surround(view, x, y, w, h) -> float:
+  """Median brightness between half and one and a half box heights around the box."""
+  top, left, near, far = max(0, y - 3 * h // 2), max(0, x - 3 * h // 2), h // 2, 3 * h // 2
+  high = view.rgb_rows(top, min(view.model_h, y + h + far))[:, left:x + w + far].max(axis=2)
+  ring = np.ones(high.shape, bool)
+  ring[max(0, y - near - top):y + h + near - top, max(0, x - near - left):x + w + near - left] = False
+  return float(np.median(high[ring])) if ring.any() else 255.
+
+
+def sign_face(view, box, geom) -> bool | None:
+  """None when the picture is cut off too close above the box: a sign leaves the view there."""
+  if cv2 is None:    # optional, as in refine.py
+    return False
+  spot = _in_view(view, box, geom)
+  if spot is None:
+    return None if box[1] - geom.y0 < box[3] - box[1] else False
+  x, y, w, h = spot
+  no = None if y < h else False
+  # Most red lamps end here, for the price of the box alone.
+  inside = _planes(view, y, y + h, x, x + w)
+  peak = max(int(plane.max()) for plane in inside)
+  if peak < 60 or np.count_nonzero(_pale(*inside, peak)) < .1 * h * h:
+    return False
+  step = 1 if h <= FULL_H_PX else 2
+  top, left = max(0, y - 2 * h), max(0, x - 2 * h)
+  planes = _planes(view, top, min(view.model_h, y + 3 * h), left, x + w + 2 * h, step)
+  return _is_sign(*planes, peak, (x - left) // step, (y - top) // step, w // step, h // step) or no
+
+
+def _spread(mask):
+  out = mask.copy()
+  out[1:] |= mask[:-1]
+  out[:-1] |= mask[1:]
+  out[:, 1:] |= mask[:, :-1]
+  out[:, :-1] |= mask[:, 1:]
+  return out
+
+
+def _face(pale, x, y, w, h):
+  """Rows and columns of the connected pale patch that starts inside the box, None when it is too large."""
+  ys, xs = np.nonzero(pale[y:y + h, x:x + w])
+  if len(xs) == 0:
+    return None
+  i = int(((ys - np.median(ys)) ** 2 + (xs - np.median(xs)) ** 2).argmin())
+  filled = _spread(pale).astype(np.uint8)    # closes the strokes of the digits
+  size = cv2.floodFill(filled, None, (int(x + xs[i]), int(y + ys[i])), 2, flags=4)[0]
+  if size > (FACE_H[1] * h + 2) ** 2:
+    return None
+  return np.nonzero((filled == 2) & pale)
+
+
+def _is_sign(r, g, b, peak, x, y, w, h) -> bool:
+  found = _face(_pale(r, g, b, peak), x, y, w, h)
+  if found is None or len(found[0]) == 0:
+    return False
+  ys, xs = found
+  top, bottom, left, right = int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
+  tall, wide = bottom - top + 1, right - left + 1
+  if (tall < MIN_FACE_PX or not .75 * wide <= tall <= 1.33 * wide or not FACE_H[0] * h <= tall <= FACE_H[1] * h
+      or len(ys) < .45 * tall * wide):
+    return False
+  cy, cx, radius = (top + bottom) / 2, (left + right) / 2, (tall + wide) / 4
+  # Only the ring around the face is needed from here on.
+  reach = math.ceil(2.1 * radius + 2.5) + 1
+  y0, x0 = max(0, math.floor(cy) - reach), max(0, math.floor(cx) - reach)
+  part = slice(y0, math.ceil(cy) + reach + 1), slice(x0, math.ceil(cx) + reach + 1)
+  excess = r[part] - np.maximum(g[part], b[part])
+  yy, xx = np.ogrid[:excess.shape[0], :excess.shape[1]]
+  dy, dx = yy + y0 - cy, xx + x0 - cx
+  dist = np.hypot(dy, dx)
+  rim = (dist > .9 * radius) & (dist <= 1.3 * radius + 1.5)
+  outside = (dist > 1.55 * radius + 1.5) & (dist <= 2.1 * radius + 2.5)
+  # A red lamp in the same box: this is a signal beside a sign. The glow of the rim is as strong all around.
+  halo = np.median(excess[(dist > 1.3 * radius + 1.5) & (dist <= 1.55 * radius + 1.5)])
+  yy, xx = np.ogrid[y:y + h, x:x + w]
+  beside = np.hypot(yy - cy, xx - cx) > 1.3 * radius + 1.5
+  redness = r[y:y + h, x:x + w] - np.maximum(g[y:y + h, x:x + w], b[y:y + h, x:x + w])
+  lamp = beside & (redness >= max(.25 * peak, 2. * halo))
+  if np.count_nonzero(lamp) >= LAMP_AREA * min(w, h) ** 2:
+    return False
+  for side in (dy < -abs(dx), dy > abs(dx), dx < -abs(dy), dx > abs(dy)):
+    ring, beyond = excess[rim & side], excess[outside & side]
+    if len(ring) < 3 or len(beyond) < 4:
+      return False
+    # The strongest part of the rim: it can be one or two pixels wide.
+    strong, around = np.percentile(ring, 80), np.median(beyond)
+    if strong < max(12., .1 * peak) or around > min(MAX_OUTSIDE_RED, .5 * strong):
+      return False
+  return True
