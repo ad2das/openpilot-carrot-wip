@@ -22,6 +22,7 @@ from openpilot.selfdrive.carrot.radar_motion.predictor import (
   RadarMotionPredictor,
   _scoped_motion_points,
   _visible_scoped_motion_points,
+  model_path_y,
   project_to_model_path,
 )
 from openpilot.selfdrive.carrot.radar_motion.primary import (
@@ -93,6 +94,14 @@ SCC_CORNER_MATCH_MAX_YREL_DELTA_M = 1.25
 SCC_PRIMARY_DUPLICATE_MAX_DREL_DELTA_M = 5.0
 RADAR_VISION_FALLBACK_MAX_ABS_DPATH_M = 1.0
 RADAR_VISION_FALLBACK_MIN_PROBABILITY = 0.40
+# In a curve the camera puts the car ahead of us towards the inside of the path:
+# up to 1.1-1.4 m (95 %) for radar-proven leads where the path has moved 3-9 m
+# sideways, almost never beyond 1 m to the outside. On a straight road nothing changes.
+VISION_CURVE_MIN_V_EGO_MPS = 30.0 / 3.6
+VISION_CURVE_MIN_DREL_M = 10.0  # 15 m dropped real cars just before the radar took them over
+VISION_CURVE_MIN_PATH_Y_M = 1.0
+VISION_CURVE_FULL_PATH_Y_M = 3.0
+VISION_CURVE_MAX_ABS_DPATH_M = 2.0
 RADAR_MATCH_MAX_FARTHER_THAN_VISION_M = 8.0
 MOVING_FRONT_RANGE_XSTD_SIGMA = 1.5
 MOVING_FRONT_RANGE_MAX_DISTANCE_FRACTION = 0.15
@@ -444,6 +453,31 @@ def _central_vision_fallback_allowed(
       project_to_model_path(path, vision.d_rel, vision.y_rel).d_path
     ) <= RADAR_VISION_FALLBACK_MAX_ABS_DPATH_M
   )
+
+
+def _curve_vision_lead_allowed(
+  vision: Any,
+  path: tuple[tuple[float, float], ...],
+  v_ego: float,
+) -> bool:
+  """Accept a car that the camera puts on the inside of a curve."""
+  if (
+    vision is None
+    or vision.probability < RADAR_VISION_FALLBACK_MIN_PROBABILITY
+    or v_ego < VISION_CURVE_MIN_V_EGO_MPS
+    or not VISION_CURVE_MIN_DREL_M <= vision.d_rel <= path[-1][0]
+  ):
+    return False
+  projection = project_to_model_path(path, vision.d_rel, vision.y_rel)
+  # The path can end up left of us and yet bend to the right there (S-curve).
+  bend_y = model_path_y(path, vision.d_rel) - 2.0 * model_path_y(path, 0.5 * vision.d_rel)
+  if projection.d_path * projection.center_y <= 0.0 or projection.d_path * bend_y <= 0.0:
+    return False
+  ratio = (abs(projection.center_y) - VISION_CURVE_MIN_PATH_Y_M) / (VISION_CURVE_FULL_PATH_Y_M - VISION_CURVE_MIN_PATH_Y_M)
+  limit = RADAR_VISION_FALLBACK_MAX_ABS_DPATH_M + min(1.0, max(0.0, ratio)) * (
+    VISION_CURVE_MAX_ABS_DPATH_M - RADAR_VISION_FALLBACK_MAX_ABS_DPATH_M
+  )
+  return abs(projection.d_path) <= limit
 
 
 def _radar_match_is_dangerously_farther_than_vision(
@@ -1103,6 +1137,11 @@ class DPathRadarController:
     if vision is not None and (
       vision_only_lead_allowed(self.enable_radar_tracks)
       or _central_vision_fallback_allowed(vision, path)
+      or (
+        # While changing lanes the path itself swings across the road.
+        not _lane_change_active(model)
+        and _curve_vision_lead_allowed(vision, path, v_ego)
+      )
     ):
       vision_candidate = lead_from_vision(
         vision, path, v_ego, model_v_ego=_model_ego_speed(model, v_ego),
