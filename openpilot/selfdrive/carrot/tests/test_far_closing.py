@@ -124,8 +124,8 @@ def test_reused_track_id_starts_over():
   assert first(run(0.5, tracker=FarClosingTracker())) is None
 
 
-def radar_state(need, status=True):
-  return SimpleNamespace(leadFarClosing=SimpleNamespace(status=status, radar=True, score=need))
+def radar_state(need, status=True, d_rel=120.0):
+  return SimpleNamespace(leadFarClosing=SimpleNamespace(status=status, radar=True, score=need, dRel=d_rel))
 
 
 def test_requested_accel_is_capped():
@@ -155,7 +155,7 @@ def test_decel_ramps_in_and_out_and_never_weakens_braking():
   assert decel.update(0.4, -0.8, -1.0, False, DT) == 0.4 and decel.cap is None
 
 
-def planner_step(a_target=0.2, need=1.0, carrot=None, reset=False, frames=1, valid=True, **car_state):
+def planner_step(a_target=0.2, need=1.0, d_rel=120.0, mode="acc", carrot=None, reset=False, frames=1, valid=True, **car_state):
   # The real method, without the device-only planner imports.
   path = Path(__file__).parents[2] / "controls/lib/longitudinal_planner.py"
   cls = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(n, ast.ClassDef) and n.name == "LongitudinalPlanner")
@@ -168,8 +168,8 @@ def planner_step(a_target=0.2, need=1.0, carrot=None, reset=False, frames=1, val
     def all_checks(self, service_list):
       return valid
 
-  sm = SM(carState=SimpleNamespace(**(cs | car_state)), radarState=radar_state(need))
-  p = SimpleNamespace(mpc=SimpleNamespace(mode="acc"), far_closing_decel=FarClosingDecel(), dt=DT, _far_closing_previous=a_target)
+  sm = SM(carState=SimpleNamespace(**(cs | car_state)), radarState=radar_state(need, d_rel=d_rel))
+  p = SimpleNamespace(mpc=SimpleNamespace(mode=mode), far_closing_decel=FarClosingDecel(), dt=DT, _far_closing_previous=a_target)
   for _ in range(frames):
     p.output_a_target, p.output_j_target_now, p.v_desired_filter = a_target, 0.5, SimpleNamespace(x=V_EGO)
     p.output_should_stop, p.a_desired, p.coasting_target = False, a_target, 110.0
@@ -196,6 +196,15 @@ def test_planner_output_unchanged(kw):
   p = planner_step(frames=30, **kw)
   assert p.output_a_target == p.a_desired == 0.2
   assert p.v_desired_filter.x == V_EGO and p.output_j_target_now == 0.5 and p.coasting_target == 110.0
+
+
+@pytest.mark.parametrize("kw", [{"leftBlinker": True}, {"rightBlinker": True}, {"carrot": SimpleNamespace(lane_change_active=True)}])
+def test_unconfirmed_car_within_lead_range_limits_also_while_passing(kw):
+  assert planner_step(d_rel=99.0, frames=60, **kw).output_a_target == -FAR_CLOSING_MAX_DECEL
+
+
+def test_limit_also_works_in_blended_mode():
+  assert planner_step(mode="blended", frames=60).output_a_target == -FAR_CLOSING_MAX_DECEL
 
 
 def test_stronger_plan_is_unchanged_but_not_coasted_away():

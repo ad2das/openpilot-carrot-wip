@@ -216,6 +216,31 @@ RADAR_ONLY_MOVING_FAR_DPATH_M = 0.75
 RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M = 1.5
 RADAR_ONLY_MOVING_RECEDING_MAX_DREL_M = 45.0
 RADAR_ONLY_MOVING_RECEDING_VREL_MPS = 0.5
+# On a fast road the lateral position of a far return swings by more than a
+# metre, so a truck in the next lane passes the gates above for a moment. Most
+# slower cars first selected this way drove in the next lane and caused braking
+# of up to -4 m/s^2. Until the camera or a longer stay on the path confirms it,
+# such a car is only provisional: reported for mild braking, but not a lead.
+RADAR_ONLY_PROVISIONAL_MIN_VEGO_MPS = 60.0 / 3.6
+RADAR_ONLY_PROVISIONAL_MIN_DREL_M = 40.0
+# With less time than this to the car there is none left to wait. A car that only
+# the radar sees then needs at most 2.7 m/s^2 if it keeps its speed. Two of the
+# next-lane trucks came nearer than this in 5000 km.
+RADAR_ONLY_PROVISIONAL_MIN_TTC_S = 4.5
+RADAR_ONLY_PROVISIONAL_S = 2.0
+# A car in our own lane also swings off the path for a moment: count its time on
+# the path within this window instead of asking for one unbroken stay.
+RADAR_ONLY_PROVISIONAL_WINDOW_S = 4.0
+RADAR_ONLY_PROVISIONAL_MIN_VISION_PROB = 0.20
+RADAR_ONLY_PROVISIONAL_VISION_MIN_RANGE_ERROR_M = 10.0
+RADAR_ONLY_PROVISIONAL_VISION_RANGE_FRACTION = 0.15
+RADAR_ONLY_PROVISIONAL_VISION_MAX_VLEAD_DELTA_MPS = 6.0
+# The car's own SCC has followed the same car for this long.
+RADAR_ONLY_PROVISIONAL_SCC_CONFIRMATION_S = 0.5
+# The same car stays a lead when the camera or the radar loses it for a moment.
+RADAR_ONLY_LEAD_MEMORY_S = 2.0
+RADAR_ONLY_LEAD_MEMORY_MAX_DREL_ERROR_M = 6.0
+RADAR_ONLY_LEAD_MEMORY_MAX_VLEAD_DELTA_MPS = 3.0
 FRONT_KINEMATIC_MATCH_MAX_DREL_DELTA_M = 5.0
 FRONT_KINEMATIC_MATCH_MAX_YREL_DELTA_M = 0.75
 FRONT_KINEMATIC_MATCH_MAX_VLEAD_DELTA_MPS = 2.0
@@ -914,6 +939,12 @@ class VisionRadarMatcher:
       RadarPointSnapshot | None
     ) = None
     self._rejected_radar_only_moving_last_time_s: float | None = None
+    # Radar-only car waiting for confirmation, see RADAR_ONLY_PROVISIONAL_S.
+    self.provisional_match: VisionRadarMatch | None = None
+    self._radar_only_path_stays: deque[tuple[float, float]] = deque()
+    self._radar_only_path_last: tuple[float, RadarPointSnapshot] | None = None
+    self._last_lead: tuple[float, VisionRadarMatch] | None = None
+    self._scc_target: tuple[float, float, RadarPointSnapshot] | None = None
 
   def reset(self) -> None:
     self._closing_range_history.clear()
@@ -923,6 +954,11 @@ class VisionRadarMatcher:
     self._reset_radar_only_moving()
     self._reset_far_vision_radar()
     self._reset_rejected_radar_only_moving()
+    self.provisional_match = None
+    self._radar_only_path_stays.clear()
+    self._radar_only_path_last = None
+    self._last_lead = None
+    self._scc_target = None
     self._vision_fallback = None
     self._vision_fallback_hold_frames = 0
     self._stationary_front_evidence.clear()
@@ -3931,6 +3967,129 @@ class VisionRadarMatcher:
     self._stationary_front_departure_since_s = None
     self._reset_stationary_closer_challenger()
 
+  def _update_scc_target(
+    self,
+    points: Iterable[RadarPointSnapshot],
+    time_s: float,
+  ) -> None:
+    """Remember since when the OEM cruise control follows its present target."""
+    point = next((p for p in points if p.source == "scc" and p.measured), None)
+    if point is None:
+      self._scc_target = None
+      return
+    since_s = time_s
+    if self._scc_target is not None:
+      first_s, last_s, last = self._scc_target
+      dt = time_s - last_s
+      if (
+        0.0 <= dt <= VISION_CORROBORATED_MAX_OBSERVATION_GAP_S
+        and abs(last.d_rel + last.v_rel * dt - point.d_rel) <= STATIONARY_LONGITUDINAL_CONTINUITY_M
+        and abs(last.v_lead - point.v_lead) <= FRONT_KINEMATIC_MATCH_MAX_VLEAD_DELTA_MPS
+      ):
+        since_s = first_s
+    self._scc_target = (since_s, time_s, point)
+
+  @staticmethod
+  def _same_recent_car(
+    previous: tuple[float, RadarPointSnapshot] | None,
+    point: RadarPointSnapshot,
+    time_s: float,
+  ) -> bool:
+    """Whether the point is the car seen a moment ago; the radar may have renumbered it."""
+    if previous is None:
+      return False
+    previous_s, last = previous
+    dt = time_s - previous_s
+    return (
+      0.0 <= dt <= RADAR_ONLY_LEAD_MEMORY_S
+      and abs(last.d_rel + last.v_rel * dt - point.d_rel) <= RADAR_ONLY_LEAD_MEMORY_MAX_DREL_ERROR_M
+      and abs(last.v_lead - point.v_lead) <= RADAR_ONLY_LEAD_MEMORY_MAX_VLEAD_DELTA_MPS
+    )
+
+  def _radar_only_path_time(self, point: RadarPointSnapshot, time_s: float) -> float:
+    """How long the car was on the path within the last seconds."""
+    since_s = self._radar_only_moving_pending_since_s
+    if since_s is None:
+      return 0.0
+    stays = self._radar_only_path_stays
+    if not self._same_recent_car(self._radar_only_path_last, point, time_s):
+      stays.clear()
+    self._radar_only_path_last = (time_s, point)
+    if stays and stays[-1][0] == since_s:
+      stays.pop()
+    stays.append((since_s, time_s))
+    window_start_s = time_s - RADAR_ONLY_PROVISIONAL_WINDOW_S
+    while stays[0][1] <= window_start_s and len(stays) > 1:
+      stays.popleft()
+    return sum(end_s - max(start_s, window_start_s) for start_s, end_s in stays)
+
+  def _radar_only_moving_provisional(
+    self,
+    match: VisionRadarMatch,
+    vision: VisionLead | None,
+    time_s: float,
+    v_ego: float | None,
+    witnesses: Iterable[RadarPointSnapshot],
+    followed_car: tuple[float, RadarPointSnapshot] | None,
+  ) -> bool:
+    """Whether nothing but a short radar track supports this far car."""
+    point = match.point
+    if (
+      point.source != "frontRadar"
+      or v_ego is None
+      or v_ego <= RADAR_ONLY_PROVISIONAL_MIN_VEGO_MPS
+      or point.d_rel <= max(RADAR_ONLY_PROVISIONAL_MIN_DREL_M, -RADAR_ONLY_PROVISIONAL_MIN_TTC_S * point.v_rel)
+      # Already followed on the path from beyond lead range.
+      or self._same_recent_car(followed_car, point, time_s)
+    ):
+      return False
+    path_time_s = self._radar_only_path_time(point, time_s)
+    if self._last_lead is not None:
+      last_s, last = self._last_lead
+      if self._same_recent_car((last_s, last.point), point, time_s) or (
+        # A nearer car that takes over from a lead without camera support.
+        0.0 <= time_s - last_s <= VISION_CORROBORATED_MAX_OBSERVATION_GAP_S
+        and last.probability <= 0.0
+        and point.d_rel < last.point.d_rel
+      ):
+        return False
+    for witness in witnesses:
+      if (
+        not witness.measured
+        or abs(witness.d_rel - point.d_rel) > FRONT_KINEMATIC_MATCH_MAX_DREL_DELTA_M
+        or abs(witness.v_lead - point.v_lead) > FRONT_KINEMATIC_MATCH_MAX_VLEAD_DELTA_MPS
+      ):
+        continue
+      if witness.source == "scc":
+        if self._scc_target is not None and time_s - self._scc_target[0] >= RADAR_ONLY_PROVISIONAL_SCC_CONFIRMATION_S:
+          return False
+      elif (
+        witness.source.startswith("corner")
+        and abs(witness.y_rel - point.y_rel) <= FRONT_KINEMATIC_MATCH_MAX_YREL_DELTA_M
+      ):
+        return False
+    if (
+      vision is not None
+      and vision.probability >= RADAR_ONLY_PROVISIONAL_MIN_VISION_PROB
+      and abs(vision.d_rel - point.d_rel) <= max(
+        RADAR_ONLY_PROVISIONAL_VISION_MIN_RANGE_ERROR_M,
+        RADAR_ONLY_PROVISIONAL_VISION_RANGE_FRACTION * point.d_rel,
+      )
+      and abs(vision.velocity - point.v_lead)
+      <= RADAR_ONLY_PROVISIONAL_VISION_MAX_VLEAD_DELTA_MPS
+    ):
+      return False
+    return path_time_s < RADAR_ONLY_PROVISIONAL_S
+
+  def _remember_lead(
+    self,
+    match: VisionRadarMatch | None,
+    time_s: float | None,
+  ) -> VisionRadarMatch | None:
+    if match is not None and time_s is not None:
+      self._last_lead = (time_s, match)
+    return match
+
   def match(
     self,
     model: Any,
@@ -3943,11 +4102,17 @@ class VisionRadarMatcher:
     prefer_primary_stationary: bool = False,
     yaw_rate_rad_s: float = 0.0,
     allowed_output_sources: frozenset[str] | None = None,
+    witnesses: Iterable[RadarPointSnapshot] = (),
+    followed_car: tuple[float, RadarPointSnapshot] | None = None,
   ) -> VisionRadarMatch | None:
     vision = vision_lead_from_model(model)
     self._update_vision_fallback(vision)
     point_values = tuple(points)
     self._match_time_s = time_s
+    self.provisional_match = None
+    witnesses = tuple(witnesses)
+    if time_s is not None:
+      self._update_scc_target(witnesses, time_s)
     v_ego = next((p.v_lead - p.v_rel for p in point_values if p.measured), None)
     if vision is None or self._vision_jumped(vision, time_s, v_ego):
       self._vision_continuous_frames = 0
@@ -4120,6 +4285,15 @@ class VisionRadarMatcher:
       path,
       time_s,
     )
+    if (
+      radar_moving is not None
+      and time_s is not None
+      and self._radar_only_moving_provisional(
+        radar_moving, vision, time_s, v_ego, witnesses, followed_car,
+      )
+    ):
+      self.provisional_match = radar_moving
+      radar_moving = None
     if regular is not None:
       # Mirror conventional radard's closer-second-track preference. Once a
       # central moving point has its own physical continuity, do not let a
@@ -4133,8 +4307,8 @@ class VisionRadarMatcher:
       ):
         self.last_identity = self._identity(radar_moving.point)
         self.low_probability_hold_frames = 0
-        return radar_moving
-      return regular
+        return self._remember_lead(radar_moving, time_s)
+      return self._remember_lead(regular, time_s)
     corroborated = self._match_vision_corroborated_radar(
       vision, output_values, path, time_s,
     )
@@ -4147,8 +4321,8 @@ class VisionRadarMatcher:
         or radar_moving.point.d_rel < corroborated.point.d_rel
       )
     ):
-      return radar_moving
-    return corroborated
+      return self._remember_lead(radar_moving, time_s)
+    return self._remember_lead(corroborated, time_s)
 
 
 def lead_from_radar_point(
@@ -4215,6 +4389,7 @@ def match_dpath_primary_lead(
   enable_radar_tracks: int,
   stationary_points: Iterable[RadarPointSnapshot] | None = None,
   yaw_rate_rad_s: float = 0.0,
+  followed_car: tuple[float, RadarPointSnapshot] | None = None,
 ) -> VisionRadarMatch | None:
   """Apply dPath vision-present and no-vision primary fallback orders."""
   point_values = tuple(points)
@@ -4253,6 +4428,8 @@ def match_dpath_primary_lead(
     prefer_primary_stationary=True,
     yaw_rate_rad_s=yaw_rate_rad_s,
     allowed_output_sources=allowed_output_sources,
+    witnesses=point_values,
+    followed_car=followed_car,
   )
 
 

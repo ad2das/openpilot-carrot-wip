@@ -7,12 +7,17 @@ from typing import Any
 FAR_CLOSING_MAX_DECEL = 1.0    # m/s^2, never more than comfortable braking for an unconfirmed car
 FAR_CLOSING_NEED_GAIN = 1.3
 FAR_CLOSING_JERK = 1.0         # m/s^3, both directions
+# A driver about to pass does not want to slow down for a distant car. Within lead
+# range the limit stands in for a lead that is not confirmed yet, so it stays.
+FAR_CLOSING_PASSING_MAX_DREL = 100.0
 
 
-def get_far_closing_accel(radar_state: Any) -> float | None:
+def get_far_closing_accel(radar_state: Any, passing: bool = False) -> float | None:
   """Requested (negative) acceleration, or None without a far closing car."""
   lead = getattr(radar_state, "leadFarClosing", None)
   if lead is None or not bool(getattr(lead, "status", False)) or not bool(getattr(lead, "radar", False)):
+    return None
+  if passing and not float(getattr(lead, "dRel", math.inf)) <= FAR_CLOSING_PASSING_MAX_DREL:
     return None
   need = float(getattr(lead, "score", 0.0))
   if not math.isfinite(need) or need <= 0.0:

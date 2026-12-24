@@ -16,7 +16,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from openpilot.selfdrive.carrot.radar_motion.predictor import project_to_model_path
-from openpilot.selfdrive.carrot.radar_motion.primary import RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M, RadarPointSnapshot
+from openpilot.selfdrive.carrot.radar_motion.primary import (
+  RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M, RadarPointSnapshot, VisionRadarMatch,
+)
 
 
 FAR_CLOSING_MIN_VEGO_MPS = 60.0 / 3.6
@@ -78,12 +80,30 @@ def _covered_by_lead(point: RadarPointSnapshot, leads: Iterable[dict | None]) ->
   )
 
 
+def nearer_provisional_car(
+  car: FarClosingCar | None,
+  provisional: VisionRadarMatch | None,
+  v_ego: float,
+  leads: Iterable[dict | None],
+) -> FarClosingCar | None:
+  """Report a radar-only car within lead range until it is confirmed as a lead."""
+  if provisional is None or _covered_by_lead(provisional.point, leads):
+    return car
+  need = needed_decel(v_ego, provisional.point.v_lead, provisional.point.d_rel)
+  if need <= 0.0 or (car is not None and car.need >= need):
+    return car
+  return FarClosingCar(provisional.point, provisional.d_path, need)
+
+
 class FarClosingTracker:
   def __init__(self) -> None:
     self._tracks: dict[int, _Track] = {}
+    # The car reported last, for the lead selector that takes over from here.
+    self.followed_car: tuple[float, RadarPointSnapshot] | None = None
 
   def reset(self) -> None:
     self._tracks.clear()
+    self.followed_car = None
 
   def update(
     self,
@@ -160,4 +180,6 @@ class FarClosingTracker:
 
     for track_id in [k for k, track in self._tracks.items() if time_s - track.time_s > FAR_CLOSING_MAX_TRACK_GAP_S]:
       del self._tracks[track_id]
+    if best is not None:
+      self.followed_car = (time_s, best.point)
     return best

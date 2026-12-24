@@ -425,14 +425,10 @@ class LongitudinalPlanner:
 
   def apply_far_closing_decel(self, sm, carrot, reset_state):
     cs = sm['carState']
-    enabled = (self.mpc.mode == 'acc' and not reset_state and not self.output_should_stop
-               and not cs.gasPressed and not cs.brakePressed)
-    # A driver about to pass the car does not want to slow down for it. A stale report ramps out.
-    requested = (
-      get_far_closing_accel(sm['radarState'])
-      if not (cs.leftBlinker or cs.rightBlinker or carrot.lane_change_active)
-      and sm.all_checks(service_list=['radarState']) else None
-    )
+    enabled = not (reset_state or self.output_should_stop or cs.gasPressed or cs.brakePressed)
+    # A stale report ramps out.
+    passing = bool(cs.leftBlinker or cs.rightBlinker or carrot.lane_change_active)
+    requested = get_far_closing_accel(sm['radarState'], passing) if sm.all_checks(service_list=['radarState']) else None
     uncapped = self.output_a_target
     previous = self._far_closing_previous
     self.output_a_target = self.far_closing_decel.update(uncapped, previous, requested, enabled, self.dt)

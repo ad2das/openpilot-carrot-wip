@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from openpilot.selfdrive.carrot.radar_motion.far_closing import FarClosingTracker
+from openpilot.selfdrive.carrot.radar_motion.far_closing import FarClosingTracker, nearer_provisional_car
 from openpilot.selfdrive.carrot.radar_motion.lead_dynamics import LEAD_ACCEL_TAU_S, LeadAccelTau
 from openpilot.selfdrive.carrot.radar_motion.lead_selection import (
   DPathLeadCandidate,
@@ -1048,6 +1048,7 @@ class DPathRadarController:
       time_s=time_s,
       enable_radar_tracks=self.enable_radar_tracks,
       yaw_rate_rad_s=yaw_rate_rad_s,
+      followed_car=self.far_closing_tracker.followed_car,
     )
     vision = self.primary_matcher.vision_fallback
     if self.enable_radar_tracks in (-1, 0):
@@ -1515,6 +1516,10 @@ class DPathRadarController:
       time_s, v_ego, points if self.enable_radar_tracks > 0 else (), path,
       leads=(lead_one, lead_two), lane_change_active=_lane_change_active(model),
     )
+    if self.enable_radar_tracks > 0:
+      far_closing = nearer_provisional_car(
+        far_closing, self.primary_matcher.provisional_match, v_ego, (lead_one, lead_two),
+      )
     return DPathRadarOutput(
       lead_one=lead_one,
       lead_two=lead_two,
