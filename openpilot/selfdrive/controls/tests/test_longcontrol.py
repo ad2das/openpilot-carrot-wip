@@ -144,7 +144,7 @@ def test_l7_b1_floor_prev_reseeds_after_an_override(monkeypatch):
                          speeds=np.full(PLAN_T.shape, v), longitudinalPlanSource="cruise",
                          cruiseTarget=0.0, cruiseCoastingTarget=0.0, cruiseCoastingPercent=0)
   radar = SimpleNamespace(leadOne=SimpleNamespace(status=False, dRel=80.0, aLeadK=0.0, vLead=0.0),
-                          leadTwo=SimpleNamespace(status=False), leadCutInRisk=SimpleNamespace(status=False))
+                          leadTwo=SimpleNamespace(status=False), leadCutInRisk=SimpleNamespace(status=False), leadFarClosing=SimpleNamespace(status=False))
 
   orig = lcmod.butter_floor
   lcmod.butter_floor = lambda *a, **k: -0.25

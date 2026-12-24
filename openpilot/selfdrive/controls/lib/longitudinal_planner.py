@@ -15,6 +15,7 @@ from openpilot.selfdrive.controls.lib.cutin_predecel import (
   apply_cutin_predecel_accel_limit,
   get_cutin_predecel_accel_limit,
 )
+from openpilot.selfdrive.controls.lib.far_closing_decel import FarClosingDecel, get_far_closing_accel
 from openpilot.selfdrive.controls.lib.longitudinal_preview import (
   apply_preview_target,
   clip_preview_offset,
@@ -90,6 +91,8 @@ class LongitudinalPlanner:
     self.coasting_target = 0.0
     self.longitudinal_actuator_delay = self.params.get_float("LongActuatorDelay") * 0.01
     self.v_ego_stopping = get_stopping_speed(self.params)
+    self.far_closing_decel = FarClosingDecel()
+    self._far_closing_previous = init_a
 
   def update_lead_tracks(self, radar_state):
     for index, lead in enumerate((radar_state.leadOne, radar_state.leadTwo)):
@@ -379,6 +382,7 @@ class LongitudinalPlanner:
     self.update_coasting(sm, carrot, v_cruise_kph, v_cruise, reset_state,
                          force_slow_decel, coasting_turn_blocked, cutin_predecel_limit)
     self.apply_signal_stop_prepare(sm, carrot, reset_state)
+    self.apply_far_closing_decel(sm, carrot, reset_state)
     self.apply_signal_start_guard(carrot)
 
   def apply_signal_stop_prepare(self, sm, carrot, reset_state, now=None):
@@ -418,6 +422,30 @@ class LongitudinalPlanner:
       if self.output_a_target < uncapped:
         self.output_j_target_now = min(self.output_j_target_now, (self.output_a_target-previous)/elapsed)
       # No shouldStop or go request: the existing model owns stopping/handover.
+
+  def apply_far_closing_decel(self, sm, carrot, reset_state):
+    cs = sm['carState']
+    enabled = (self.mpc.mode == 'acc' and not reset_state and not self.output_should_stop
+               and not cs.gasPressed and not cs.brakePressed)
+    # A driver about to pass the car does not want to slow down for it. A stale report ramps out.
+    requested = (
+      get_far_closing_accel(sm['radarState'])
+      if not (cs.leftBlinker or cs.rightBlinker or carrot.lane_change_active)
+      and sm.all_checks(service_list=['radarState']) else None
+    )
+    uncapped = self.output_a_target
+    previous = self._far_closing_previous
+    self.output_a_target = self.far_closing_decel.update(uncapped, previous, requested, enabled, self.dt)
+    self._far_closing_previous = self.output_a_target
+    if self.far_closing_decel.cap is not None:
+      self.coasting_target = 0.0
+    if self.output_a_target < uncapped:
+      # The next plan continues from here. The desired speed follows the limited acceleration too,
+      # so the speed error seen by longcontrol has no step when the limit starts or ends.
+      a_planned = self.a_desired
+      self.a_desired = min(a_planned, self.output_a_target)
+      self.v_desired_filter.x = max(0.0, self.v_desired_filter.x - self.dt * (a_planned - self.a_desired) / 2.0)
+      self.output_j_target_now = min(self.output_j_target_now, (self.output_a_target - previous) / self.dt)
 
   def apply_signal_start_guard(self, carrot):
     if getattr(getattr(carrot, 'start_decision', None), 'hold', False):

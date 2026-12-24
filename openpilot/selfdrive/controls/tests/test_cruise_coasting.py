@@ -64,7 +64,7 @@ def inputs():
   plan = SimpleNamespace(aTarget=-.2, vTargetNow=100 / 3.6, jTargetNow=0., shouldStop=False,
                          longitudinalPlanSource='cruise', fcw=False, cruiseTarget=100.,
                          cruiseCoastingTarget=100 / 3.6, cruiseCoastingPercent=5)
-  radar = SimpleNamespace(**{key: SimpleNamespace(status=False) for key in ('leadOne', 'leadTwo', 'leadCutInRisk')})
+  radar = SimpleNamespace(**{key: SimpleNamespace(status=False) for key in ('leadOne', 'leadTwo', 'leadCutInRisk', 'leadFarClosing')})
   return cs, plan, radar
 
 
@@ -183,7 +183,7 @@ def test_no_integral_windup_and_no_extra_positive_acceleration(control):
   assert c.coasting.correction == 0
 
 
-@pytest.mark.parametrize('veto', ['leadOne', 'leadTwo', 'leadCutInRisk', 'source', 'fcw', 'gas', 'brake',
+@pytest.mark.parametrize('veto', ['leadOne', 'leadTwo', 'leadCutInRisk', 'leadFarClosing', 'source', 'fcw', 'gas', 'brake',
                                   'carrot', 'stale', 'target_change', 'disabled', 'negative_limit'])
 def test_new_veto_restores_braking_without_coasting_delay(control, veto):
   c = control()

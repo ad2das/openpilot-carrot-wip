@@ -161,7 +161,7 @@ def tick_inputs(plant, x_lead, v_lead=0.0, lead_status=True, a_target=-1.0, v_ta
                          speeds=np.maximum(0.0, v - 1.0 * PLAN_T), longitudinalPlanSource="lead0", cruiseTarget=0.0,
                          cruiseCoastingTarget=0.0, cruiseCoastingPercent=0)
   lead = SimpleNamespace(status=lead_status, dRel=x_lead - plant.x, aLeadK=0.0, vLead=v_lead, radarTrackId=7)
-  radar = SimpleNamespace(leadOne=lead, leadTwo=SimpleNamespace(status=False), leadCutInRisk=SimpleNamespace(status=False))
+  radar = SimpleNamespace(leadOne=lead, leadTwo=SimpleNamespace(status=False), leadCutInRisk=SimpleNamespace(status=False), leadFarClosing=SimpleNamespace(status=False))
   return cs, plan, radar
 
 

@@ -16,6 +16,7 @@ LIST_FIELDS = {
 LEAD_FIELDS = {
   'leadOne': 'lead_one', 'leadTwo': 'lead_two', 'leadLeft': 'lead_left',
   'leadRight': 'lead_right', 'leadCutInRisk': 'lead_cutin_risk',
+  'leadFarClosing': 'lead_far_closing',
 }
 
 

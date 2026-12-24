@@ -736,6 +736,7 @@ struct RadarState @0x9a185389d6fdd05f {
   leadsRight2 @20 : List(LeadData);
   leadsCutIn @21 : List(LeadData);
   leadCutInRisk @22 : LeadData;
+  leadFarClosing @23 : LeadData; # slower car beyond lead range; score = needed decel (m/s^2)
 
   struct LeadData {
     dRel @0 :Float32;

@@ -30,7 +30,7 @@ def depart_inputs(v_ego, a_target=0.49, v_target=1.52, lead_status=True, d_rel=6
                          cruiseCoastingTarget=0.0, cruiseCoastingPercent=0)
   lead = SimpleNamespace(status=lead_status, dRel=d_rel, vLead=v_lead, aLeadK=0.0)
   radar = SimpleNamespace(leadOne=lead, leadTwo=SimpleNamespace(status=False),
-                          leadCutInRisk=SimpleNamespace(status=False))
+                          leadCutInRisk=SimpleNamespace(status=False), leadFarClosing=SimpleNamespace(status=False))
   return cs, plan, radar
 
 

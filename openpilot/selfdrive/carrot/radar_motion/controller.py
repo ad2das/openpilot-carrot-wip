@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from openpilot.selfdrive.carrot.radar_motion.far_closing import FarClosingTracker
 from openpilot.selfdrive.carrot.radar_motion.lead_dynamics import LEAD_ACCEL_TAU_S, LeadAccelTau
 from openpilot.selfdrive.carrot.radar_motion.lead_selection import (
   DPathLeadCandidate,
@@ -473,6 +474,7 @@ class DPathRadarOutput:
   leads_left2: tuple[dict[str, Any], ...]
   leads_right2: tuple[dict[str, Any], ...]
   lead_cutin_risk: dict[str, Any] | None
+  lead_far_closing: dict[str, Any] | None = None
 
 
 class RadarLeadDynamics:
@@ -554,6 +556,7 @@ class DPathRadarController:
     )
     self.scc_lead_two_tracker = DPathSccLeadTwoTracker()
     self.lead_dynamics = RadarLeadDynamics()
+    self.far_closing_tracker = FarClosingTracker()
     self._stationary_vision_range_mismatch_identity: (
       tuple[str, int] | None
     ) = None
@@ -1015,6 +1018,7 @@ class DPathRadarController:
       self.trajectory_cutout.reset()
       self.lead_dynamics.reset()
       self.trajectory_cutin.reset()
+      self.far_closing_tracker.reset()
       self._reset_stationary_vision_range_mismatch()
       self._moving_range_last_point = None
       self._moving_range_last_time_s = None
@@ -1507,6 +1511,10 @@ class DPathRadarController:
       )
     ):
       lead_two = scc_lead_two
+    far_closing = self.far_closing_tracker.update(
+      time_s, v_ego, points if self.enable_radar_tracks > 0 else (), path,
+      leads=(lead_one, lead_two), lane_change_active=_lane_change_active(model),
+    )
     return DPathRadarOutput(
       lead_one=lead_one,
       lead_two=lead_two,
@@ -1522,4 +1530,8 @@ class DPathRadarController:
       leads_left2=self._pick_two(leads_left),
       leads_right2=self._pick_two(leads_right),
       lead_cutin_risk=lead_cutin_risk,
+      lead_far_closing=(
+        self._lead_from_radar_point(far_closing.point, far_closing.d_path, 0.0, far_closing.need)
+        if far_closing is not None else None
+      ),
     )

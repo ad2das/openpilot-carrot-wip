@@ -159,7 +159,7 @@ def base_long_control_state_trans(CP, active, long_control_state, v_ego,
 def _radar(lead_status=False, d_rel=30.0):
   lead = SimpleNamespace(status=lead_status, dRel=d_rel, aLeadK=0.0, vLead=0.0)
   return SimpleNamespace(leadOne=lead, leadTwo=SimpleNamespace(status=False),
-                         leadCutInRisk=SimpleNamespace(status=False))
+                         leadCutInRisk=SimpleNamespace(status=False), leadFarClosing=SimpleNamespace(status=False))
 
 
 class _EventLog:

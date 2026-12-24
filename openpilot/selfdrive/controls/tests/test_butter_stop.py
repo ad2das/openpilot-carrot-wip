@@ -151,7 +151,7 @@ def stopping_inputs(*, v_ego=1.0, standstill=False, plan_speeds=None, lead_statu
                          cruiseCoastingTarget=0.0, cruiseCoastingPercent=0)
   lead = SimpleNamespace(status=lead_status, dRel=d_rel, aLeadK=a_lead, vLead=v_lead)
   radar = SimpleNamespace(leadOne=lead, leadTwo=SimpleNamespace(status=False),
-                          leadCutInRisk=SimpleNamespace(status=False))
+                          leadCutInRisk=SimpleNamespace(status=False), leadFarClosing=SimpleNamespace(status=False))
   return cs, plan, radar
 
 
@@ -888,7 +888,7 @@ def _frame_inputs(frame, v_profile):
                          longitudinalPlanSource=source, cruiseTarget=cruise_target,
                          cruiseCoastingTarget=coasting_target, cruiseCoastingPercent=coasting_percent)
   radar = SimpleNamespace(leadOne=lead, leadTwo=SimpleNamespace(status=False),
-                          leadCutInRisk=SimpleNamespace(status=False))
+                          leadCutInRisk=SimpleNamespace(status=False), leadFarClosing=SimpleNamespace(status=False))
   active = not (1600 <= frame < 1650)
   return active, cs, plan, radar
 

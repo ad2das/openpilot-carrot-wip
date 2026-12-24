@@ -19,9 +19,9 @@ def coasting_percent(value):
 
 def no_coasting_lead(radar_state):
   # A cruise source labels only the first MPC node, not every future obstacle.
-  # Keep both leads and cut-in protection entirely outside brake relief.
+  # Keep both leads, a far closing car and cut-in protection entirely outside brake relief.
   return all(not getattr(getattr(radar_state, name, None), 'status', True)
-             for name in ('leadOne', 'leadTwo', 'leadCutInRisk'))
+             for name in ('leadOne', 'leadTwo', 'leadCutInRisk', 'leadFarClosing'))
 
 
 class CruiseCoastingPlan:
