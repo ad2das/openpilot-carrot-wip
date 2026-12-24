@@ -52,11 +52,9 @@ _SCRATCH = "/mnt/c/Users/Administrator/Downloads/carrot-wip/carrot-openpilot/.an
 FIX = f"{_SCRATCH}/W-PLANT3B/fixtures"
 POP = f"{_SCRATCH}/W-PLANTE/raw/sim/head"
 OUT = "/mnt/c/Users/Administrator/Downloads/carrot-wip/carrot-openpilot/.analysis/scratch/2026-11-13-field/W-TRACK2/raw/sim"
-# test_final_stop_sim's own output dir. It must be REGENERATED on the current base
-# before this gate runs: the 2026-11-09 files predate later commits. Run order is
-# run 4 on firm-base (copied aside to raw/run4_base_sim), then run 4 on firm-finish,
-# then this file. Comparing against stale rows would be a false repro failure.
-BASE_RUN = f"{_SCRATCH}/W-FINAL2/raw/sim"
+# test_final_stop_sim's own output dir, rewritten by every run of that file. Run it
+# first: comparing against rows of older code would be a false repro failure.
+BASE_RUN = "/mnt/c/Users/Administrator/Downloads/carrot-wip/carrot-openpilot/.analysis/scratch/2026-11-10-firm/W-K5B1/raw/sim"
 
 CAR = "Palisade"
 FINAL_OFF = 0        # arm 0: the switch off
