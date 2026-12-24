@@ -66,6 +66,19 @@ STOP_LAW_RELEASE_GO_JERK = 4.0                  # m/s^3, faster brake release wh
 STOP_LAW_GO_JERK = 3.0                          # m/s^3, positive accel slew after brake release finishes (no 1-tick surge)
 STOP_LAW_LOG_RESET_V = 4.0                      # m/s, re-arms the once-per-stop log events
 
+# Launch behind a lead: the brake controller of this car builds the engine torque up slowly, about 10 %/s for
+# every m/s^2 it falls short of the request. Up to 14 km/h the car gets 60-80 % of what the plan asks for, and the
+# torque stored meanwhile then surges near 23 km/h. Ask for more while that torque is still missing, but only as
+# long as the lead gets away from us (181 starts from rest on the Palisade; nothing is known about rolling ones).
+LAUNCH_BOOST_CARS = (HYUNDAI_CAR.HYUNDAI_PALISADE,)
+LAUNCH_BOOST_GAIN = 0.6                         # share added to the part of the request above FREE_ACCEL
+LAUNCH_BOOST_FREE_ACCEL = 0.3                   # m/s^2, creeping along in traffic does not change
+LAUNCH_BOOST_MAX = 0.4                          # m/s^2, a lead that jumps away may stop again just as hard
+LAUNCH_BOOST_FADE_V = [10.0 / 3.6, 14.0 / 3.6]  # m/s, full below, none above
+LAUNCH_BOOST_LEAD_DV = [0.5, 2.0]               # m/s the lead is faster than us, none below, full above
+LAUNCH_BOOST_MAX_STEER = 45.0                   # deg, the plan limits the acceleration in a turn on purpose
+LAUNCH_BOOST_RATE = 2.0                         # 1/s, change of the weight (lead lost or swapped)
+
 # On-road A/B probe for confirmed post-standstill hold (Arm H, Palisade StopLaw only).
 # PROBE_H_PHASE_OVERRIDE: None = per-boot 0/1 parity, 0/1 = fixed.
 # 0 = OFF (C55 identity), 1 = ALTERNATE A/H per direct StopLaw->stopping episode, 2 = FORCE_H, 3 = FORCE_A (tests/replay)
@@ -221,6 +234,17 @@ EASE_EXIT_ACCEL = -1.00    # m/s^2, after an early hold exit the one-way ramp co
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
 
+def launch_boost_weight(v_ego, steering_deg, lead, previous):
+  """0..1: how much of the launch boost applies now, moving at most LAUNCH_BOOST_RATE from the previous weight."""
+  weight = 0.0
+  if getattr(lead, "status", False) and float(lead.dRel) >= DEPART_MIN_DREL and abs(steering_deg) <= LAUNCH_BOOST_MAX_STEER:
+    away = float(lead.vLead) - float(v_ego)
+    if math.isfinite(away):
+      weight = float(np.interp(v_ego, LAUNCH_BOOST_FADE_V, [1.0, 0.0]) * np.interp(away, LAUNCH_BOOST_LEAD_DV, [0.0, 1.0]))
+  step = LAUNCH_BOOST_RATE * DT_CTRL
+  return min(max(weight, previous - step), previous + step)
+
+
 def long_control_state_trans(CP, active, long_control_state, v_ego,
                              should_stop, brake_pressed, cruise_standstill, a_ego, stopping_accel, radarState,
                              final_hold=False, early_handoff=False):
@@ -286,6 +310,9 @@ class LongControl:
     self._early_req_capable = CP.brand == "hyundai" and not (CP.flags & HyundaiFlags.CANFD)
     self._final_window_capable = CP.brand == "hyundai" and bool(CP.flags & HyundaiFlags.CANFD)
     self._stop_law_car = getattr(CP, "carFingerprint", None) in STOP_LAW_CARS
+    self._launch_boost_car = getattr(CP, "carFingerprint", None) in LAUNCH_BOOST_CARS
+    self._launch_boost = 0.0
+    self._launch_from_rest = False
     self._stop_ctl = None
     self._stop_release = None
     self._stop_go_cap = None
@@ -1302,7 +1329,21 @@ class LongControl:
         self.pid.i = previous_integral
         output_accel = guarded
 
+      if self._launch_boost_car:
+        if CS.vEgo < DEPART_START_V:
+          self._launch_from_rest = True
+        elif CS.vEgo > LAUNCH_BOOST_FADE_V[1]:
+          self._launch_from_rest = False
+        if not self._launch_from_rest or self._stop_release is not None or self._stop_go_cap is not None:
+          self._launch_boost = 0.0                # the ramps after a stop limit the jerk, nothing goes on top of them
+        else:
+          self._launch_boost = launch_boost_weight(CS.vEgo, getattr(CS, "steeringAngleDeg", 0.0),
+                                                   getattr(radarState, "leadOne", None), self._launch_boost)
+        output_accel += self._launch_boost * float(np.clip(LAUNCH_BOOST_GAIN * (output_accel - LAUNCH_BOOST_FREE_ACCEL), 0.0, LAUNCH_BOOST_MAX))
+
     if self.long_control_state != LongCtrlState.pid:
+      self._launch_boost = 0.0
+      self._launch_from_rest = False
       self._firm_cap = None
       self._stop_release = None
       self._stop_go_cap = None
