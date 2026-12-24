@@ -862,6 +862,11 @@ class _RadarPositionEvidence:
   position_frames: int = 0
 
 
+def _oncoming(point: RadarPointSnapshot) -> bool:
+  """A car coming towards us is never the car we follow; the camera does not report one as our lead either."""
+  return point.v_lead < -STATIONARY_MAX_ABS_VLEAD_MPS
+
+
 class VisionRadarMatcher:
   """Match vision/radar leads and confirm no-vision moving radar leads."""
 
@@ -3337,6 +3342,7 @@ class VisionRadarMatcher:
       if (
         not point.measured
         or self._stationary_source_rank(point) > 2
+        or _oncoming(point)
         or not 0.5 < point.d_rel < 180.0
       ):
         continue
@@ -3640,7 +3646,7 @@ class VisionRadarMatcher:
         continue
       if not held_identity and self._fresh_stationary_blocked(point):
         continue  # stationary acquisition stays with _match_stationary and its confirmation dwell
-      if not 0.5 < point.d_rel < 180.0:
+      if not 0.5 < point.d_rel < 180.0 or _oncoming(point):
         continue
       score = (
         _laplacian(point.d_rel, vision.d_rel, vision.x_std)

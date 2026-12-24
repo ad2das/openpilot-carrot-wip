@@ -186,3 +186,33 @@ def test_corner_consistency_needs_fresh_continuous_history(change):
     point = corner_snapshot(110.0 - 10.0 * time_s if change != "invalid_time" else 100.0)
     matcher._update_corner_motion_history((point,), time_s)
   assert not matcher._corner_motion_consistent(point, time_s)
+
+
+def oncoming_case(v_lead, camera_v):
+  matcher = VisionRadarMatcher()
+  points = snapshot_radar_points((Point(7, 40.0, 0.0, v_rel=v_lead - 10.0),), 10.0, 0.0)
+  vision = vision_lead_from_model(model_with_lead(40.0, 0.0, camera_v))
+  return matcher, points, vision
+
+
+# (point speed, camera lead speed, taken)
+@pytest.mark.parametrize(("v_lead", "camera_v", "taken"), [
+  (-8.0, 8.0, False),  # oncoming point next to a car driving ahead
+  (-4.5, 0.3, False),  # slow oncoming point next to a car standing ahead
+  (5.0, 20.0, True),   # forward pair 15 m/s apart, as before
+])
+def test_oncoming_point_is_not_the_lead_the_camera_sees(v_lead, camera_v, taken):
+  matcher, points, vision = oncoming_case(v_lead, camera_v)
+  match = matcher._match_vision_corroborated_radar(vision, points, ((0.0, 0.0), (100.0, 0.0)), None)
+  assert (match is not None) == taken
+  assert (matcher.last_identity is not None) == taken
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize(("v_lead", "taken"), [(-4.2, False), (4.2, True)])
+def test_oncoming_point_does_not_match_or_stay_the_moving_lead(v_lead, taken, held):
+  matcher, points, vision = oncoming_case(v_lead, 0.5)
+  if held:
+    matcher.last_identity = ("frontRadar", 7)
+  match = matcher._match_moving(vision, points, ((0.0, 0.0), (100.0, 0.0)))
+  assert (match is not None) == taken
