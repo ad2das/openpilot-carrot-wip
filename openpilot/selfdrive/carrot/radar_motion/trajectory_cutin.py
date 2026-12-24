@@ -84,6 +84,12 @@ CUTIN_CURRENT_OVERLAP_CONFIRMATION_S = 0.05
 CUTIN_HOLD_S = 0.55
 RISK_CONFIRMATION_S = 0.15
 RISK_HOLD_S = 0.25
+# A car cannot move sideways faster than it moves. While we drive past a nearly standing car, its
+# reflection slides along the body and reads as fast inward motion of a car that goes nowhere.
+SLIDING_REFLECTION_MAX_DREL_M = 12.0
+SLIDING_REFLECTION_MAX_SPEED_RATIO = 0.25  # its speed / ours
+SLIDING_REFLECTION_MIN_INWARD_RATIO = 0.7  # inward speed / its speed
+SLIDING_REFLECTION_CLEAR_DPATH_M = 1.8     # a car nearer to our path than this still warns
 
 MIN_INWARD_PROGRESS_M = 0.20
 MIN_PREDICTED_INWARD_PROGRESS_M = 0.28
@@ -141,6 +147,16 @@ def front_lateral_motion_confidence(
     lateral_net_fraction,
   ))
   return min(1.0, max(0.0, inward_progress) / noise_floor * coherence)
+
+
+def sliding_reflection(d_rel: float, d_path: float, v_lead: float, v_ego: float, inward_rate: float) -> bool:
+  """A nearly standing car beside us whose sideways motion is not physically possible."""
+  return (
+    d_rel <= SLIDING_REFLECTION_MAX_DREL_M
+    and abs(d_path) >= SLIDING_REFLECTION_CLEAR_DPATH_M
+    and v_lead <= SLIDING_REFLECTION_MAX_SPEED_RATIO * v_ego
+    and inward_rate > SLIDING_REFLECTION_MIN_INWARD_RATIO * v_lead
+  )
 
 
 @dataclass(frozen=True)
@@ -1533,6 +1549,7 @@ class TrajectoryCutInDetector:
           or (confirmed_cutin and control_eligible)
         )
         and supported_inward_rate >= 0.12
+        and (confirmed_cutin or not sliding_reflection(point.d_rel, projection.d_path, point.v_lead, v_ego, supported_inward_rate))
         and direction_consistency >= 0.60
         and (
           point.source == "frontRadar"

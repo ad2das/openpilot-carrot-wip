@@ -1,7 +1,9 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from openpilot.selfdrive.carrot.radar_motion import trajectory_cutin
 from openpilot.selfdrive.carrot.radar_motion.primary import RadarPointSnapshot
 from openpilot.selfdrive.carrot.radar_motion.predictor import (
   project_to_model_path,
@@ -12,6 +14,7 @@ from openpilot.selfdrive.carrot.radar_motion.trajectory_cutin import (
   front_lateral_motion_confidence,
   front_lateral_noise_floor_m,
   prediction_horizon_s,
+  sliding_reflection,
 )
 
 
@@ -1527,3 +1530,49 @@ def test_near_curve_cutin_before_vision_switch_needs_independent_front_motion(si
                                      cross_sensor_matches={(corner.source, corner.track_id): front}))
   assert not any(e.current_path or e.vision_supported for e in estimates)
   assert any(e.control_eligible for e in estimates) == (front_motion == "entering")
+
+
+def drive_past(side, *, v_lead, inward, d_rel=11.0, y_rel=3.4, v_ego=5.0):
+  """Pass a car the front radar sees; only its measured position moves inward."""
+  detector = TrajectoryCutInDetector()
+  estimates = []
+  for index in range(int((d_rel - 1.0) / ((v_ego - v_lead) * 0.05))):
+    t = index * 0.05
+    estimates.extend(detector.update(t, v_ego, (
+      point(48, "frontRadar", d_rel + (v_lead - v_ego) * t, side * (y_rel - inward * t), v_ego=v_ego, v_rel=v_lead - v_ego),
+    ), PATH, MODEL))
+  return estimates
+
+
+@pytest.mark.parametrize("side", (-1.0, 1.0))
+def test_reflection_sliding_along_a_standing_car_gives_no_warning(side, monkeypatch) -> None:
+  # Real case 12-23 19:42: a car in the next queue at 0.8 m/s "moves sideways" at 1.6 m/s while we pass it.
+  passing = drive_past(side, v_lead=0.8, inward=1.6, d_rel=8.0, y_rel=4.6)
+  assert not any(e.predecel_risk for e in passing)
+  # Without the rule the same car did warn, and nothing but the warning differs.
+  monkeypatch.setattr(trajectory_cutin, "SLIDING_REFLECTION_MAX_DREL_M", -1.0)
+  before = drive_past(side, v_lead=0.8, inward=1.6, d_rel=8.0, y_rel=4.6)
+  assert any(e.predecel_risk for e in before)
+  assert [replace(e, reason="") for e in passing] == [replace(e, predecel_risk=False, reason="") for e in before]
+
+
+@pytest.mark.parametrize("side", (-1.0, 1.0))
+@pytest.mark.parametrize("v_lead, inward", ((3.0, 1.0), (2.0, 1.3), (1.4, 0.8)))
+def test_slow_car_that_can_really_move_in_still_warns(side, v_lead, inward) -> None:
+  assert any(e.predecel_risk for e in drive_past(side, v_lead=v_lead, inward=inward))
+
+
+@pytest.mark.parametrize("d_rel, d_path, v_lead, v_ego, inward, expected", (
+  (11.0, 3.0, 0.8, 6.0, 1.6, True),
+  (11.0, -3.0, 0.8, 6.0, 1.6, True),
+  (12.1, 3.0, 0.8, 6.0, 1.6, False),   # farther ahead: there is time for a real entry to matter
+  (11.0, 3.0, 1.6, 6.0, 1.6, False),   # not slow enough next to our speed
+  (11.0, 3.0, 1.4, 6.0, 0.9, False),   # a crawling car can really steer in like this
+  (11.0, 3.0, 0.0, 6.0, 0.2, True),
+  (9.0, 1.7, 0.8, 3.5, 1.6, False),    # already in our way
+  (9.0, -1.7, 0.8, 3.5, 1.6, False),
+  (2.0, 1.7, 0.8, 3.5, 1.6, False),    # ... at any distance
+  (2.0, 1.9, 0.8, 3.5, 1.6, True),
+))
+def test_sliding_reflection_limits(d_rel, d_path, v_lead, v_ego, inward, expected) -> None:
+  assert sliding_reflection(d_rel, d_path, v_lead, v_ego, inward) is expected

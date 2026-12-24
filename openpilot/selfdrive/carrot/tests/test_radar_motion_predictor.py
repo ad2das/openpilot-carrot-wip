@@ -3301,7 +3301,7 @@ def test_controller_clears_stationary_pair_motion_disagreement_without_l2_hold(s
   controller = DPathRadarController(prefer_corner_radar=True)
   selected = False
   risk_seen = False
-  for index in range(16):
+  for index in range(20):
     time_s = index * 0.05
     distance = 13.0 - 4.8 * time_s
     output = controller.update(
@@ -3310,11 +3310,11 @@ def test_controller_clears_stationary_pair_motion_disagreement_without_l2_hold(s
         Point(36, 25.0, 0.0, v_lead=6.0),
         Point(52, distance, side * 3.9, v_rel=-5.7, v_lead=0.3),
         Point(2302, distance, side * (5.0 - 2.0 * time_s), v_rel=-4.8, v_lead=1.2,
-              yv_rel=-side * (0.3 if index < 12 else 0.05), source="corner235", trackState=2),
+              yv_rel=-side * (0.3 if index < 16 else 0.05), source="corner235", trackState=2),
       ),
       model_with_lead(25.0, 0.0, 6.0),
     )
-    if index < 12:
+    if index < 16:  # a car this slow warns only once its cut-in is confirmed
       selected |= output.lead_two is not None
       risk_seen |= output.lead_cutin_risk is not None
     else:
