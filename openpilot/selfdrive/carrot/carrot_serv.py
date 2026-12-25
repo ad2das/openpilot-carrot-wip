@@ -94,6 +94,8 @@ nav_type_mapping = {
 import collections
 
 COUNTDOWN_NEW_TARGET_MIN_JUMP_M = 20.0
+VEHICLE_ROAD_LIMIT_HOLD_M = 3000.0  # signs on one road come 500-2400 m apart (K5 logs)
+VEHICLE_ROAD_LIMIT_TURN_DEG = 180.0  # steering wheel angle of a turn at a junction, never reached on a road or a ramp
 SCHOOL_ZONE_GAS_OVERRIDE_TIMEOUT_S = 3.0
 
 TLV_CONF_MIN = 0.5
@@ -211,6 +213,9 @@ class CarrotServ:
     self.nRoadLimitSpeed = 30
     self.nRoadLimitSpeed_last = 30
     self.nRoadLimitSpeed_counter = 0
+    self.vehicle_road_limit = self.cluster_speed_limit_last = -1
+    self.vehicle_road_limit_age = 0.0
+    self.vehicle_road_limit_turned = False
 
     self.active_carrot = 0     ## 1: CarrotMan Active, 2: sdi active , 3: speed decel active, 4: section active, 5: bump active, 6: speed limit active
     self.active_count = 0
@@ -1029,14 +1034,38 @@ class CarrotServ:
     vehicle_navi_active = (not self.external_navigation_active and CS is not None and self.vehicleNaviCanControl and
                            getattr(CS, "vehicleNaviActive", False))
     if vehicle_navi_active:
-      camera_distance = getattr(CS, "speedLimitDistance", 0)
-      if camera_distance > 0:
-        distances.append(camera_distance)
       bump_distance = getattr(CS, "speedBumpDistance", 0)
       if self.autoNaviCountDownMode >= 2 and bump_distance > 0:
         distances.append(bump_distance)
+    if vehicle_navi_active or (CS is not None and self._vehicle_speed_camera_enabled(CS)):
+      # Slowing for a camera the car warns about is always announced. Count to the camera itself where the car sends its
+      # place: the slowdown's own distance is made up from the limit and ends about 100 m before it.
+      camera_distance = getattr(CS, "speedCameraDistance", 0) or getattr(CS, "speedLimitDistance", 0)
+      if camera_distance > 0:
+        distances.append(camera_distance)
 
     return min(distances, default=0)
+
+  def _update_vehicle_road_limit(self, CS, delta_dist):
+    """Road limit for the sign, from the car's own cluster (-1: use nRoadLimitSpeed). For the eye only, no speed follows it.
+
+    The cluster takes its sign down after about 20 s although the limit still holds, so the last one stays until the next
+    sign, a turn into another street or VEHICLE_ROAD_LIMIT_HOLD_M without a new sign.
+    """
+    limit = round(getattr(CS, "clusterSpeedLimit", -1))
+    if limit > 0 and limit != self.cluster_speed_limit_last:
+      self.vehicle_road_limit_turned = False
+    self.cluster_speed_limit_last = limit
+    if abs(getattr(CS, "steeringAngleDeg", 0.0)) > VEHICLE_ROAD_LIMIT_TURN_DEG and CS.vEgo > 1.0:
+      self.vehicle_road_limit_turned = True
+
+    if limit > 0:
+      self.vehicle_road_limit, self.vehicle_road_limit_age = limit, 0.0
+    elif limit == 0 or self.vehicle_road_limit >= 0:
+      self.vehicle_road_limit_age += max(0.0, delta_dist)
+      expired = self.vehicle_road_limit_turned or self.vehicle_road_limit_age > VEHICLE_ROAD_LIMIT_HOLD_M
+      self.vehicle_road_limit = 0 if expired else max(0, self.vehicle_road_limit)
+    return -1 if self.external_navigation_active else self.vehicle_road_limit
 
   def _update_countdown_alert(self, left_sec, source, v_ego_kph):
     if left_sec > 11:
@@ -2112,6 +2141,7 @@ class CarrotServ:
     msg.valid = True
     msg.carrotMan.activeCarrot = self.active_carrot
     msg.carrotMan.nRoadLimitSpeed = int(self.nRoadLimitSpeed)
+    msg.carrotMan.vehicleRoadLimit = self._update_vehicle_road_limit(CS, delta_dist)
     msg.carrotMan.remote = remote_ip
     msg.carrotMan.xSpdType = int(self.xSpdType)
     msg.carrotMan.xSpdLimit = int(self.xSpdLimit)

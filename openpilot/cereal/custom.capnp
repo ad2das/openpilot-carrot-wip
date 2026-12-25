@@ -55,6 +55,9 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	tlvTopExit @37 :Bool;
 	# Fused monocular range (metres) to the relevant TLV light (0 when unknown or not TLV).
 	tlvRangeM @38 :Float32;
+	# Road limit for the C3X sign while no phone navigation is connected, kph: the last sign on the car's own cluster.
+	# 0 = none known (no sign), -1 = this car sends none or a phone is connected (show nRoadLimitSpeed). Display only.
+	vehicleRoadLimit @39 :Int32 = -1;
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {

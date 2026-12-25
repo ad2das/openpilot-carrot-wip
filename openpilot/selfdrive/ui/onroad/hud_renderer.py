@@ -726,7 +726,9 @@ class HudRenderer(Widget):
       x_sign_type = 0
 
     try:
-      road_limit_speed = int(cm.nRoadLimitSpeed)
+      road_limit_speed = int(getattr(cm, "vehicleRoadLimit", -1))
+      if road_limit_speed < 0:
+        road_limit_speed = int(cm.nRoadLimitSpeed)
     except Exception:
       road_limit_speed = 0
 

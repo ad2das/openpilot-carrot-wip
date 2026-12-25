@@ -278,6 +278,8 @@ struct CarState {
   vehicleNaviAvailable @92 :Bool; # stock-navigation 0x4BE has been observed during this drive
   radarInput @93 :RadarInput;
   steeringTouch @94 :SteeringTouch;
+  clusterSpeedLimit @100 :Float32 = -1; # limit sign the car's own cluster shows, kph; 0 = no sign up, -1 = not received
+  speedCameraDistance @101 :Float32; # meters to the camera the stock navigation warns about now; 0 = no warning or place unknown
 
   # Optional original vehicle receive signal. Separate from torque/override.
   struct SteeringTouch {

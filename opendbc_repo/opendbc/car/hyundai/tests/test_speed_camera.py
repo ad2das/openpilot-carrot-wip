@@ -69,6 +69,9 @@ def _car_state(distance_time_tenths=60):
   state.navi_position_4b4 = None
   state.navi_profile_4be = None
   state.hda_info_4a3 = None
+  state.ccnc_0x162 = None
+  state.speedCameras = []
+  state.speedCameraProfileTimestamp = 0
   return state
 
 
@@ -1211,3 +1214,49 @@ def test_vehicle_navi_section_end_camera_uses_logged_1997_meter_offset():
   speed_ret = SimpleNamespace(vEgo=10.0, speedLimit=ret.speedLimit, gasPressed=False)
   state.update_speed_limit(speed_ret, speed_limit_cam=True)
   assert speed_ret.speedLimitDistance == pytest.approx(1997.0 - 10.0 * 0.01)
+
+
+def _camera_step(state, t, warning, speed_code=None, offset=0, v_ego=20.0):
+  """One frame on a legacy CAN-FD car: an optional 0x4BE camera entry, then the warned camera's distance."""
+  if speed_code is not None:
+    state.navi_profile_4be = {"PROLONG_VALUE": speed_code << 4, "PROLONG_OFFSET": offset, "PROLONG_PROFILE_TYPE": 16}
+    state.cp.ts_nanos["NEW_MSG_4BE"] = {"PROLONG_VALUE": t}
+  distance = state._speed_camera_distance(state.cp, warning)
+  state.totalDistance += v_ego
+  return distance
+
+
+@pytest.mark.parametrize("mode", (0, 1, 2, 3))
+def test_warned_camera_distance_is_the_real_one_in_every_control_mode(mode):
+  state = _car_state()
+  state.vehicleNaviCanControl = mode
+  state.cp = SimpleNamespace(ts_nanos={})
+  assert _camera_step(state, 1, 0, speed_code=15, offset=1990) == 0  # 70 kph camera announced far ahead, no warning yet
+  state.totalDistance = 1434.0
+  assert _camera_step(state, 2, 70) == pytest.approx(556)  # K5 route 7a8: the 70 warning starts 556 m before the camera
+  assert _camera_step(state, 3, 50) == 0  # a warning for another limit is another camera
+  state.totalDistance = 2000.0
+  assert _camera_step(state, 4, 70) == 1  # warning still on a few metres past the camera
+  state.totalDistance = 2100.0
+  assert _camera_step(state, 5, 70) == 0
+
+
+def test_warned_camera_ignores_a_far_one_and_an_old_route():
+  state = _car_state()
+  state.cp = SimpleNamespace(ts_nanos={})
+  assert _camera_step(state, 1, 70, speed_code=15, offset=1500) == 0  # same limit but far beyond any warning
+  assert _camera_step(state, 2, 70, speed_code=15, offset=400) == 400
+  state.vehicleNaviRouteResetTimestamp = 3
+  assert _camera_step(state, 4, 70) == 0
+
+
+@pytest.mark.parametrize(("raw", "age_ns", "metric", "expected"), (
+  (70, 0, True, 70), (0, 0, True, 0), (255, 0, True, 0), (70, 2_000_000_000, True, -1), (30, 0, False, 48.28),
+))
+def test_cluster_speed_limit(raw, age_ns, metric, expected):
+  state = _car_state()
+  state.is_metric = metric
+  cp_cam = SimpleNamespace(ts_nanos={"CCNC_0x162": {"SPEEDLIMIT": 5_000_000_000}}, _last_update_nanos=5_000_000_000 + age_ns)
+  assert state._cluster_speed_limit(cp_cam) == -1  # not on this car
+  state.ccnc_0x162 = {"SPEEDLIMIT": raw}
+  assert state._cluster_speed_limit(cp_cam) == pytest.approx(expected, abs=0.01)

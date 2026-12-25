@@ -183,3 +183,60 @@ def test_connected_external_camera_wins_over_closer_stock_bump(navigation_update
   assert (result.desiredSource, result.desiredSpeed) == ("cam", 60)
   assert result.xSpdCountDown == 2
   assert result.nRoadLimitSpeed == 30
+
+
+@pytest.mark.parametrize("control_mode", (0, 1))
+def test_slowing_for_a_warned_camera_counts_down_to_the_camera_itself(navigation_update, control_mode):
+  serv, CS, update = navigation_update
+  CS.vEgo, CS.vehicleNaviActive = 20., False  # an unmatched warning: the slowdown runs on its made-up distance
+  CS.speedLimit, camera = 70, 556.
+  spoken = []
+  for i in range(300):
+    serv.vehicleNaviCanControl = control_mode
+    driven = 2. * i
+    CS.speedLimitDistance, CS.speedCameraDistance = max(1., 420. - driven), max(1., camera - driven)
+    message = update(driven)
+    if message.leftSec != 100 and (not spoken or spoken[-1][0] != message.leftSec):
+      spoken.append((message.leftSec, camera - driven))
+  assert [s for s, _ in spoken] == [11, 7, 6, 5, 4, 3, 2, 1, 0]  # 11 is the "slowing down" sound
+  assert all(abs(left - (s + 1) * 20.) <= 12. for s, left in spoken if s < 11), spoken  # seconds to the camera, spoken 1 s early
+  CS.speedLimit = CS.speedLimitDistance = CS.speedCameraDistance = 0
+  assert update().leftSec == 100
+
+
+def test_unknown_camera_place_counts_with_the_slowdown(navigation_update):
+  serv, CS, _ = navigation_update
+  CS.vehicleNaviActive = False
+  CS.speedLimit, CS.speedLimitDistance, CS.speedCameraDistance = 50, 300, 0
+  serv.vehicleNaviCanControl = 0
+  assert serv._speed_countdown_distance(CS) == 300
+  serv.vehicleSpeedCameraControlMode = 0  # not slowing for the car's cameras: nothing to announce
+  assert serv._speed_countdown_distance(CS) == 0
+
+
+def test_road_sign_keeps_the_clusters_last_limit_and_never_drives(navigation_update):
+  serv, CS, update = navigation_update
+  CS.vehicleNaviActive, CS.steeringAngleDeg, CS.vEgo = False, 0., 25.
+  CS.clusterSpeedLimit = -1
+  assert update(0.).vehicleRoadLimit == -1  # this car sends none: the sign keeps nRoadLimitSpeed
+  CS.clusterSpeedLimit = 0
+  assert update(10.).vehicleRoadLimit == 0
+  CS.clusterSpeedLimit = 80
+  first = update(20.)
+  assert (first.vehicleRoadLimit, first.nRoadLimitSpeed, first.desiredSpeed) == (80, 30, 200)
+  CS.clusterSpeedLimit = 0  # the cluster takes the sign down after 21 s
+  assert update(1000.).vehicleRoadLimit == 80
+  CS.clusterSpeedLimit = -1  # a short CAN gap
+  assert update(1010.).vehicleRoadLimit == 80
+  CS.clusterSpeedLimit = 0
+  assert update(3100.).vehicleRoadLimit == 0  # 3 km without a new sign
+  CS.clusterSpeedLimit = 50
+  assert update(3110.).vehicleRoadLimit == 50
+  CS.steeringAngleDeg = -300.
+  assert update(3120.).vehicleRoadLimit == 50  # the car still shows it
+  CS.steeringAngleDeg, CS.clusterSpeedLimit = 0., 0
+  assert update(3130.).vehicleRoadLimit == 0  # another street
+  CS.clusterSpeedLimit = 30
+  assert update(3140.).vehicleRoadLimit == 30
+  serv.active_count = 10
+  assert update(3150.).vehicleRoadLimit == -1  # phone navigation has its own limit

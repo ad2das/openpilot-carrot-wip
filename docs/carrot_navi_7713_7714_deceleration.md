@@ -390,8 +390,9 @@ PV5 구간단속은 A-CAN `0x380` byte 10 bit 4 (`SECTION_ALERT`) 상승 에지�
 삭제하고 현재 적용 중인 종류 7 제한속도 상태도 해제한다.
 `0x4BE` 무효값 `0xffffffff`, Offset 8191, 2.5 km 밖 이벤트와 지원하지 않는 값은 무시한다.
 
-`AutoNaviCountDownMode`가 켜져 있으면 유효한 차량 내비 이벤트의 `speedLimitDistance`도 기존
-`leftSec` 음성 카운트다운에 사용한다. mode 2에서는 `speedBumpDistance`도 포함한다. 카운트다운 대상이
+`AutoNaviCountDownMode`가 켜져 있으면 차량이 경고 중인 카메라로 감속하는 동안(`VehicleNaviCanControl=0` 포함) 기존
+`leftSec` 음성 카운트다운을 사용한다. 거리는 0x4BE로 받은 실제 카메라 위치인 `carState.speedCameraDistance`이고,
+위치를 모르면 감속에 쓰는 `speedLimitDistance`이다. `speedCameraDistance`는 소리 전용이며 감속 목표에는 쓰지 않는다. mode 2에서는 `speedBumpDistance`도 포함한다. 카운트다운 대상이
 없어지면 `leftSec=100`을 다시 발행해 다음 카메라가 같은 초에서 시작하더라도 새 이벤트로 인식한다.
 로컬 `soundd`와 web sound 경로는 `selfdriveState`뿐 아니라 `carrotMan` 갱신에도 즉시 반응한다.
 

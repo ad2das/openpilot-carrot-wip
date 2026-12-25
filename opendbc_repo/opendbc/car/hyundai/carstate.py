@@ -42,6 +42,9 @@ CANFD_NAVI_PROFILE_MSG = "CANFD_NAVI_PROFILE_093"
 CANFD_NAVI_STATUS_MSG = "CANFD_NAVI_STATUS_380"
 CANFD_NAVI_CAMERA_ACTIVE_BIT = 0x40
 CANFD_NAVI_STATUS_TIMEOUT_NS = 1_000_000_000
+CLUSTER_SPEED_LIMIT_TIMEOUT_NS = 1_000_000_000
+# The stock navigation starts warning about 7.9 m per km/h of the limit before the camera (K5: 385 m at 50, 629 m at 80).
+SPEED_CAMERA_WARNING_M_PER_KPH = 10.0
 STANDSTILL_THRESHOLD = 12 * 0.03125 * CV.KPH_TO_MS
 CANFD_AVH_RELEASE_GRACE_FRAMES = round(0.5 / DT_CTRL)
 CANFD_AVH_LAMP_ACTIVE = 2
@@ -261,6 +264,8 @@ class CarState(CarStateBase):
     self.vehicleNaviSchoolZoneActive = False
     self.vehicleNaviSchoolZoneStartDistance = 0.0
     self.vehicleNaviSchoolZoneUsesCameraStatus = False
+    self.speedCameras = []  # (limit, place in totalDistance, receive time) of the cameras ahead, whatever the control mode
+    self.speedCameraProfileTimestamp = 0
     self.pcmCruiseGap = 0
 
     self.MainMode_ACC = False
@@ -1104,6 +1109,34 @@ class CarState(CarStateBase):
 
     return camera is not None
 
+  def _cluster_speed_limit(self, cp_cam):
+    """The limit sign on the car's own cluster, kph: up for about 20 s after a road sign and while a camera warning is on."""
+    timestamp = self._vehicle_navi_message_timestamp(cp_cam, "CCNC_0x162")
+    if self.ccnc_0x162 is None or timestamp <= 0 or not 0 <= cp_cam._last_update_nanos - timestamp <= CLUSTER_SPEED_LIMIT_TIMEOUT_NS:
+      return -1.0
+    limit = self.ccnc_0x162["SPEEDLIMIT"]
+    return float(limit * (1 if self.is_metric else CV.MPH_TO_KPH)) if 0 < limit <= 200 else 0.0
+
+  def _speed_camera_distance(self, cp, warning_speed):
+    """Meters to the camera being warned about, 0 when the car has not sent its place. For the countdown sound: never a speed target."""
+    if self.canfd_wrapped_navi or self.navi_profile_4be is None:
+      return 0.0
+    timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_profile_msg)
+    if timestamp > self.speedCameraProfileTimestamp:
+      self.speedCameraProfileTimestamp = timestamp
+      profile = self._decode_vehicle_navi_profile(self.navi_profile_4be)
+      event = self._classify_vehicle_navi_profile(profile)
+      if event is not None and event[0] == "camera":
+        place = self.totalDistance + profile["offset"]
+        self.speedCameras = [c for c in self.speedCameras if c[0] != event[1] or abs(c[1] - place) >= 60][1 - VEHICLE_NAVI_MAX_EVENTS:]
+        self.speedCameras.append((event[1], place, timestamp))
+    # A new route drops the cameras of the old one.
+    self.speedCameras = [c for c in self.speedCameras
+                         if c[1] > self.totalDistance - VEHICLE_NAVI_PASSED_EVENT_DISTANCE and c[2] > self.vehicleNaviRouteResetTimestamp]
+    ahead = [c[1] - self.totalDistance for c in self.speedCameras
+             if c[0] == warning_speed and c[1] - self.totalDistance <= warning_speed * SPEED_CAMERA_WARNING_M_PER_KPH]
+    return max(1.0, min(ahead)) if ahead else 0.0
+
   def update_speed_limit(self, ret, speed_limit_cam, distance_time_changed=None):
     if distance_time_changed is None:
       distance_time_changed = self._update_vehicle_speed_camera_params()
@@ -1409,7 +1442,10 @@ class CarState(CarStateBase):
     ret.vCluRatio = (ret.vEgo / vEgoClu) if (vEgoClu > 3. and ret.vEgo > 3.) else 1.0
 
     distance_time_changed = self._update_vehicle_speed_camera_params()
+    camera_warning_speed = ret.speedLimit if speed_limit_cam else 0
     speed_limit_cam = self._update_vehicle_navi_events(cp, ret, speed_limit_cam, cp_alt) or speed_limit_cam
+    ret.speedCameraDistance = self._speed_camera_distance(cp, camera_warning_speed)
+    ret.clusterSpeedLimit = self._cluster_speed_limit(cp_cam)
     self.update_speed_limit(ret, speed_limit_cam, distance_time_changed)
 
     paddle_button = self.paddle_button_prev

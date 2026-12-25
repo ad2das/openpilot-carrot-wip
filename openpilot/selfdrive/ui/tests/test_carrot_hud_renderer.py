@@ -375,6 +375,14 @@ def test_speed_limit_snapshot_reads_submaster_once(hud_module):
   assert fake_ui_state.sm.calls == 1
 
 
+@pytest.mark.parametrize(("vehicle", "sign"), ((-1, 70), (0, 0), (80, 80)))
+def test_sign_shows_the_cars_own_road_limit_without_a_phone(hud_module, vehicle, sign):
+  module, fake_ui_state = hud_module
+  carrot_man = SimpleNamespace(xSpdLimit=0, xSpdType=-1, nRoadLimitSpeed=70, vehicleRoadLimit=vehicle)
+  fake_ui_state.sm = {"carrotMan": carrot_man}
+  assert object.__new__(module.HudRenderer)._get_speed_limit_info() == (0, -1, sign)
+
+
 def test_drive_card_uses_one_limit_snapshot_and_keeps_draw_order(hud_module, monkeypatch):
   module, fake_ui_state = hud_module
   renderer = object.__new__(module.HudRenderer)
