@@ -76,9 +76,11 @@ LEAD_DROP_MIN = 14.0
 LEAD_ROOF = 0.7  # readout anchor above the road point, in lead widths: about 1.7 m, a car/SUV roof
 # Lead readout card: the HUD's glass card, one column per figure (speed, gap) with its unit as a caption underneath.
 LEAD_SIZE = 90  # every figure, speed and gap alike
-LEAD_UNIT_SIZE = 32  # caption under a figure, upper case and tracked
-LEAD_CAPTION_SPACING = 2.0
+LEAD_UNIT_SIZE = 36  # caption under a figure
 LEAD_STATE_SIZE = 70  # a state word (AUTOHOLD, Signal Ready) alone in the card
+LEAD_HEAD_SIZE = 56  # the same word as a heading over the lead's figures
+LEAD_HEAD_H = 80.0  # what the heading adds on top of the card; the figures below it keep their place
+LEAD_HEAD_MID = 58.0  # card top to the heading's middle
 LEAD_CARD_H = 158.0
 LEAD_STATE_H = 131.0
 LEAD_CARD_R = 40.0
@@ -521,7 +523,7 @@ class ModelRenderer(Widget):
 
     self._carrot_radar_track_id = -1
     self._carrot_lead_status = False
-    self._carrot_radar_dist = 0.0
+    self._carrot_lead_dist = 0.0
     self._carrot_vision_dist = 0.0
     self._carrot_lead_speed = 0.0
     self._carrot_lead_closing = False
@@ -531,6 +533,7 @@ class ModelRenderer(Widget):
     self._float_boxes: list[tuple[float, float, float, float]] = []
     self._lead_capsule = None
     self._carrot_x_state = 0
+    self._carrot_state_cols: list[tuple] = []
     self._carrot_traffic_state = 0
     self._carrot_v_ego = 0.0
     self._carrot_brake_hold_active = False
@@ -855,7 +858,7 @@ class ModelRenderer(Widget):
     self._carrot_lead_status_prev = self._carrot_lead_status
     self._carrot_lead_status = False
     self._carrot_radar_track_id = -1
-    self._carrot_radar_dist = 0.0
+    self._carrot_lead_dist = 0.0
 
     if lead_one is not None and lead_one.status:
       lead_idx = self._get_path_length_idx(line[:, 0], lead_one.dRel)
@@ -863,7 +866,8 @@ class ModelRenderer(Widget):
       max_distance = float(lead_one.dRel)
       y = float(-lead_one.yRel)
       self._carrot_radar_track_id = int(lead_one.radarTrackId)
-      self._carrot_radar_dist = float(lead_one.dRel) if lead_one.radar else 0.0
+      # Also for a camera-only lead: its raw confidence dips below 0.5 now and then, which used to blink the gap away.
+      self._carrot_lead_dist = float(lead_one.dRel)
       self._carrot_lead_speed = float(lead_one.vLead) * (3.6 if ui_state.is_metric else 2.2369363)
       self._carrot_lead_closing = self._lead_closing_next(self._carrot_lead_closing, float(lead_one.dRel), float(lead_one.vRel))
       v_rel = float(lead_one.vRel)
@@ -979,61 +983,60 @@ class ModelRenderer(Widget):
       self._carrot_card_pos = (px * a + tx * (1.0 - a), py * a + ty * (1.0 - a))
     return self._carrot_card_pos
 
-  def _lead_runs_carrot(self) -> list[tuple]:
-    """Readout contents: ('num'/'text'/'unit', text, size, colour); a ('bar',) splits the lead's speed from the gap.
-    Each figure becomes a column of the readout card with its unit as the caption underneath."""
-    # SoftHold has its own centre chip in the HUD; the readout keeps the lead's speed and gap.
+  def _state_word_carrot(self) -> tuple[str, rl.Color] | None:
+    """What our car is doing, when that needs a word. SoftHold has its own centre chip in the HUD."""
     # Each state word has its own colour so they read apart at a glance:
     # hold green, carrot orange, signal slowing yellow, red-light wait soft red, signal error lavender, model drive sky.
     if self._carrot_brake_hold_active:
-      return [("text", "오토홀드", LEAD_STATE_SIZE, hs.GREEN)]
+      return "오토홀드", hs.GREEN
     if self._carrot_carrot_cruise:
-      return [("text", "당근 크루즈", LEAD_STATE_SIZE, hs.CARROT)]
+      return "당근 크루즈", hs.CARROT
     if self._carrot_long_active:
       if self._carrot_x_state in (3, 5):
         if self._carrot_v_ego < 1.0:
           if self._carrot_traffic_state >= 1000:
-            return [("text", "신호 오류", LEAD_STATE_SIZE, hs.LAVENDER)]
-          return [("text", "신호 대기", LEAD_STATE_SIZE, hs.SOFT_RED)]
-        return [("text", "신호 감속", LEAD_STATE_SIZE, hs.YELLOW)]
+            return "신호 오류", hs.LAVENDER
+          return "신호 대기", hs.SOFT_RED
+        return "신호 감속", hs.YELLOW
       if self._carrot_x_state == 4:
-        return [("text", "E2E주행중", LEAD_STATE_SIZE, hs.SKY)]
+        return "E2E주행중", hs.SKY
+    return None
 
+  def _lead_runs_carrot(self, headed: bool = False) -> list[tuple]:
+    """Lead readout: ('num'/'unit', text, size, colour); a ('bar',) splits the lead's speed from the gap.
+    Each figure becomes a column of the readout card with its unit as the caption underneath. Under a state word the
+    figures stay white: the word carries the card's one colour."""
     text_color = hs.TEXT if self._carrot_x_state == 0 else (hs.rgba(191, 191, 191) if self._carrot_x_state == 1 else hs.GREEN)
     runs: list[tuple] = []
     # Two readings, nothing else: the lead's speed (tinted by its trend), then the gap.
     # The source colour lives on the crescent under the car, not in the card.
-    if self._carrot_lead_status and self._carrot_lead_speed > 0.5:
-      runs += [("num", f"{self._carrot_lead_speed:.0f}", LEAD_SIZE, self._lead_speed_color_carrot()),
+    # A stopped lead reads 0, so the card keeps its two columns when the lead stops and when it pulls away.
+    if self._carrot_lead_status:
+      runs += [("num", f"{max(0.0, self._carrot_lead_speed):.0f}", LEAD_SIZE,
+                hs.TEXT if headed else self._lead_speed_color_carrot()),
                ("unit", "km/h" if ui_state.is_metric else "mph", LEAD_UNIT_SIZE, hs.TEXT_3)]
-    dist = self._carrot_radar_dist if self._carrot_radar_dist > 0.0 else self._carrot_vision_dist
+    dist = self._carrot_lead_dist if self._carrot_lead_dist > 0.0 else self._carrot_vision_dist
     if dist > 0.0:
       if runs:
         runs.append(("bar",))
       # Whole metres while far (tenths would flicker without meaning); tenths only up close.
-      runs += [("num", f"{dist:.1f}" if round(dist, 1) < 10.0 else f"{dist:.0f}", LEAD_SIZE, text_color),
+      runs += [("num", f"{dist:.1f}" if round(dist, 1) < 10.0 else f"{dist:.0f}", LEAD_SIZE,
+                hs.TEXT if headed else text_color),
                ("unit", "m", LEAD_UNIT_SIZE, hs.TEXT_3)]
     return runs
 
   def _lead_columns_carrot(self, runs) -> list[tuple]:
-    """(figure run, unit run or None, column width) per figure; a state word is one column of its own."""
+    """(figure run, unit run, column width) per figure."""
     t = self._type
     split = runs.index(("bar",)) if ("bar",) in runs else len(runs)
     cols = []
     for group in (runs[:split], runs[split + 1:]):
       if not group:
         continue
-      head = group[0]
-      if head[0] == "text":
-        cols.append((head, None, t.width(head[1], head[2], hs.SEMI)))
-        continue
-      unit = next((run for run in group if run[0] == "unit"), None)
+      figure, unit = group
       # Widest-digit slot (the figures are proportional), so the card does not breathe as digits change.
-      slot = "".join("0" if c.isdigit() else c for c in head[1])
-      width = t.width(slot, head[2], hs.BOLD)
-      if unit is not None:
-        width = max(width, t.width(unit[1].upper(), unit[2], hs.SEMI, LEAD_CAPTION_SPACING))
-      cols.append((head, unit, width))
+      slot = "".join("0" if c.isdigit() else c for c in figure[1])
+      cols.append((figure, unit, max(t.width(slot, figure[2], hs.BOLD), t.width(unit[1], unit[2], hs.MEDIUM))))
     return cols
 
   @staticmethod
@@ -1041,26 +1044,39 @@ class ModelRenderer(Widget):
     return 2.0 * LEAD_PAD + sum(col[2] for col in cols) + (len(cols) - 1) * (2.0 * LEAD_DIV_GAP + 1.5)
 
   def _layout_lead_capsule_carrot(self, cx: float, car_top: float) -> None:
-    runs = self._lead_runs_carrot()
-    if not runs:
+    state = self._state_word_carrot()
+    # The word is about our car, the figures about the lead. Both show while the lead is settled; a lead that
+    # blinks in and out of the slot leaves the word alone, and a short dropout keeps the last figures.
+    if state is None or (self._carrot_card_on_lead and self._carrot_lead_status):
+      cols = self._lead_columns_carrot(self._lead_runs_carrot(headed=state is not None))
+    else:
+      cols = self._carrot_state_cols if self._carrot_card_on_lead else []
+    self._carrot_state_cols = cols
+    if state is None and not cols:
       self._lead_w = 0.0
       self._carrot_card_pos = None
       return
-    cols = self._lead_columns_carrot(runs)
-    if cols[0][0][0] == "text":
+    if state is not None:
       cx, car_top = self._state_card_anchor_carrot(cx, car_top)
     else:
       self._carrot_card_pos = None
-    h = LEAD_STATE_H if cols[0][0][0] == "text" else LEAD_CARD_H
-    target = self._lead_card_width(cols)
+    if cols:
+      h = LEAD_CARD_H + (LEAD_HEAD_H if state else 0.0)
+      target = self._lead_card_width(cols)
+      if state is not None:
+        target = max(target, 2.0 * LEAD_PAD + self._type.width(state[0], LEAD_HEAD_SIZE, hs.SEMI))
+    else:
+      h = LEAD_STATE_H
+      target = 2.0 * LEAD_PAD + self._type.width(state[0], LEAD_STATE_SIZE, hs.SEMI)
     # A figure gaining a digit widens the card at once; losing one eases it back.
     self._lead_w = target if self._lead_w < target or self._lead_w - target > 160.0 else self._lead_w * 0.7 + target * 0.3
     w = self._lead_w
     mid = hs.clear_of_panels(cx, car_top - LEAD_LIFT - h / 2, w, h)
     self._float_boxes.append((cx - w / 2, mid - h / 2, w, h))
-    self._lead_capsule = (cols, cx, mid, w, h, car_top)
+    self._lead_capsule = (cols, cx, mid, w, h, car_top, state)
 
-  def _draw_lead_capsule_carrot(self, cols, cx: float, mid: float, w: float, h: float, car_top: float) -> None:
+  def _draw_lead_capsule_carrot(self, cols, cx: float, mid: float, w: float, h: float, car_top: float,
+                                state: tuple[str, rl.Color] | None) -> None:
     t = self._type
     left, top = cx - w / 2, mid - h / 2
     bottom = top + h
@@ -1068,26 +1084,28 @@ class ModelRenderer(Widget):
       # Pushed up by a HUD card: a stem that fades out towards the lead (its real height is unknown).
       rl.draw_rectangle_gradient_v(int(cx) - 1, int(bottom), 3, int(car_top - bottom),
                                    hs.rgba(255, 255, 255, 150), hs.rgba(255, 255, 255, 0))
-    # Closing in fast turns the whole card red, like the HUD's camera warning; its figures then stay white.
+    # Closing in fast turns the whole card red, like the HUD's camera warning; its text then stays white.
     closing = self._carrot_lead_closing
     hs.glass_card(left, top, w, h, LEAD_CARD_R, hs.CARD_WARN if closing else hs.CARD_BODY)
-    head = cols[0][0]
-    if head[0] == "text":
-      t.draw_mid(head[1], cx, mid, head[2], hs.TEXT if closing else head[3], hs.SEMI, align=0.5)
+    if state is not None:
+      word, color = state
+      t.draw_mid(word, cx, top + LEAD_HEAD_MID if cols else mid, LEAD_HEAD_SIZE if cols else LEAD_STATE_SIZE,
+                 hs.TEXT if closing else color, hs.SEMI, align=0.5)
+    if not cols:
       return
+    # The figures hang from the card's foot, so a heading coming or going never moves them.
+    row = bottom - LEAD_CARD_H
     extra = (w - self._lead_card_width(cols)) / len(cols)
-    figure_base = top + LEAD_NUM_TOP + LEAD_SIZE * hs.INTER_CAP
+    figure_base = row + LEAD_NUM_TOP + LEAD_SIZE * hs.INTER_CAP
     caption_base = figure_base + LEAD_CAPTION_GAP + LEAD_UNIT_SIZE * hs.INTER_CAP
     x = left + LEAD_PAD
     for i, (figure, unit, width) in enumerate(cols):
       width += extra
       if i:
-        rl.draw_rectangle_rec(rl.Rectangle(x + LEAD_DIV_GAP, top + h * 0.24, 1.5, h * 0.52), LEAD_DIV)
+        rl.draw_rectangle_rec(rl.Rectangle(x + LEAD_DIV_GAP, row + LEAD_CARD_H * 0.24, 1.5, LEAD_CARD_H * 0.52), LEAD_DIV)
         x += 2.0 * LEAD_DIV_GAP + 1.5
       t.draw(figure[1], x + width / 2, figure_base, figure[2], hs.TEXT if closing else figure[3], hs.BOLD, align=0.5)
-      if unit is not None:
-        t.draw(unit[1].upper(), x + width / 2, caption_base, unit[2], unit[3], hs.SEMI, align=0.5,
-               spacing=LEAD_CAPTION_SPACING)
+      t.draw(unit[1], x + width / 2, caption_base, unit[2], unit[3], hs.MEDIUM, align=0.5)
       x += width
 
   @staticmethod

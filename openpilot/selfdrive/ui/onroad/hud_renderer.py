@@ -52,6 +52,9 @@ CHIP_H = 76
 SPEED_SIZE = 248
 SPEED_BASE = 300
 UNIT_SIZE = 44
+OVER_LIMIT_AMBER = 2  # shown speed more than this over the limit turns amber
+OVER_LIMIT_RED = 10  # km/h over the limit that turns it red
+OVER_LIMIT_HOLD = 2  # a colour stays while within this much below its threshold: cruising at limit + 10 must not flicker
 SIGN_R = 100
 SIGN_RIGHT = 122
 SIGN_Y = 190
@@ -257,7 +260,7 @@ class HudRenderer(Widget):
     self._set_speed_override = SetSpeedOverride()
     self._debug_speed_panel = False
     self._engaged = False
-    self._overspeed = False
+    self._over_limit = 0  # 0 within the limit, 1 a little over (amber), 2 well over (red)
     self._progress_key: tuple | None = None
     self._guide_turn: tuple[int, int, int, int, float] | None = None
     self._camera_dist_held: tuple[tuple, int, float] | None = None  # (camera key, shown metres, when)
@@ -751,6 +754,16 @@ class HudRenderer(Widget):
     alarm = x_spd_limit > 0 and x_sign_type not in (22, 4)
     return limit_display, camera, alarm
 
+  @staticmethod
+  def _over_limit_next(level: int, over: float, camera: bool) -> int:
+    """0 within the limit, 1 a little over, 2 well over; any excess at an enforcement camera counts as well over."""
+    if over <= OVER_LIMIT_AMBER - (OVER_LIMIT_HOLD if level > 0 else 0):
+      return 0
+    red = OVER_LIMIT_RED * (1.0 if ui_state.is_metric else KM_TO_MILE)
+    if camera and (over > OVER_LIMIT_AMBER or level > 1):
+      return 2
+    return 2 if over >= red - (OVER_LIMIT_HOLD if level > 1 else 0) else 1
+
   def _traffic_light(self) -> str | None:
     traffic_state = self._get_traffic_state()
     traffic_state_carrot = self._get_traffic_state_carrot()
@@ -800,7 +813,7 @@ class HudRenderer(Widget):
       hs.hgradient_line(x + 60, y, DRIVE_W - 120, 4, hs.LIVE_GREEN)
 
     # Right column: the limit sign keeps one place; a traffic light sits above it in the top-right corner.
-    limit, _camera, alarm = self._limit_state()
+    limit, camera, alarm = self._limit_state()
     light = self._traffic_light()
     sign_x = right - SIGN_RIGHT
     column = sign_x - SIGN_R - 20 if limit > 0 else right - 32
@@ -837,17 +850,18 @@ class HudRenderer(Widget):
         t.draw_mid(label, cx + pad, mid, label_size, ink, hs.BOLD)
       t.draw_mid(value, cx + pad + label_w, mid, value_size, ink, hs.BOLD)
 
-    # Speed numerals, red over the limit. One size for every speed: it is fitted to a three-digit slot beside the
-    # limit sign whether or not a sign is up, so the figure never jumps at 100 or when a sign appears.
+    # Speed numerals: amber a little over the limit, red well over it or over a camera's limit. One size for every
+    # speed: it is fitted to a three-digit slot beside the limit sign whether or not a sign is up, so the figure never
+    # jumps at 100 or when a sign appears.
     speed_text = "123" if self._debug_speed_panel else str(int(round(self.speed)))
     unit = tr("km/h") if ui_state.is_metric else tr("mph")
     room = min(column, right - SIGN_RIGHT - SIGN_R - 20) - (x + 26)
     slot = "0" * max(3, len(speed_text))
     need = t.width(slot, SPEED_SIZE, hs.SEMI, -8.0) + 12 + t.width(unit, UNIT_SIZE, hs.MEDIUM)
     size = SPEED_SIZE * min(1.0, max(0.6, room / need))
-    self._overspeed = limit > 0 and self.speed > limit + 2
-    w = t.draw(speed_text, x + 26, y + SPEED_BASE, size, hs.WARN_RED if self._overspeed else hs.TEXT, hs.SEMI,
-               spacing=-8 * size / SPEED_SIZE)
+    self._over_limit = self._over_limit_next(self._over_limit, round(self.speed) - limit if limit > 0 else 0, camera)
+    speed_color = (hs.TEXT, hs.AMBER, hs.WARN_RED)[self._over_limit]
+    w = t.draw(speed_text, x + 26, y + SPEED_BASE, size, speed_color, hs.SEMI, spacing=-8 * size / SPEED_SIZE)
     t.draw(unit, x + 26 + w + 12, y + SPEED_BASE, UNIT_SIZE, hs.TEXT_3, hs.MEDIUM)
 
     if limit > 0:

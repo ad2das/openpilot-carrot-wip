@@ -377,6 +377,7 @@ def test_drive_card_uses_one_limit_snapshot_and_keeps_draw_order(hud_module, mon
   renderer = object.__new__(module.HudRenderer)
   renderer._debug_speed_panel = False
   renderer.speed = 40.0
+  renderer._over_limit = 0
   renderer.is_cruise_set = False
   renderer._engaged = False
   renderer._cruise_gap_levels = module.GAP_LEVELS_MAX
@@ -409,6 +410,69 @@ def test_drive_card_uses_one_limit_snapshot_and_keeps_draw_order(hud_module, mon
   assert limit_reads == [True]
   assert calls == ["cruise", "animation", "limit", "light", "chip", "gear", "gap", "mode"]
   assert labels == ["SET", "--", "40", "km/h"]
+
+
+@pytest.mark.parametrize("speed, limit, camera, metric, colour", [
+  (87.0, 0, False, True, "TEXT"),  # no limit known
+  (82.4, 80, False, True, "TEXT"),
+  (82.6, 80, False, True, "AMBER"),  # reads 83
+  (89.4, 80, False, True, "AMBER"),
+  (89.6, 80, False, True, "WARN_RED"),  # reads 90
+  (82.4, 80, True, True, "TEXT"),
+  (82.6, 80, True, True, "WARN_RED"),  # over a camera's limit: red at once
+  (56.0, 50, False, False, "AMBER"),  # mph: red from 10 km/h over, 6.2 mph
+  (57.0, 50, False, False, "WARN_RED"),
+])
+def test_speed_turns_amber_a_little_over_the_limit_and_red_well_over_it(hud_module, monkeypatch, speed, limit, camera,
+                                                                      metric, colour):
+  module, fake_ui_state = hud_module
+  fake_ui_state.is_metric = metric
+  renderer = object.__new__(module.HudRenderer)
+  renderer._debug_speed_panel = False
+  renderer.speed = speed
+  renderer._over_limit = 0
+  renderer.is_cruise_set = False
+  renderer._engaged = False
+  renderer._cruise_gap_levels = module.GAP_LEVELS_MAX
+  drawn = {}
+  renderer._type = SimpleNamespace(
+    width=lambda text, size, weight, spacing=0.0: float(len(text) * 10),
+    draw=lambda text, x, y, size, color, *args, **kwargs: (drawn.__setitem__(text, color), 20.0)[1],
+    draw_mid=lambda text, *args, **kwargs: 20.0,
+  )
+  monkeypatch.setattr(renderer, "_cruise_text", lambda: "--")
+  monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
+  monkeypatch.setattr(renderer, "_limit_state", lambda: (limit, camera, False))
+  monkeypatch.setattr(renderer, "_traffic_light", lambda: None)
+  monkeypatch.setattr(renderer, "_override_chip", lambda: None)
+  monkeypatch.setattr(renderer, "_get_gear_text", lambda: "D")
+  monkeypatch.setattr(renderer, "_get_cruise_gap", lambda: 3)
+  monkeypatch.setattr(renderer, "_get_driving_mode_text_and_color", lambda: ("", module.hs.TEXT))
+  monkeypatch.setattr(module.hs, "regulatory_sign", lambda *args, **kwargs: None)
+
+  renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
+
+  assert drawn[str(round(speed))] is getattr(module.hs, colour)
+
+
+def test_speed_colour_does_not_flicker_while_cruising_on_a_threshold(hud_module):
+  module, fake_ui_state = hud_module
+  fake_ui_state.is_metric = True
+  step = module.HudRenderer._over_limit_next
+
+  def run(level, overs, camera=False):
+    levels = []
+    for over in overs:
+      level = step(level, over, camera)
+      levels.append(level)
+    return levels
+
+  assert run(0, [10, 9, 10, 9, 8, 7, 9]) == [2, 2, 2, 2, 2, 1, 1]  # cruising at limit + 10 stays red
+  assert run(0, [3, 2, 1, 2, 0, 1, 2, 3]) == [1, 1, 1, 1, 0, 0, 0, 1]
+  assert run(0, [4, 4], camera=True) == [2, 2]
+  assert run(1, [1, 3, 1, 0], camera=True) == [1, 2, 2, 0]  # held amber is no reason to turn red
+  assert run(2, [4, 0]) == [1, 0]  # camera passed: back to the road limit's rule
+  assert run(2, [-20]) == [0]  # a higher limit clears it at once
 
 
 def test_device_info_updates_only_on_first_frame_or_new_service_frame(hud_module, monkeypatch):
@@ -1032,6 +1096,7 @@ def _drive_card_probe(module, monkeypatch, *, limit, light):
   renderer = object.__new__(module.HudRenderer)
   renderer._debug_speed_panel = False
   renderer.speed = 40.0
+  renderer._over_limit = 0
   renderer.is_cruise_set = False
   renderer._engaged = False
   renderer._cruise_gap_levels = module.GAP_LEVELS_MAX
