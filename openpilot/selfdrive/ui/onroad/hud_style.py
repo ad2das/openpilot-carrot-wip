@@ -383,6 +383,16 @@ def clear_of_panels(x: float, y: float, w: float, h: float) -> float:
   return clear_of(panels, x, y, w, h)
 
 
+def beside_panels(x: float, y: float, w: float, h: float, reach: float) -> float:
+  """Return x, moved sideways off a HUD card the centred box would land on, when that takes no more than `reach`."""
+  for bx, by, bw, bh in panels:
+    if x + w / 2 > bx and x - w / 2 < bx + bw and y + h / 2 > by and y - h / 2 < by + bh:
+      to = bx + bw + 12 + w / 2 if x > bx + bw / 2 else bx - 12 - w / 2
+      if abs(to - x) <= reach:
+        return to
+  return x
+
+
 def card(x: float, y: float, w: float, h: float, fill: rl.Color = GLASS, radius: float = 28.0,
          edge: "rl.Color | None" = HAIRLINE, edge_width: float = 2.0) -> None:
   if w <= 0 or h <= 0:

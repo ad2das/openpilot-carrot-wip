@@ -566,6 +566,16 @@ def lead_renderer(**overrides):
     "_carrot_last_lead_roof": None,
     "_carrot_card_pos": None,
     "_carrot_state_figures": ([], (0.0, 0.0)),
+    "_path_offset_z": 1.22,
+    "_car_space_transform": np.array([[960.0, 2648.0, 0.0], [604.0, 0.0, 2648.0], [1.0, 0.0, 0.0]]),
+    "_picture": None,
+    "_picture_place": (1.0, 0.0, 0.0),
+    "_lead_size": model_renderer.LeadSize(),
+    "_lead_size_ok": True,
+    "_lead_place": None,
+    "_lead_pace": np.zeros(3),
+    "_lead_figures_inside": False,
+    "_lead_figures_drop": model_renderer.LEAD_LIFT + model_renderer.LEAD_CARD_H / 2,
   }
   for key, value in {**defaults, **overrides}.items():
     setattr(renderer, key, value)
@@ -684,6 +694,7 @@ def card_renderer(monkeypatch, **state):
   monkeypatch.setattr(model_renderer.ui_state, "is_metric", True)
   monkeypatch.setattr(model_renderer.hs, "clear_of_panels", lambda x, y, w, h: y)
   renderer = lead_renderer(**state)
+  renderer._rect = model_renderer.rl.Rectangle(30, 30, 2100, 1020)
   renderer._type = CardType()
   renderer._float_boxes = []
   renderer._lead_w = 0.0
@@ -825,11 +836,11 @@ def test_state_word_keeps_the_last_figures_only_through_a_short_dropout(monkeypa
   assert renderer._lead_capsule[1] is None
 
 
-def box_renderer(monkeypatch, *, dist=49.0, w=127.0, base=600.0, **state):
-  renderer = card_renderer(monkeypatch, _carrot_lead_dist=dist, _carrot_lead_status=True, _carrot_lead_speed=45.0,
-                           _carrot_path_x=1080, _carrot_path_y=base, _carrot_path_width_px=w,
-                           _carrot_tf_distance=0.0, **state)
-  renderer._rect = model_renderer.rl.Rectangle(30, 30, 2100, 1020)
+def box_renderer(monkeypatch, *, scale=58.0, base=600.0, size=None, **state):
+  renderer = card_renderer(monkeypatch, _carrot_lead_dist=49.0, _carrot_lead_status=True, _carrot_lead_speed=45.0,
+                           _carrot_path_x=1080, _carrot_path_y=base, _carrot_path_width_px=140,
+                           _lead_place=np.array([1080.0, base, scale]), _carrot_tf_distance=0.0, **state)
+  renderer._lead_size.width, renderer._lead_size.height, renderer._lead_size.side, renderer._lead_size.foot = size or (1.85, 1.5, 0.0, 0.0)
   frames = []
   monkeypatch.setattr(model_renderer.hs, "frame", lambda x, y, w, h, width, color, shade=None: frames.append((x, y, w, h, width, color)))
   renderer._draw_path_end_overlay_carrot()
@@ -862,16 +873,108 @@ def test_no_box_without_a_lead(monkeypatch):
   assert renderer._lead_capsule is None
 
 
-@pytest.mark.parametrize("w, base", [(62.0, 570.0), (127.0, 600.0), (311.0, 700.0), (560.0, 870.0), (800.0, 1000.0)])
-def test_the_box_grows_with_the_lead_and_always_leaves_room_for_the_figures(monkeypatch, w, base):
-  renderer, frames = box_renderer(monkeypatch, w=w, base=base, _carrot_radar_track_id=7)
+@pytest.mark.parametrize("scale", [40.0, 58.0, 140.0])
+@pytest.mark.parametrize("size", [(1.7, 1.45, 0.0, 0.0), (1.9, 1.85, 0.3, 0.05), (2.5, 3.6, -0.4, -0.1)])
+def test_the_box_is_as_large_as_the_car(monkeypatch, scale, size):
+  _, frames = box_renderer(monkeypatch, scale=scale, base=600.0, size=size, _carrot_radar_track_id=7)
 
-  _, y, bw, bh, *_ = frames[0]
-  assert model_renderer.LEAD_BOX_MIN <= bw <= model_renderer.LEAD_BOX_MAX_W
-  assert bh <= model_renderer.LEAD_BOX_MAX_H
-  _, mid = renderer._lead_capsule[1][1:3]
-  assert mid - model_renderer.LEAD_CARD_H / 2 >= y + bh
-  assert mid + model_renderer.LEAD_CARD_H / 2 <= 1050  # on screen even right behind a stopped car
+  x, y, w, h, *_ = frames[0]
+  pad = model_renderer.LEAD_BOX_PAD
+  assert w - 2 * pad == pytest.approx(size[0] * scale)
+  assert h - 2 * pad == pytest.approx(size[1] * scale)
+  assert x + w / 2 == pytest.approx(1080.0 + size[2] * scale)
+  assert y + h - pad == pytest.approx(600.0 - size[3] * scale)
+
+
+def test_a_very_far_lead_keeps_a_box_that_can_be_seen(monkeypatch):
+  _, frames = box_renderer(monkeypatch, scale=20.0, base=560.0, _carrot_radar_track_id=7)
+
+  _, _, w, h, *_ = frames[0]
+  assert w == pytest.approx(model_renderer.LEAD_BOX_MIN + 2 * model_renderer.LEAD_BOX_PAD)
+  assert w > h > 0.7 * w
+
+
+@pytest.mark.parametrize("scale, base, inside", [(40.0, 580.0, False), (145.0, 720.0, False), (290.0, 880.0, True), (450.0, 1040.0, True)])
+def test_the_figures_keep_off_the_bottom_row_and_go_inside_a_near_box(monkeypatch, scale, base, inside):
+  renderer, frames = box_renderer(monkeypatch, scale=scale, base=base, _carrot_radar_track_id=7)
+  for _ in range(20):  # they glide there
+    renderer._draw_path_end_overlay_carrot()
+
+  _, y, _, h, *_ = frames[-1]
+  mid = renderer._lead_capsule[1][2]
+  half = model_renderer.LEAD_CARD_H / 2
+  assert y + h <= 1050 - model_renderer.LEAD_FLOOR + 0.01
+  assert (mid + half <= y + h) if inside else (mid - half >= y + h)
+  assert mid + half <= 1050 - 110
+
+
+def test_a_near_box_does_not_flip_its_figures_in_and_out(monkeypatch):
+  renderer, _ = box_renderer(monkeypatch, scale=200.0, base=800.0, _carrot_radar_track_id=7)
+  sides = []
+  for foot in (811.0, 813.0) * 10:
+    renderer._lead_figures_mid_carrot(foot)
+    sides.append(renderer._lead_figures_inside)
+  assert sum(a != b for a, b in zip(sides, sides[1:], strict=False)) <= 1
+
+
+def _place_renderer(**state):
+  renderer = lead_renderer(_carrot_radar_track_id=7, **state)
+  read = []
+  renderer._lead_size = SimpleNamespace(follow=lambda track, dist, now: False, due=lambda now: True, glide=lambda now: None,
+                                        read=lambda patch, now: read.append(patch))
+  return renderer, read
+
+
+def test_the_lead_is_placed_from_the_camera_not_from_the_radar():
+  # The radar measures from the front bumper, 1.52 m ahead of the camera; near cars were drawn too large without it.
+  renderer, _ = _place_renderer()
+  renderer._update_lead_place_carrot(8.48, 0.5, 0.0, 1.0)
+
+  x, foot, scale = renderer._lead_place
+  assert scale == pytest.approx(2648.0 / 10.0)
+  assert x == pytest.approx(960.0 + 0.5 * scale)
+  assert foot == pytest.approx(604.0 + 1.22 * scale)
+
+
+def test_the_size_is_read_where_the_picture_shows_the_lead(monkeypatch):
+  asked = []
+  monkeypatch.setattr(model_renderer, "window", lambda *args: asked.append(args) or "patch")
+  frame = SimpleNamespace(data=b"", width=1928, height=1208, stride=2048)
+  renderer, read = _place_renderer(_picture=frame, _picture_place=(1.1, 20.0, -70.0))
+  renderer._update_lead_place_carrot(24.96, 0.0, 0.0, 1.0)
+
+  x, foot, scale = renderer._lead_place
+  assert read == ["patch"]
+  assert asked[0][1:4] == (1928, 1208, 2048)
+  assert asked[0][4:] == pytest.approx(((x - 20.0) / 1.1, (foot + 70.0) / 1.1, scale / 1.1))
+
+
+def test_a_picture_that_cannot_be_read_costs_the_size_not_the_screen(monkeypatch):
+  tries = []
+  def broken(*args):
+    tries.append(args)
+    raise ValueError("no picture")
+  monkeypatch.setattr(model_renderer, "window", broken)
+  monkeypatch.setattr(model_renderer.cloudlog, "exception", lambda *args: None)
+  renderer, _ = _place_renderer(_picture=SimpleNamespace(data=b"", width=1928, height=1208, stride=2048))
+  for now in (1.0, 2.0, 3.0):
+    renderer._update_lead_place_carrot(25.0, 0.0, 0.0, now)
+
+  assert len(tries) == 1 and renderer._lead_place is not None
+
+
+def test_the_box_keeps_up_with_a_lead_moving_across_the_screen():
+  renderer, _ = _place_renderer()
+  for i in range(60):  # 1.5 m/s sideways at 20 m
+    renderer._update_lead_place_carrot(20.0, 0.075 * i, 0.0, 1.0 + 0.05 * i)
+  behind = 960.0 + 0.075 * 59 * 2648.0 / 21.52 - renderer._lead_place[0]
+  assert abs(behind) < 6.0  # px
+
+
+def test_a_lead_beside_or_behind_the_camera_has_no_place():
+  renderer, _ = _place_renderer()
+  renderer._update_lead_place_carrot(-3.0, 0.0, 0.0, 1.0)
+  assert renderer._lead_place is None
 
 
 def _signal_wait_renderer(monkeypatch):
@@ -1114,6 +1217,18 @@ def test_speed_tag_keeps_label_within_reach(monkeypatch):
   assert result is not None
   assert result[:2] == spot
   assert len(renderer._float_boxes) == 1
+
+
+@pytest.mark.parametrize("lead_box, x, y, hidden", [
+  ((900.0, 400.0, 200.0, 180.0), 1000.0, 450.0, True),  # a second echo of the lead, or the car it hides
+  ((900.0, 400.0, 200.0, 180.0), 1130.0, 450.0, False),  # beside the lead
+  ((900.0, 400.0, 200.0, 180.0), 1000.0, 380.0, False),  # looks over its roof
+  (None, 1000.0, 450.0, False),
+])
+def test_no_speed_tag_points_into_the_lead(lead_box, x, y, hidden):
+  renderer = speed_tag_renderer()
+  renderer._lead_box = lead_box
+  assert renderer._behind_lead_carrot(x, y) == hidden
 
 
 @pytest.mark.parametrize("track, expected", [

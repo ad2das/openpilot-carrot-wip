@@ -4,6 +4,7 @@ import time
 import numpy as np
 
 from openpilot.selfdrive.ui.onroad import hud_style as hs
+from openpilot.selfdrive.ui.onroad.lead_size import CAMERA_BEHIND_RADAR, LeadSize, window
 from openpilot.selfdrive.ui.onroad.tlv_overlay import TlvOverlay
 from openpilot.selfdrive.ui.onroad.path_geometry import project_path, sample_path
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
@@ -12,6 +13,7 @@ from openpilot.cereal import messaging, car, log
 from dataclasses import dataclass, field
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
+from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.vision_status import blindspot_source_packet, blindspot_sources
@@ -70,13 +72,11 @@ LEAD_CLOSE_MIN_VREL = 1.0  # m/s closing speed below which time-to-contact is no
 LEAD_TREND_ON = 3.0 / 3.6  # m/s relative speed that switches the tint on
 LEAD_TREND_OFF = 1.5 / 3.6  # m/s relative speed below which it returns to white
 LEAD_TREND_EMA = 0.85  # per-frame smoothing of the relative speed
-# The box, in projected widths (one is 2.4 m): loose around a car, about a truck's width.
-LEAD_BOX_W = 1.12
-LEAD_BOX_ASPECT = 0.92
-LEAD_BOX_MIN = 136.0  # px: a far lead keeps a box wide enough to read at a glance
-LEAD_BOX_MAX_W, LEAD_BOX_MAX_H = 520.0, 430.0  # a lead right in front keeps clear of the drive and trip blocks
-LEAD_BOX_FOOT = 240.0  # px kept free under the box, for the lead's figures
-LEAD_BOX_DROP = 0.1  # box foot below the projected road point (the bumper), in lead widths
+# The box has the size of the car itself (see lead_size.py).
+LEAD_BOX_PAD = 8.0  # px between the car and the line round it
+LEAD_BOX_MIN = 64.0  # px: a very far lead keeps a box that can still be seen
+LEAD_BOX_STEP, LEAD_BOX_PACE = 0.25, 0.035  # per-frame pull of the box to the lead's place and of its pace to the lead's
+LEAD_FLOOR = 170.0  # px over the foot of the screen, kept for the set speed and the trip: a near lead's box ends there
 LEAD_BOX_STROKE, LEAD_BOX_STROKE_CLOSING = 6.0, 10.0
 LEAD_BOX_SHADE = rl.Color(0, 0, 0, 120)
 LEAD_ROOF = 0.7  # a state word's anchor over the path end, in lead widths: about 1.7 m, a car/SUV roof
@@ -178,6 +178,14 @@ class ModelRenderer(Widget):
     self._car_space_transform = transform.astype(np.float32)
     self._transform_dirty = True
 
+  def set_picture(self, frame) -> None:
+    """The camera frame on screen, for reading the lead's size."""
+    self._picture = frame
+
+  def set_picture_place(self, zoom: float, x: float, y: float) -> None:
+    """Where that frame is drawn: screen = zoom * pixel + (x, y)."""
+    self._picture_place = (zoom, x, y)
+
   def set_tlv_pixel_transform(self, matrix: np.ndarray) -> None:
     """W136: fcam full-frame pixel -> screen homography for the TLV overlay."""
     self._tlv_overlay.set_pixel_transform(matrix)
@@ -230,6 +238,7 @@ class ModelRenderer(Widget):
     timing.start()
     # Floating labels claim screen boxes in priority order: the lead readout first, then radar tags.
     self._float_boxes = []
+    self._lead_box = None
     self._ar_box = None
     self._lead_capsule = None
     timing.call('path', self._draw_path_carrot, sm)
@@ -522,6 +531,15 @@ class ModelRenderer(Widget):
     self._carrot_state_figures: tuple[list, tuple[float, float]] = ([], (0.0, 0.0))  # the lead's last figures and spot
     self._carrot_card_pos = None
 
+    self._picture = None
+    self._picture_place = (1.0, 0.0, 0.0)
+    self._lead_size = LeadSize()
+    self._lead_size_ok = True
+    self._lead_place = None  # the lead's road point on the screen (x, y) and the pixels a metre takes there
+    self._lead_pace = np.zeros(3)  # how much these change a frame
+    self._lead_figures_inside = False
+    self._lead_figures_drop = LEAD_LIFT + LEAD_CARD_H / 2  # the figures' middle below the foot of the box
+
     self._carrot_radar_track_id = -1
     self._carrot_lead_status = False
     self._carrot_lead_dist = 0.0
@@ -532,6 +550,7 @@ class ModelRenderer(Widget):
     self._carrot_lead_trend = 0
     self._lead_w = 0.0
     self._float_boxes: list[tuple[float, float, float, float]] = []
+    self._lead_box: tuple[float, float, float, float] | None = None
     self._lead_capsule = None
     self._carrot_x_state = 0
     self._carrot_traffic_state = 0
@@ -870,7 +889,9 @@ class ModelRenderer(Widget):
       self._carrot_lead_vrel = self._carrot_lead_vrel * LEAD_TREND_EMA + v_rel * (1.0 - LEAD_TREND_EMA)
       self._carrot_lead_trend = self._lead_trend_next(self._carrot_lead_trend, self._carrot_lead_vrel)
       self._carrot_lead_status = True
+      self._update_lead_place_carrot(max_distance, y, z, time.monotonic())
     else:
+      self._lead_place = None
       self._carrot_lead_closing = False
       self._carrot_lead_trend = 0
     self._update_card_on_lead_carrot(self._carrot_lead_status, time.monotonic())
@@ -1012,12 +1033,52 @@ class ModelRenderer(Widget):
   def _lead_card_width(cols) -> float:
     return 2.0 * LEAD_PAD + sum(col[2] for col in cols) + (len(cols) - 1) * (2.0 * LEAD_DIV_GAP + 1.5)
 
-  def _lead_box_carrot(self, x: float, base: float, w: float) -> tuple[float, float, float, float]:
-    """The box around the lead: (left, top, width, height), from its road point and projected width."""
-    bw = float(np.clip(w * LEAD_BOX_W, LEAD_BOX_MIN, LEAD_BOX_MAX_W))
-    bh = min(bw * LEAD_BOX_ASPECT, LEAD_BOX_MAX_H)
-    foot = min(base + w * LEAD_BOX_DROP, self._rect.y + self._rect.height - LEAD_BOX_FOOT)
-    return x - bw / 2, foot - bh, bw, bh
+  def _update_lead_place_carrot(self, dist: float, y: float, z: float, now: float) -> None:
+    """Where the lead stands on the screen, and now and then a look at its size in the camera picture."""
+    x, z = dist + CAMERA_BEHIND_RADAR, z + float(self._path_offset_z)
+    points = self._car_space_transform @ np.array([(x, x), (y - 0.5, y + 0.5), (z, z)])
+    if min(points[2]) < 0.5:
+      self._lead_place = None
+      return
+    (left, right), (foot_left, foot_right) = points[:2] / points[2]
+    cx, foot, scale = place = np.array([(left + right) / 2.0, (foot_left + foot_right) / 2.0, right - left])
+    if self._lead_size.follow(self._carrot_radar_track_id, dist, now) or self._lead_place is None:
+      self._lead_place, self._lead_pace = place, np.zeros(3)
+    else:
+      # Following its pace too keeps the box on the car through a bend while the radar's own wobble is smoothed away.
+      ahead = self._lead_place + self._lead_pace
+      self._lead_place = ahead + LEAD_BOX_STEP * (place - ahead)
+      self._lead_pace = self._lead_pace + LEAD_BOX_PACE * (place - ahead)
+
+    frame = self._picture
+    if frame is not None and self._lead_size_ok and self._lead_size.due(now):
+      zoom, x0, y0 = self._picture_place
+      try:
+        self._lead_size.read(window(frame.data, frame.width, frame.height, frame.stride,
+                                    (cx - x0) / zoom, (foot - y0) / zoom, scale / zoom), now)
+      except Exception:
+        # The size of an ordinary car is good enough to drive with; the screen must not stop for this.
+        self._lead_size_ok = False
+        cloudlog.exception("lead size: reading the picture failed")
+    self._lead_size.glide(now)
+
+  def _lead_box_carrot(self) -> tuple[float, float, float, float]:
+    """The box around the lead as large as the car itself: (left, top, width, height)."""
+    cx, foot, scale = (float(v) for v in self._lead_place)
+    size = self._lead_size
+    w = size.width * scale
+    scale_up = max(1.0, LEAD_BOX_MIN / max(w, 1.0))
+    w, h = w * scale_up + 2.0 * LEAD_BOX_PAD, size.height * scale * scale_up + 2.0 * LEAD_BOX_PAD
+    top = foot - size.foot * scale + LEAD_BOX_PAD - h
+    return cx + size.side * scale - w / 2.0, top, w, min(h, max(self._rect.y + self._rect.height - LEAD_FLOOR - top, w * 0.3))
+
+  def _lead_figures_mid_carrot(self, car_foot: float) -> float:
+    """The figures stand under the box, or inside it at its foot when the lead is too near to leave room below."""
+    under = LEAD_LIFT + LEAD_CARD_H / 2
+    spare = self._rect.y + self._rect.height - LEAD_FLOOR - (car_foot + under)
+    self._lead_figures_inside = spare < (40.0 if self._lead_figures_inside else 0.0)
+    self._lead_figures_drop += ((-under if self._lead_figures_inside else under) - self._lead_figures_drop) * 0.3
+    return car_foot + self._lead_figures_drop
 
   def _layout_lead_capsule_carrot(self, cx: float, car_top: float, car_foot: float) -> None:
     """The lead's figures under its box; what our car is doing (a state word) on a plate above it."""
@@ -1048,7 +1109,10 @@ class ModelRenderer(Widget):
       target = self._lead_card_width(cols)
       # A figure gaining a digit widens the slot at once; losing one eases it back.
       self._lead_w = target if self._lead_w < target or self._lead_w - target > 160.0 else self._lead_w * 0.7 + target * 0.3
-      mid = hs.clear_of_panels(cx, car_foot + LEAD_LIFT + LEAD_CARD_H / 2, self._lead_w, LEAD_CARD_H)
+      mid = self._lead_figures_mid_carrot(car_foot)
+      if self._lead_figures_inside:
+        cx = hs.beside_panels(cx, mid, self._lead_w, LEAD_CARD_H, 160.0)
+      mid = hs.clear_of_panels(cx, mid, self._lead_w, LEAD_CARD_H)
       self._float_boxes.append((cx - self._lead_w / 2, mid - LEAD_CARD_H / 2, self._lead_w, LEAD_CARD_H))
       figures = (cols, cx, mid, self._lead_w)
     else:
@@ -1125,18 +1189,19 @@ class ModelRenderer(Widget):
 
     self._draw_tf_marker_carrot()
 
-    if not self._carrot_lead_status:
+    if not self._carrot_lead_status or self._lead_place is None:
       self._layout_lead_capsule_carrot(x, base - w * LEAD_ROOF, base)
       return
 
     # One box, around the lead alone: a second one for the car beyond it would overlap this one.
     # Its colour is what sees the lead: neutral for the stock radar, amber for a radar track, blue for the camera
     # alone; red and heavier only while closing in fast.
-    left, top, bw, bh = self._lead_box_carrot(x, base, w)
+    left, top, bw, bh = self._lead_box_carrot()
     stroke = LEAD_BOX_STROKE_CLOSING if self._carrot_lead_closing else LEAD_BOX_STROKE
     hs.frame(left, top, bw, bh, stroke, self._lead_stroke_carrot(), LEAD_BOX_SHADE)
-    self._float_boxes.append((left, top, bw, bh))
-    self._layout_lead_capsule_carrot(x, top, top + bh)
+    self._lead_box = left, top, bw, bh
+    self._float_boxes.append(self._lead_box)
+    self._layout_lead_capsule_carrot(left + bw / 2.0, top, top + bh)
 
 
   def _draw_tf_marker_carrot(self):
@@ -1551,6 +1616,8 @@ class ModelRenderer(Widget):
 
         roof = self._map_to_screen(d_rel, -y_rel, road_z - 1.45)
         roof_x, roof_y = roof if roof is not None else (x, y - 60.0)
+        if self._behind_lead_carrot(roof_x, roof_y):
+          continue
         box = self._draw_speed_tag_carrot(roof_x, roof_y, speed_text, ring, d_rel)
 
         if self._carrot_show_radar_info >= 2 and box is not None:
@@ -1583,6 +1650,13 @@ class ModelRenderer(Widget):
       return True
     lead_d = float(lead_one.dRel)
     return abs(float(track.dRel) - lead_d) < max(2.5, 0.08 * lead_d) and abs(float(track.yRel) - float(lead_one.yRel)) < 1.5
+
+  def _behind_lead_carrot(self, x: float, y: float) -> bool:
+    """A track inside the lead's box is part of the lead or hidden by it: a tag would point at the wrong car."""
+    if self._lead_box is None:
+      return False
+    left, top, w, h = self._lead_box
+    return left < x < left + w and top < y < top + h
 
   def _draw_speed_tag_carrot(self, x: float, y: float, text: str, ring: "rl.Color | None", d_rel: float):
     """Speed tag above a tracked car's roof: the figure on a soft shade, the radar state as a dot before it.

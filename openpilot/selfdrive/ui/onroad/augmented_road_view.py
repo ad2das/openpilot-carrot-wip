@@ -134,6 +134,7 @@ class AugmentedRoadView(CameraView):
       # Draw the model overlay only with the camera view
       _t = time.monotonic()
       self._hud_renderer.draw_shades(self._content_rect)
+      self.model_renderer.set_picture(self.frame)
       timing.call('model', self.model_renderer.render, self._content_rect)
       model_ms = (time.monotonic() - _t) * 1000.0
     _t = time.monotonic()
@@ -281,6 +282,7 @@ class AugmentedRoadView(CameraView):
       [0.0, 0.0, 1.0]
     ])
     self.model_renderer.set_transform(video_transform @ calib_transform)
+    self.model_renderer.set_picture_place(zoom, float(video_transform[0, 2]), float(video_transform[1, 2]))
     # W136: fcam full-frame pixel -> screen homography for the TLV overlay.
     self.model_renderer.set_tlv_pixel_transform(
       tlv_pixel_transform(
