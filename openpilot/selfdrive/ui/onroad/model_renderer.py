@@ -56,10 +56,9 @@ PATH_PALETTE = (
 )
 PATH_FILL_ALPHA = 150
 BRAKE_RGB = (255, 69, 58)
-# The path as a ribbon of light (modes 9 and up): narrower than the car, so that it runs between the readouts at the
-# bottom of the view, and gone where the lead's figures begin.
+# The path as a ribbon of light (modes 9 and up): as wide as the car, and gone where the lead's figures begin.
 RIBBON_ROWS = 2.0 * 1.07 ** np.arange(60)  # m ahead of the car: even steps on the screen
-RIBBON_INSET = 0.23  # share of the car's width left clear on each side
+CAR_WIDTH = 1.9  # m, body without mirrors
 RIBBON_SHORT, RIBBON_FULL = 0.08, 0.22  # visible length, as a share of the view: nothing below the first, full strength from the second
 RIBBON_PACE = 0.25  # per-frame pull of the far end when a lead comes or goes
 LANE_WHITE = (240, 243, 247)
@@ -928,8 +927,8 @@ class ModelRenderer(Widget):
     tf_idx = self._get_path_length_idx(line[:, 0], self._carrot_tf_distance)
     tf_y = float(line[tf_idx, 1])
     tf_z = float(line[tf_idx, 2])
-    self._carrot_tf_left = self._map_to_screen(self._carrot_tf_distance, tf_y - 1.0, tf_z + 1.22)
-    self._carrot_tf_right = self._map_to_screen(self._carrot_tf_distance, tf_y + 1.0, tf_z + 1.22)
+    self._carrot_tf_left = self._map_to_screen(self._carrot_tf_distance, tf_y - 1.0, tf_z + self._path_offset_z)
+    self._carrot_tf_right = self._map_to_screen(self._carrot_tf_distance, tf_y + 1.0, tf_z + self._path_offset_z)
 
   def _update_end_anchor_carrot(self, distance: float, y: float, z: float) -> None:
     """Smoothed roof point over the path end, built like the lead anchor but never moved by a lead."""
@@ -1759,7 +1758,10 @@ class ModelRenderer(Widget):
       self._path.projected_points = self._build_path_polygon_update_line_data_dist_carrot(model_position, self._carrot_show_path_width, 1.22, 1.22, max_distance, False)
     else:
       rows = np.append(RIBBON_ROWS[RIBBON_ROWS < max_distance], max_distance)
-      self._path.projected_points = project_path(sample_path(model_position, rows), self._carrot_show_path_width, 1.22, 1.22,
+      # On the road as the camera sees it: at its calibrated height the ribbon is as wide as the car really is.
+      z = float(self._path_offset_z)
+      width = CAR_WIDTH / (1.0 + z / 1.5)  # project_path widens its unit path with z
+      self._path.projected_points = project_path(sample_path(model_position, rows), width, z, z,
                                                  self._car_space_transform, self._clip_region, False)
 
     return self._path.projected_points.size != 0
@@ -1797,8 +1799,6 @@ class ModelRenderer(Widget):
     if strength <= 0.02:
       return
     rgb = self._path_rgb_carrot(color_idx, brake_valid)
-    inset = (right - left) * RIBBON_INSET
-    left, right = left + inset, right - inset
     if not self._path_ribbon.draw(left, right, rgb, strength, near, far):
       fill = int(150 * strength)
       hs.vertical_gradient(hs.front_facing(np.concatenate([left, right[::-1]])), far, near,

@@ -329,7 +329,7 @@ Negative relative speed means the gap is closing; positive relative speed means 
 
 An APN label remaining in the `ShowRouteInfo` description refers to route-input state. It is not an indication that CarrotMan or CarrotLink is supported.
 
-`ShowPathMode` (laneless) and `ShowPathModeLane` (lane mode) draw the same ribbon of light for every value from `9` to `15`. Its rims are bright and its middle is clear, so the road stays visible, and it ends below the lead vehicle's figures. It turns red while braking and disappears when stopped right behind a lead. This changes only the display, with no effect on vehicle control.
+`ShowPathMode` (laneless) and `ShowPathModeLane` (lane mode) draw the same ribbon of light for every value from `9` to `15`. It is as wide on the road as the car itself (about 1.9 m). Its rims are bright and its middle is clear, so the road stays visible, and it ends below the lead vehicle's figures. It turns red while braking and disappears when stopped right behind a lead. This changes only the display, with no effect on vehicle control.
 
 `ShowCameraWithCluster=0` keeps the existing default: while the external HUD is connected, the on-device camera is hidden. Set it to `1` to show the on-device camera video.
 

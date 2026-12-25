@@ -38,7 +38,7 @@ void main() {
 
 SMOOTH = 3.0  # px drawn past each rim, for the shader to blend the outline
 ROW_STEP = 8.0  # px between two drawn rows: closer ones cannot be told apart
-NEAR_FADE, FAR_FADE = 170.0, 230.0  # px over which the ribbon comes up at our car and dissolves ahead
+NEAR_FADE, FAR_FADE = 280.0, 230.0  # px over which the ribbon comes up at our car and dissolves ahead
 _RL_QUADS = 7
 
 
@@ -89,7 +89,7 @@ class PathRibbon:
     near = [c / 255.0 for c in rgb]
     self._set("nearColor", [*near, strength])
     self._set("farColor", [*(c + (1.0 - c) * 0.2 for c in near), strength])
-    self._set("span", [height - y_near, height - y_far, min(NEAR_FADE, length * 0.36), min(FAR_FADE, length * 0.45)])
+    self._set("span", [height - y_near, height - y_far, min(NEAR_FADE, length * 0.5), min(FAR_FADE, length * 0.45)])
 
     rows = thin_rows(left, right, y_far)
     lefts, rights = left[rows].tolist(), right[rows].tolist()

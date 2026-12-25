@@ -317,11 +317,40 @@ def test_ribbon_runs_from_the_bottom_of_the_view_to_the_end_of_the_path(model_re
   (left, right, rgb, strength, near, far), braking = drawn
   assert (rgb, strength, near, far) == (module.PATH_PALETTE[3], 1.0, 1000.0, 100.0)
   assert braking[2] == module.BRAKE_RGB
-  # Narrower than the car by the same share on both sides, on every row.
+  # Its rims are the car's sides, on every row.
   pts = renderer._path.projected_points
-  full_left, full_right = pts[:6], pts[::-1][:6]
-  np.testing.assert_allclose((left - full_left)[:, 0], (full_right - full_left)[:, 0] * module.RIBBON_INSET, rtol=1e-5)
-  np.testing.assert_allclose((full_right - right)[:, 0], (full_right - full_left)[:, 0] * module.RIBBON_INSET, rtol=1e-5)
+  np.testing.assert_array_equal(left, pts[:6])
+  np.testing.assert_array_equal(right, pts[::-1][:6])
+
+
+@pytest.mark.parametrize("camera_height", [1.21, 1.41])
+def test_ribbon_is_as_wide_as_the_car_on_the_road(model_renderer_module, camera_height):
+  module = model_renderer_module
+  renderer = object.__new__(module.ModelRenderer)
+  x = np.linspace(0.0, 100.0, 33)
+  raw = np.column_stack((x, 0.002 * x ** 2, np.zeros_like(x))).astype(np.float32)
+  renderer._path = module.ModelPoints(raw_points=raw)
+  renderer._path_offset_z = camera_height
+  focal, cx, cy = 2600.0, 1080.0, 500.0
+  renderer._car_space_transform = np.array([[cx, focal, 0.0], [cy, 0.0, focal], [1.0, 0.0, 0.0]], dtype=np.float32)
+  renderer._clip_region = module.rl.Rectangle(-500.0, -500.0, 3160.0, 2080.0)
+  renderer._carrot_show_path_mode_normal, renderer._carrot_show_path_color_normal = 9, 13
+
+  class SubMaster:
+    valid = {"modelV2": True, "carState": True, "lateralPlan": False}
+
+    def __getitem__(self, key):
+      return {"controlsState": SimpleNamespace(activeLaneLine=False), "selfdriveState": SimpleNamespace(enabled=True)}[key]
+
+  assert renderer._make_path_data_carrot(SubMaster())
+  pts = renderer._path.projected_points
+  half = len(pts) // 2
+  left, right = pts[:half], pts[::-1][:half]
+  # Back from the screen to the road below the camera.
+  ahead = focal * camera_height / (left[:, 1] - cy)
+  assert half > 20 and ahead[0] < 6.0 and ahead[-1] > 90.0
+  np.testing.assert_allclose((right - left)[:, 0] * ahead / focal, module.CAR_WIDTH, rtol=2e-3)
+  np.testing.assert_allclose(((right + left)[:, 0] / 2 - cx) * ahead / focal, np.interp(ahead, x, raw[:, 1]), atol=0.02)
 
 
 def test_ribbon_ends_below_the_figures_of_the_lead(model_renderer_module):
