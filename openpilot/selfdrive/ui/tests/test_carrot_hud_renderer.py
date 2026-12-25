@@ -407,7 +407,7 @@ def test_drive_card_uses_one_limit_snapshot_and_keeps_draw_order(hud_module, mon
   def limit_state():
     limit_reads.append(True)
     calls.append("limit")
-    return 0, False, False
+    return 0, False
 
   monkeypatch.setattr(renderer, "_limit_state", limit_state)
   monkeypatch.setattr(renderer, "_traffic_light", lambda: calls.append("light"))
@@ -454,7 +454,7 @@ def _drive_block_colours(module, monkeypatch, *, gear="D", cruise="--"):
   renderer._type = SimpleNamespace(width=lambda text, size, weight, spacing=0.0: float(len(text) * 10), draw=draw, draw_mid=draw)
   monkeypatch.setattr(renderer, "_cruise_text", lambda: cruise)
   monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
-  monkeypatch.setattr(renderer, "_limit_state", lambda: (0, False, False))
+  monkeypatch.setattr(renderer, "_limit_state", lambda: (0, False))
   monkeypatch.setattr(renderer, "_traffic_light", lambda: None)
   monkeypatch.setattr(renderer, "_override_chip", lambda: None)
   monkeypatch.setattr(renderer, "_get_gear_text", lambda: gear)
@@ -494,7 +494,7 @@ def test_speed_turns_amber_a_little_over_the_limit_and_red_well_over_it(hud_modu
   )
   monkeypatch.setattr(renderer, "_cruise_text", lambda: "--")
   monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
-  monkeypatch.setattr(renderer, "_limit_state", lambda: (limit, camera, False))
+  monkeypatch.setattr(renderer, "_limit_state", lambda: (limit, camera))
   monkeypatch.setattr(renderer, "_traffic_light", lambda: None)
   monkeypatch.setattr(renderer, "_override_chip", lambda: None)
   monkeypatch.setattr(renderer, "_get_gear_text", lambda: "D")
@@ -1186,7 +1186,7 @@ def _drive_card_probe(module, monkeypatch, *, limit, light):
   )
   monkeypatch.setattr(renderer, "_cruise_text", lambda: "--")
   monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
-  monkeypatch.setattr(renderer, "_limit_state", lambda: (limit, False, False))
+  monkeypatch.setattr(renderer, "_limit_state", lambda: (limit, False))
   monkeypatch.setattr(renderer, "_traffic_light", lambda: light)
   monkeypatch.setattr(renderer, "_override_chip",
                       lambda: ("accel", "50", module.hs.LIVE_GREEN, False))
@@ -1195,10 +1195,10 @@ def _drive_card_probe(module, monkeypatch, *, limit, light):
   monkeypatch.setattr(renderer, "_get_driving_mode_text_and_color", lambda: ("", module.hs.TEXT))
 
   # Record the sign centre and the light capsule. The stub raylib has no
-  # draw_circle_gradient, so the real sign is not replayed; only its x matters.
+  # textures, so the real sign is not replayed; only its x matters.
   real_card = module.hs.card
 
-  def sign(cx, cy, value, type_, k=1.0, glow_alarm=False):
+  def sign(cx, cy, value, type_, radius):
     probed["sign_x"].append(cx)
 
   # The light's backing capsule is the only card filled with translucent black,
@@ -1226,6 +1226,24 @@ def _drive_card_probe(module, monkeypatch, *, limit, light):
 
   renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
   return probed
+
+
+def test_limit_sign_is_centred_and_its_figures_stay_inside_the_ring(hud_module, monkeypatch):
+  module, _ = hud_module
+  hs, discs, figures = module.hs, [], []
+  monkeypatch.setattr(hs, "_sign_disc", lambda radius: SimpleNamespace(width=224, height=224))
+  monkeypatch.setattr(hs.rl, "draw_texture", lambda tex, x, y, color: discs.append((x, y)), raising=False)
+  type_ = SimpleNamespace(draw=lambda text, x, baseline, size, color, *args, **kwargs: figures.append((text, x, baseline, size, color)))
+  for value in ("30", "80", "100", "110"):
+    hs.regulatory_sign(620.4, 300.2, value, type_, 98)
+  assert discs == [(620 - 112, 300 - 112)] * 4
+  face = 98 * (1 - hs.SIGN_RING_W)
+  for text, x, baseline, size, color in figures:
+    cap = size * hs.INTER_CAP
+    assert x == 620 and baseline - cap / 2 == pytest.approx(300)
+    assert color == hs.SIGN_INK
+    width = size * {2: 1.02, 3: 1.42}[len(text)]  # measured on the renders ("80", "100")
+    assert (width / 2) ** 2 + (cap / 2) ** 2 < (face - 3) ** 2, text
 
 
 def test_traffic_light_never_resizes_the_speed_or_moves_the_limit_sign(hud_module, monkeypatch):

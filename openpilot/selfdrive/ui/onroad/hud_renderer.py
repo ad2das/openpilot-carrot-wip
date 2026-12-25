@@ -752,14 +752,13 @@ class HudRenderer(Widget):
 
   # ---- speed limit / signals --------------------------------------------------------------------
 
-  def _limit_state(self) -> tuple[int, bool, bool]:
-    """(limit in display units, enforcement camera, camera alarm)."""
+  def _limit_state(self) -> tuple[int, bool]:
+    """(limit in display units, enforcement camera)."""
     x_spd_limit, x_sign_type, road_limit_speed = self._get_speed_limit_info()
     camera = x_spd_limit > 0 and x_sign_type != 22
     limit = x_spd_limit if camera else road_limit_speed
     limit_display = int(limit if ui_state.is_metric else limit * KM_TO_MILE + 0.5) if limit > 0 else 0
-    alarm = x_spd_limit > 0 and x_sign_type not in (22, 4)
-    return limit_display, camera, alarm
+    return limit_display, camera
 
   @staticmethod
   def _over_limit_next(level: int, over: float, camera: bool) -> int:
@@ -817,7 +816,7 @@ class HudRenderer(Widget):
     cruise_text = self._cruise_text()
     self._update_cruise_speed_animation(cruise_text)
     engaged = cruise_text != "--"
-    limit, camera, alarm = self._limit_state()
+    limit, camera = self._limit_state()
     light = self._traffic_light()
     sign_x = x + SIGN_X
 
@@ -856,10 +855,7 @@ class HudRenderer(Widget):
     t.draw(speed_text, x - 4, y + SPEED_BASE, size, speed_color, hs.BOLD, shadow=True, spacing=-9 * size / SPEED_SIZE)
 
     if limit > 0:
-      if alarm:
-        pulse = 0.5 + 0.5 * math.sin(time.monotonic() * 2.0 * math.pi)
-        hs.glow(sign_x, y + SIGN_Y, 124 * SIGN_R / 86, hs.rgba(255, 69, 58, int(90 + 90 * pulse)))
-      hs.regulatory_sign(sign_x, y + SIGN_Y, str(limit), t, SIGN_R / 86)
+      hs.regulatory_sign(sign_x, y + SIGN_Y, str(limit), t, SIGN_R)
     if light:
       ly, light_x = y + LIGHT_MID, sign_x - LIGHT_W / 2
       hs.card(light_x, ly - LIGHT_H / 2, LIGHT_W, LIGHT_H, hs.rgba(0, 0, 0, 225), LIGHT_H / 2, None)
@@ -1322,7 +1318,7 @@ class HudRenderer(Widget):
 
     gx, gy = x + 120, y + (128 if text else 102)
     if camera:
-      hs.regulatory_sign(gx, gy, extra, t, 0.92)
+      hs.regulatory_sign(gx, gy, extra, t, 79)
     elif not hs.maneuver_arrow(turn_info, gx, gy, 1.12 if text else 0.96, hs.LIVE_GREEN if atc else hs.TEXT):
       t.draw_mid(f"감속:{turn_info}", gx, gy, 40, hs.TEXT, hs.BOLD, align=0.5)
 

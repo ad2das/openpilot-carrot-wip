@@ -467,6 +467,8 @@ LABEL_AMBER = rgba(255, 179, 64)
 SIGN_RING = rgba(229, 38, 45)
 SIGN_FACE = rgba(246, 247, 249)
 SIGN_INK = rgba(17, 17, 17)
+SIGN_RING_W = 0.125  # ring width as a share of the radius
+SIGN_SIZE, SIGN_SIZE_3 = 1.36, 1.02  # figure size per radius, two and three digits
 
 # Named HUD regions for this frame, so later layers (alerts) can sit between them.
 zones: dict[str, tuple[float, float, float, float]] = {}
@@ -887,16 +889,39 @@ def ar_sign(turn_info: int, foot_x: float, foot_y: float, height: float, tint: r
   return x, y, w, height
 
 
-def regulatory_sign(cx: float, cy: float, value: str, type_: Type, k: float = 1.0, glow_alarm: bool = False) -> None:
-  """Korean speed-limit disc: soft shadow, white face, red ring, dark numerals."""
-  if glow_alarm:
-    glow(cx, cy, 124 * k, rgba(255, 69, 58, 150))
-  glow(cx, cy + 4 * k, 100 * k, rgba(0, 0, 0, 120))
-  rl.draw_circle_v(rl.Vector2(cx, cy), 86 * k, SIGN_FACE)
-  rl.draw_ring(rl.Vector2(cx, cy), 66 * k, 84 * k, 0.0, 360.0, 64, SIGN_RING)
-  # Figures as large as the white face allows: the limit is read at a glance, not studied.
-  size = (68 if len(value) >= 3 else 90) * k
-  type_.draw(value, cx, cy + size * INTER_CAP / 2.0, size, SIGN_INK, BOLD, align=0.5, spacing=-2 * k)
+_SIGN_PAD = 14
+_sign_discs: dict[float, rl.Texture] = {}
+
+
+def _sign_disc(radius: float) -> rl.Texture:
+  """Ring and face of a speed sign with a soft dark rim, baked once per size: drawn as circles its edges are stepped."""
+  tex = _sign_discs.get(radius)
+  if tex is None:
+    n = 2 * (math.ceil(radius) + _SIGN_PAD)
+    axis = np.arange(n, dtype=np.float32) + 0.5 - n / 2
+    d = np.hypot(axis[None, :], axis[:, None])
+    out = np.zeros((n, n, 4), dtype=np.float32)
+    # The rim keeps the ring readable on a bright road; it is gone _SIGN_PAD outside the sign.
+    out[..., 3] = 0.45 * np.clip(1.0 - (d - radius) / _SIGN_PAD, 0.0, 1.0) ** 2
+    for edge, color in ((radius, SIGN_RING), (radius * (1.0 - SIGN_RING_W), SIGN_FACE)):
+      cover = np.clip(edge + 0.5 - d, 0.0, 1.0)[..., None]
+      out = out * (1.0 - cover) + np.array([color.r, color.g, color.b, 255], dtype=np.float32) / 255.0 * cover
+    pixels = np.ascontiguousarray(np.clip(out * 255.0 + 0.5, 0, 255).astype(np.uint8))
+    image = rl.gen_image_color(n, n, rl.Color(0, 0, 0, 0))
+    rl.ffi.memmove(image.data, pixels.tobytes(), pixels.nbytes)
+    tex = _sign_discs[radius] = rl.load_texture_from_image(image)
+    rl.unload_image(image)
+    rl.set_texture_filter(tex, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+  return tex
+
+
+def regulatory_sign(cx: float, cy: float, value: str, type_: Type, radius: float) -> None:
+  """Korean speed limit sign: black figures as large as the white face allows, inside a red ring."""
+  tex = _sign_disc(radius)
+  cx, cy = round(cx), round(cy)
+  rl.draw_texture(tex, cx - tex.width // 2, cy - tex.height // 2, WHITE)
+  size = radius * (SIGN_SIZE_3 if len(value) >= 3 else SIGN_SIZE)
+  type_.draw(value, cx, cy + size * INTER_CAP / 2.0, size, SIGN_INK, BOLD, align=0.5, spacing=-0.03 * size)
 
 
 def quad(a, b, c, d, color: rl.Color) -> None:
