@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from openpilot.selfdrive.carrot.radar_motion import native
+from openpilot.selfdrive.carrot.radar_motion import front_cutin_risk, native
 
 from openpilot.selfdrive.carrot.radar_motion.predictor import (
   ModelPathProjection,
@@ -234,6 +234,8 @@ class _TrackState:
   cutin_until_s: float = -math.inf
   risk_since_s: float | None = None
   risk_until_s: float = -math.inf
+  entry_since_s: float | None = None
+  entry_until_s: float = -math.inf
   outer_body_ambiguous_until_s: float = -math.inf
   paired_motion_support_until_s: float = -math.inf
   outside_until_s: float = -math.inf
@@ -249,6 +251,8 @@ class _TrackState:
     self.cutin_until_s = -math.inf
     self.risk_since_s = None
     self.risk_until_s = -math.inf
+    self.entry_since_s = None
+    self.entry_until_s = -math.inf
     self.outer_body_ambiguous_until_s = -math.inf
     self.paired_motion_support_until_s = -math.inf
     self.outside_until_s = -math.inf
@@ -453,12 +457,12 @@ def _update_latch(
   time_s: float,
   raw: bool,
   *,
-  risk: bool,
+  kind: str,
   confirmation_s: float,
   hold_s: float,
 ) -> bool:
-  since_name = "risk_since_s" if risk else "cutin_since_s"
-  until_name = "risk_until_s" if risk else "cutin_until_s"
+  since_name = f"{kind}_since_s"
+  until_name = f"{kind}_until_s"
   since = getattr(state, since_name)
   if raw:
     if since is None:
@@ -1455,7 +1459,7 @@ class TrajectoryCutInDetector:
         state,
         time_s,
         raw_cutin,
-        risk=False,
+        kind="cutin",
         confirmation_s=cutin_confirmation_s,
         hold_s=CUTIN_HOLD_S,
       )
@@ -1534,8 +1538,16 @@ class TrajectoryCutInDetector:
         )
       )
 
+      # A front radar alone is too noisy sideways for the rule below: far beside our path it mostly
+      # warned for cars that only wander in their lane. Cars with corner radars keep it as it is.
+      front_only_risk = (
+        point.source == "frontRadar"
+        and not vision_required_front
+        and front_cutin_risk.in_domain(v_ego, point.v_lead)
+      )
       raw_risk = (
         common_ok
+        and (not front_only_risk or front_cutin_risk.near_path(point.d_rel, projection.d_path, point.v_rel))
         and not non_cutin_side_motion
         and front_motion_supported
         and 2.0 < point.d_rel <= 45.0
@@ -1563,7 +1575,7 @@ class TrajectoryCutInDetector:
         state,
         time_s,
         raw_risk,
-        risk=True,
+        kind="risk",
         confirmation_s=max(
           0.0, RISK_CONFIRMATION_S + 0.05 * (3 - self.sensitivity),
         ),
@@ -1583,6 +1595,22 @@ class TrajectoryCutInDetector:
         # action that the vehicle can actually take.
         state.risk_until_s = -math.inf
         predecel_risk = False
+
+      # Its own latch: the rule above judges by forecasts that this one replaces.
+      front_entering = _update_latch(
+        state,
+        time_s,
+        front_only_risk
+        and existence_supported
+        and front_cutin_risk.entering(
+          state.observations, point.d_rel, projection.d_path, point.v_rel, v_ego,
+        )
+        and not sliding_reflection(point.d_rel, projection.d_path, point.v_lead, v_ego, supported_inward_rate),
+        kind="entry",
+        confirmation_s=front_cutin_risk.CONFIRMATION_S + 0.05 * max(0, 3 - self.sensitivity),
+        hold_s=RISK_HOLD_S,
+      )
+      predecel_risk = predecel_risk or (front_entering and point.v_rel < -0.1)
 
       current_path = (
         existence_supported
