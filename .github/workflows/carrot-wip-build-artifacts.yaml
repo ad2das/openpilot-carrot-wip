@@ -411,7 +411,14 @@ jobs:
             magic="$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
             [ "$magic" = "7f454c46" ] || continue
             elf_count=$((elf_count + 1))
-            out="$(ldd "$f" 2>&1 || true)"
+            extra=""
+            case "$f" in
+              # AGNOS 20.8 has no Qt 5; nothing builds or loads this old map renderer.
+              ./third_party/maplibre-native-qt/*) continue ;;
+              # The traffic light detector loads these from their own directory.
+              ./third_party/snpe_tlv/larch64/*) extra=":$PWD/third_party/snpe_tlv/larch64" ;;
+            esac
+            out="$(LD_LIBRARY_PATH="$LD_LIBRARY_PATH$extra" ldd "$f" 2>&1 || true)"
             if printf '%s' "$out" | grep -q 'not found'; then
               echo "MISSING LIBS: $f"
               printf '%s\n' "$out" | grep 'not found'
