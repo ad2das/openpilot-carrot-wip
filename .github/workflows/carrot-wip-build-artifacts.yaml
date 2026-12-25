@@ -1,9 +1,13 @@
-# Build the comma 3 / 3X (AGNOS 19.8-carrot-bt1) device outputs for every
-# carrot-wip commit and publish them as a downloadable artifact, so the device
-# can install the update target at boot instead of compiling.
+# Build the comma 3X / 4 device outputs for every carrot-wip commit and
+# publish them as a downloadable artifact, so the device can install the update
+# target at boot instead of compiling. The comma 3 stays on an older AGNOS; it
+# rejects the artifact and compiles on the device.
 #
 # The build runs inside the device's own AGNOS system image (the "system"
-# partition from openpilot/system/hardware/tici/agnos.json) at the device path
+# partition of openpilot/system/hardware/tici/agnos.json, read from that file at
+# every run: a device refuses an artifact built for another AGNOS version, so a
+# version written down here a second time would silently bring back the on-device
+# build after the next AGNOS update) at the device path
 # /data/openpilot, using the same steps as launch_chffrplus.sh:
 #   bootstrap_runtime_dependencies -> scripts/ensure_params_build.sh -> build.py
 #
@@ -68,10 +72,6 @@ permissions:
   contents: write
 
 env:
-  AGNOS_IMAGE_URL: https://github.com/ajouatom/agnos-builder/releases/download/agnos-19.8-carrot-bt1/system-375c5d22335770ac08750660bb5b29a3331c550d6a9875b35f36b88af792ea44.img.xz
-  AGNOS_IMAGE_SHA256: 077d42186def98025ffad9723774c96f45da10c87cc6fedbc58d0cf4fa65ffd4
-  AGNOS_IMAGE_NAME: system-375c5d22335770ac08750660bb5b29a3331c550d6a9875b35f36b88af792ea44.img.xz
-  AGNOS_VERSION: 19.8-carrot-bt1
   ARTIFACT_RELEASE_TAG: carrot-wip-builds
 
 jobs:
@@ -90,6 +90,23 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Read the device's AGNOS image and version
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          with open('openpilot/system/hardware/tici/agnos.json') as f:
+            system = next(p for p in json.load(f) if p['name'] == 'system')
+          print(f"AGNOS_IMAGE_URL={system['url']}")
+          print(f"AGNOS_IMAGE_SHA256={system['compressed_hash']}")
+          print(f"AGNOS_IMAGE_NAME={system['url'].rsplit('/', 1)[1]}")
+          PY
+          # What the launcher of a comma 3X demands, and compares with the artifact.
+          version="$(sed -n 's/^ *tizi|.*export AGNOS_VERSION="\([^"]*\)".*/\1/p' launch_env.sh)"
+          [ -n "$version" ] || { echo "::error::launch_env.sh names no AGNOS version for the comma 3X"; exit 1; }
+          echo "AGNOS_VERSION=$version" >> "$GITHUB_ENV"
+          echo "AGNOS $version"
 
       - name: Setup working directories
         run: |
@@ -145,9 +162,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/carrot-build-artifacts/scons_cache
-          key: scons-cache-v2-${{ github.run_id }}
+          # SCons does not look at the system's own headers and libraries, so
+          # objects never move from one AGNOS version to another.
+          key: scons-cache-v3-${{ env.AGNOS_VERSION }}-${{ github.run_id }}
           restore-keys: |
-            scons-cache-v2-
+            scons-cache-v3-${{ env.AGNOS_VERSION }}-
 
       - name: Convert AGNOS sparse image to raw
         run: |
@@ -189,6 +208,8 @@ jobs:
           echo "--- merged rootfs ---"
           ls "$AGNOS_ROOT" | head -40
 
+          image_version="$(cat "$AGNOS_ROOT/VERSION")"
+          [ "$image_version" = "$AGNOS_VERSION" ] || { echo "::error::the image is AGNOS $image_version, the launcher wants $AGNOS_VERSION"; exit 1; }
           test -f "$AGNOS_ROOT/TICI" || { echo "::error::AGNOS image has no /TICI; refusing to build for the wrong target"; exit 1; }
           if [ -f "$AGNOS_ROOT/AGNOS" ]; then
             # Hide the device marker for the build; see the header comment.
@@ -489,7 +510,7 @@ jobs:
             export PATH="/usr/local/venv/bin:$PATH"
           fi
           export PYDEPS=/data/openpilot/pydeps
-          export AGNOS_VERSION="19.8-carrot-bt1"
+          export AGNOS_VERSION="$(< /VERSION)"
           cd /data/openpilot
           # tee below writes the simulation log into the work dir; create it
           # first so the pipe never fails and the evidence survives a failure.

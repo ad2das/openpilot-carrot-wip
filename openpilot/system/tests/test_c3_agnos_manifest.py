@@ -68,6 +68,25 @@ def test_launch_declares_both_agnos_versions() -> None:
   assert 'export AGNOS_VERSION="20.8-carrot-bt1"' in launch_env
 
 
+def test_ci_builds_the_artifact_for_the_agnos_the_devices_run(tmp_path) -> None:
+  # A device refuses an artifact of another AGNOS version and compiles everything itself, so the build must take the
+  # image and the version from where the device takes them.
+  yaml = pytest.importorskip("yaml")
+  text = (Path(BASEDIR) / ".github/workflows/carrot-wip-build-artifacts.yaml").read_text(encoding="utf-8")
+  assert "-carrot-bt" not in text
+  steps = yaml.safe_load(text)["jobs"]["build-artifacts"]["steps"]
+  bash = shutil.which("bash")
+  if bash is None or os.name == "nt":
+    pytest.skip("needs a POSIX shell")
+  script = next(step["run"] for step in steps if step["name"] == "Read the device's AGNOS image and version")
+  subprocess.run([bash, "-c", script], cwd=BASEDIR, env={**os.environ, "GITHUB_ENV": str(tmp_path / "env")}, check=True)
+  values = dict(line.split("=", 1) for line in (tmp_path / "env").read_text(encoding="utf-8").splitlines())
+  system = next(partition for partition in _load_manifest("agnos.json") if partition["name"] == "system")
+  assert values["AGNOS_IMAGE_URL"] == system["url"]
+  assert values["AGNOS_IMAGE_SHA256"] == system["compressed_hash"]
+  assert f"agnos-{values['AGNOS_VERSION']}/" in system["url"]
+
+
 @pytest.mark.parametrize(("model", "expected"), [
   ("comma tici", "19.8-carrot-bt1"), ("C3", "19.8-carrot-bt1"),
   ("comma tizi", "20.8-carrot-bt1"), ("C3X", "20.8-carrot-bt1"),

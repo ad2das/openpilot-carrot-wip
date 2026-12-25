@@ -41,7 +41,7 @@ DATA="$WORK/data"
 CACHE="$DATA/carrot_build_cache/$SHA"
 LOG="$WORK/invocations.log"
 STATUS_LOG="$WORK/git_status.log"
-SIM_AGNOS_VERSION="${AGNOS_VERSION:-19.8-carrot-bt1}"
+SIM_AGNOS_VERSION="${AGNOS_VERSION:-$(cat /VERSION)}"
 TAMPERED_VERSION="simulation-other-version"
 
 fail() { echo "SIM FAIL: $*" >&2; exit 1; }
