@@ -20,6 +20,7 @@ import numpy as np
 from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (
   CurveLaneHybrid, CausalMedian, HybridFrame, RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A,
 )
+from openpilot.selfdrive.controls.lib.bend_center import BendCenter
 from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuard
 from openpilot.selfdrive.controls.lib.s_arc_io import SArcShadow
 
@@ -121,6 +122,7 @@ def make_planner(param_value=0, source=None):
     'LaneModelSpeedGuard': LaneModelSpeedGuard,
     'SArcShadow': SArcShadow,
     'LaneCenterBlend': StubLaneCenterBlend,
+    'BendCenter': BendCenter,
     'CurveLaneHybrid': CurveLaneHybrid,
     'CausalMedian': CausalMedian,
     'HybridFrame': HybridFrame,
@@ -170,15 +172,17 @@ def inputs(speed=30.0, start=30.0, end=30.0, lane_speed=1):
   )
   sm = {
     'modelV2': model,
-    'carState': SimpleNamespace(vEgo=speed, useLaneLineSpeed=lane_speed, steeringPressed=False),
+    'carState': SimpleNamespace(vEgo=speed, useLaneLineSpeed=lane_speed, steeringPressed=False,
+                                leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False),
     'controlsState': SimpleNamespace(curvature=0.0, desiredCurvature=0.0),
-    'carControl': SimpleNamespace(latActive=False),
+    'carControl': SimpleNamespace(latActive=False, actuators=SimpleNamespace(torque=0.0)),
     'carrotMan': SimpleNamespace(vTurnSpeed=200),
     'logMonoTime': {'modelV2': 123, 'carState': 122, 'carControl': 121},
     'recv_time': {'modelV2': 0.001},
   }
   sm['all_checks'] = lambda service_list: True
   sm['seen'] = {'carControl': True}
+  sm['alive'] = sm['valid'] = {'liveTracks': False}
   return _Msg(sm)
 
 

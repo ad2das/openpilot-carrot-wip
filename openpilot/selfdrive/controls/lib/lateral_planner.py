@@ -18,6 +18,7 @@ from openpilot.selfdrive.controls.lib.lane_center_blend import (LaneCenterBlend,
                                                                 FIT_HORIZON_S, FIT_MIN_M)
 from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (CurveLaneHybrid, CausalMedian, HybridFrame,
                                                                 RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A)
+from openpilot.selfdrive.controls.lib.bend_center import BendCenter
 from openpilot.selfdrive.controls.lib.s_arc_io import SArcShadow
 from collections import deque
 
@@ -277,6 +278,8 @@ class LateralPlanner:
     self.lane_center_blend_saved = dump_table(self.lane_center_blend.table)
     self.lane_center_blend_save_frame = 0
     self.lane_recenter_assist_enabled = self.params.get_int("LaneRecenterAssist") > 0
+    self.bend_center = BendCenter()  # part of LaneCenterBlend: no setting of its own
+    self.bend_center_errors = 0
 
     # Curve-lane hybrid (SPEC_2B section 2). Its own LanePlanner + LateralMpc + x0: nothing here is
     # shared with P0's plan, and the module-level cost globals are never assigned from this path.
@@ -399,6 +402,21 @@ class LateralPlanner:
     recenter_curvature = float(self.lane_center_blend.recenter_curvature) if rec_enabled else 0.0
     f.k_model = f.dc + float(self.lane_center_blend.curvature) + recenter_curvature
     return f
+
+  def _update_bend_center(self, sm, model_path_x, model_path_y, v_ego, lane_change_active, lat_active):
+    """Back to the lane centre in bends (bend_center.py). Laneless driving with LaneCenterBlend on only."""
+    enabled = self.lane_center_blend_enabled and not self.lanelines_active and not self.useLaneLineMode and lat_active
+    cs = sm['carState']
+    # the raw points: radarState's lists leave out what is behind the nearest thing on a side, a car behind a rail
+    radar = sm.alive['liveTracks'] and sm.valid['liveTracks']
+    objects = [(p.dRel, p.yRel, p.vRel) for p in sm['liveTracks'].points] if radar else []
+    stds = sm['modelV2'].laneLineStds
+    blocked = bool(lane_change_active or cs.steeringPressed or cs.leftBlinker or cs.rightBlinker)
+    self.bend_center.update(enabled, v_ego, self.LP.ll_x, self.LP.lll_y, self.LP.rll_y,
+                            self.LP.lll_prob, self.LP.rll_prob, self.t_idxs, model_path_x, model_path_y,
+                            std=max(stds[1], stds[2]) if len(stds) > 2 else float('nan'), blocked=blocked,
+                            blind_left=cs.leftBlindspot or not radar, blind_right=cs.rightBlindspot or not radar,
+                            objects=objects, torque=sm['carControl'].actuators.torque)
 
   def _reset_curve_hybrid(self):
     """The inert hybrid state: no term, no history, no k_lane (rec_enabled False and error path)."""
@@ -592,6 +610,13 @@ class LateralPlanner:
                                   self.t_idxs, model_path_x, model_path_y,
                                   lane_change_active, sm['carState'].steeringPressed,
                                   recenter_enabled=rec_enabled, lat_active=lat_active)
+    try:
+      self._update_bend_center(sm, model_path_x, model_path_y, v_ego_car, lane_change_active, lat_active)
+    except Exception:
+      self.bend_center_errors += 1
+      if self.bend_center_errors == 1 or self.bend_center_errors % 1000 == 0:
+        cloudlog.exception('bendCenter')
+      self.bend_center.reset()
     self.lane_center_blend_save_frame += 1
     if self.lane_center_blend_save_frame >= int(30.0 / DT_MDL):
       self.lane_center_blend_save_frame = 0
@@ -705,7 +730,8 @@ class LateralPlanner:
                    not self.lanelines_active and not self.useLaneLineMode)
     recenter_curvature = float(self.lane_center_blend.recenter_curvature) if rec_enabled else 0.0
     lateralPlan.laneCenterBlendCurvature = (float(self.lane_center_blend.curvature) + recenter_curvature +
-                                            self.hybrid_curvature)
+                                            self.hybrid_curvature + self.bend_center.curvature)
+    lateralPlan.bendCenterCurvature = float(self.bend_center.curvature)
     lateralPlan.laneCenterBlendOffset = float(self.lane_center_blend.offset)
     lateralPlan.laneCenterBlendWeight = float(self.lane_center_blend.w)
     lateralPlan.laneCenterBlendGates = int(self.lane_center_blend.gates)
