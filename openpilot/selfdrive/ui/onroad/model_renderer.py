@@ -7,6 +7,7 @@ from openpilot.selfdrive.ui.onroad import hud_style as hs
 from openpilot.selfdrive.ui.onroad.lead_size import CAMERA_BEHIND_RADAR, LeadSize, window
 from openpilot.selfdrive.ui.onroad.tlv_overlay import TlvOverlay
 from openpilot.selfdrive.ui.onroad.path_geometry import project_path, sample_path
+from openpilot.selfdrive.ui.onroad.path_ribbon import PathRibbon
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 import pyray as rl
 from openpilot.cereal import messaging, car, log
@@ -55,6 +56,12 @@ PATH_PALETTE = (
 )
 PATH_FILL_ALPHA = 150
 BRAKE_RGB = (255, 69, 58)
+# The path as a ribbon of light (modes 9 and up): narrower than the car, so that it runs between the readouts at the
+# bottom of the view, and gone where the lead's figures begin.
+RIBBON_ROWS = 2.0 * 1.07 ** np.arange(60)  # m ahead of the car: even steps on the screen
+RIBBON_INSET = 0.23  # share of the car's width left clear on each side
+RIBBON_SHORT, RIBBON_FULL = 0.08, 0.22  # visible length, as a share of the view: nothing below the first, full strength from the second
+RIBBON_PACE = 0.25  # per-frame pull of the far end when a lead comes or goes
 LANE_WHITE = (240, 243, 247)
 LANE_YELLOW = (255, 196, 0)
 # Screen-space fade (0 = bottom of the view, 1 = top): opaque underfoot, gone by the horizon.
@@ -511,7 +518,8 @@ class ModelRenderer(Widget):
     self._carrot_tire_trajectory = 0
 
     self._carrot_path_draw_seq = 0.0
-    self._carrot_pos_t = 0.0
+    self._path_ribbon = PathRibbon()
+    self._ribbon_far: float | None = None
 
     self._carrot_path_x = 0
     self._carrot_path_y = 0
@@ -565,8 +573,6 @@ class ModelRenderer(Widget):
 
     self._carrot_colors = [rl.Color(*rgb, PATH_FILL_ALPHA) for rgb in PATH_PALETTE]
     self._carrot_depth_top = 0.0
-    self._carrot_model_position = np.empty((0, 3), dtype=np.float32)
-    self._carrot_max_distance = MIN_DRAW_DISTANCE
     self._type = hs.Type()
 
 
@@ -803,18 +809,14 @@ class ModelRenderer(Widget):
         draw_polygon_solid(pts, rl.Color(*rgb, a))
 
   def _draw_path_carpet_carrot(self, mode: int, color_idx: int, brake_valid: bool) -> None:
-    """A soft lane carpet under every path mode."""
-    if mode == 0 or mode < 9 or mode in (13, 14, 15):
-      carpet = self._path.projected_points
-    else:
-      carpet = self._build_path_polygon_update_line_data_dist_carrot(
-        self._carrot_model_position, self._carrot_show_path_width, 1.22, 1.22, self._carrot_max_distance, False)
+    """A soft lane carpet under the path modes below 9."""
+    carpet = self._path.projected_points
     if len(carpet) < 4:
       return
     self._carrot_depth_top = float(carpet[:, 1].min())
 
     rgb = BRAKE_RGB if brake_valid else PATH_PALETTE[color_idx % 10]
-    near = 104 if mode == 0 else (58 if 9 <= mode <= 12 else 44)
+    near = 104 if mode == 0 else 44
     if not brake_valid and color_idx % 10 == 9:
       rgb, near = (255, 255, 255), 44 if mode else 70
     colors = [rl.Color(*rgb, near), rl.Color(*rgb, near * 2 // 5), rl.Color(*rgb, 0)]
@@ -1206,9 +1208,13 @@ class ModelRenderer(Widget):
 
   def _draw_tf_marker_carrot(self):
     if self._carrot_tf_distance > 0.0 and self._carrot_tf_left is not None and self._carrot_tf_right is not None:
-      # Desired following distance: a quiet rule across the lane.
+      # Desired following distance: a quiet rule across the lane, as long as it lies on the road before the lead.
       lx, ly = float(self._carrot_tf_left[0]), float(self._carrot_tf_left[1])
       rx, ry = float(self._carrot_tf_right[0]), float(self._carrot_tf_right[1])
+      if self._carrot_lead_status and self._lead_place is not None:
+        _, top, _, height = self._lead_box_carrot()
+        if min(ly, ry) < top + height:
+          return
       inset = (rx - lx) * 0.18
       hs.polyline([(lx + inset, ly), (rx - inset, ry)], 4.0, hs.rgba(255, 255, 255, 230))
 
@@ -1713,73 +1719,6 @@ class ModelRenderer(Widget):
                         self._car_space_transform, self._clip_region, allow_invert)
 
 
-  def _build_path_polygon_update_line_data_dist3_carrot(self, sm, line: np.ndarray, width_apply: float, z_off_start: float, z_off_end: float, max_dist: float, allow_invert: bool = True) -> np.ndarray:
-    distances = []
-
-    car_state = sm['carState']
-    v_ego_kph = float(car_state.vEgoCluster * 3.6)
-
-    dt = min(v_ego_kph * 0.01, 0.6 if self._carrot_show_path_mode >= 10 else 1.0)
-    if v_ego_kph < 1.0:
-      self._carrot_pos_t = 4.0
-    elif dt < 0.2:
-      dt = 0.2
-
-    self._carrot_pos_t += dt
-    if self._carrot_pos_t > 24.0:
-      self._carrot_pos_t -= 24.0
-
-    draw_t = [self._carrot_pos_t]
-
-    def add_time_points(count: int, interval: float):
-      for _ in range(count):
-        t = draw_t[-1]
-        draw_t.append(t + interval - 24.0 if t + interval > 24.0 else t + interval)
-
-    if self._carrot_show_path_mode == 9:
-      add_time_points(1, 3.0)
-      add_time_points(1, 10.0)
-      add_time_points(1, 3.0)
-    elif self._carrot_show_path_mode == 10:
-      add_time_points(7, 3.0)
-    elif self._carrot_show_path_mode == 11:
-      add_time_points(5, 3.0)
-    elif self._carrot_show_path_mode == 12:
-      n = int(np.clip(v_ego_kph * 0.058 - 0.5, 0, 7))
-      add_time_points(n, 3.0)
-
-    def dist_function(t: float, max_distance: float) -> float:
-      dist = 3.0 * pow(1.2, t)
-      return max_distance if dist >= max_distance else dist
-
-    draw_t_idx = int(np.argmin(draw_t))
-    exit_flag = False
-    i = 0
-    while i <= len(draw_t) and not exit_flag:
-      t = draw_t[draw_t_idx]
-      draw_t_idx = (draw_t_idx + 1) % len(draw_t)
-      if t < 3.0:
-        i += 1
-        continue
-
-      dist = dist_function(t, max_dist)
-      if dist == max_dist:
-        exit_flag = True
-
-      for j in range(2, -1, -1):
-        dist_j = dist_function(100.0, max_dist) if exit_flag else dist_function(t - j * 1.0, max_dist)
-        distances.append(dist_j)
-
-        if exit_flag:
-          break
-
-      i += 1
-
-    # Animated path order intentionally permits inversions, as before.
-    return project_path(sample_path(line, distances), width_apply, z_off_start, z_off_end,
-                        self._car_space_transform, self._clip_region)
-
-
   def _make_path_data_carrot(self, sm) -> bool:
     if not sm.valid['modelV2'] or not sm.valid['carState']:
       return False
@@ -1800,8 +1739,6 @@ class ModelRenderer(Widget):
 
     max_distance = np.clip(model_position[-1, 0], MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE)
     max_distance -= 2.0
-    self._carrot_model_position = model_position
-    self._carrot_max_distance = float(max_distance)
 
     max_idx = self._get_path_length_idx(model_position[:, 0], max_distance)
     self._carrot_long_active = sm['selfdriveState'].enabled
@@ -1818,67 +1755,14 @@ class ModelRenderer(Widget):
 
     if self._carrot_show_path_mode == 0:
       self._path.projected_points = self._build_path_polygon_update_line_data2_carrot(model_position, self._carrot_show_path_width, 1.22, 1.22, max_idx)
-    elif self._carrot_show_path_mode < 9 or self._carrot_show_path_mode in (13, 14, 15):
+    elif self._carrot_show_path_mode < 9:
       self._path.projected_points = self._build_path_polygon_update_line_data_dist_carrot(model_position, self._carrot_show_path_width, 1.22, 1.22, max_distance, False)
     else:
-      self._path.projected_points = self._build_path_polygon_update_line_data_dist3_carrot(sm, model_position, self._carrot_show_path_width, 1.22, 1.22, max_distance, False)
+      rows = np.append(RIBBON_ROWS[RIBBON_ROWS < max_distance], max_distance)
+      self._path.projected_points = project_path(sample_path(model_position, rows), self._carrot_show_path_width, 1.22, 1.22,
+                                                 self._car_space_transform, self._clip_region, False)
 
     return self._path.projected_points.size != 0
-
-
-  def _draw_special_modes_carrot(self, mode: int, color_idx: int, brake_valid: bool):
-    track_vertices = self._path.projected_points
-    track_vertices_len = len(track_vertices)
-    if track_vertices_len < 4:
-      return
-
-    g = 0.05
-    gc = 0.4
-    if mode == 13:
-      g = 0.2
-      gc = 0.10
-    elif mode == 14:
-      g = 0.45
-      gc = 0.05
-    elif mode == 15:
-      gc = g
-
-    glen = track_vertices_len // 2 - 1
-    if glen <= 0:
-      return
-
-    xp = [[0.0] * (glen * 2) for _ in range(3)]
-    yp = [[0.0] * (glen * 2) for _ in range(3)]
-
-    for i in range(glen):
-      e = track_vertices_len - i - 1
-      ge = glen * 2 - 1 - i
-      x1 = float(track_vertices[i][0])
-      y1 = float(track_vertices[i][1])
-      x2 = float(track_vertices[e][0])
-      y2 = float(track_vertices[e][1])
-
-      xp[0][i] = x1
-      yp[0][i] = y1
-      xp[0][ge] = x1 + (x2 - x1) * g
-      yp[0][ge] = y1 + (y2 - y1) * g
-
-      xp[1][i] = x1 + (x2 - x1) * (0.5 - gc)
-      yp[1][i] = y1 + (y2 - y1) * (0.5 - gc)
-      xp[1][ge] = x1 + (x2 - x1) * (0.5 + gc)
-      yp[1][ge] = y1 + (y2 - y1) * (0.5 + gc)
-
-      xp[2][i] = x1 + (x2 - x1) * (1.0 - g)
-      yp[2][i] = y1 + (y2 - y1) * (1.0 - g)
-      xp[2][ge] = x2
-      yp[2][ge] = y2
-
-    if mode in (13, 14):
-      self._draw_polygon_from_xy_carrot(xp[0], yp[0], self._carrot_colors[color_idx % 10], brake_valid, color_idx)
-    if mode in (13, 15):
-      self._draw_polygon_from_xy_carrot(xp[1], yp[1], self._carrot_colors[color_idx % 10], brake_valid, color_idx)
-    if mode in (13, 14):
-      self._draw_polygon_from_xy_carrot(xp[2], yp[2], self._carrot_colors[color_idx % 10], brake_valid, color_idx)
 
 
   def _path_rgb_carrot(self, color_idx: int, brake_valid: bool):
@@ -1888,47 +1772,37 @@ class ModelRenderer(Widget):
       return (255, 255, 255)
     return PATH_PALETTE[color_idx % 10]
 
-  def _draw_complex_path_carrot(self, color_idx: int, brake_valid: bool):
-    """Lane edges as soft light rails over the carpet, with three quiet chevrons pointing ahead."""
+  def _ribbon_far_target_carrot(self, path_top: float) -> float:
+    """Where the ribbon ends on the screen: at the path's end, or below the lead's figures."""
+    if not self._carrot_lead_status or self._lead_place is None:
+      return path_top
+    _, top, _, height = self._lead_box_carrot()
+    return max(path_top, top + height + (0.0 if self._lead_figures_inside else LEAD_LIFT + LEAD_CARD_H / 2))
+
+  def _draw_path_ribbon_carrot(self, color_idx: int, brake_valid: bool) -> None:
     pts = self._path.projected_points
     half = len(pts) // 2
     if half < 3:
+      self._ribbon_far = None
       return
-    left = pts[:half]
-    right = pts[::-1][:half]
+    left, right = pts[:half], pts[::-1][:half]
+    self._carrot_depth_top = float(pts[:, 1].min())
+    target = self._ribbon_far_target_carrot(self._carrot_depth_top)
+    far = target if self._ribbon_far is None else self._ribbon_far + (target - self._ribbon_far) * RIBBON_PACE
+    self._ribbon_far = far
+
+    # Standing right behind a car only a stub would be left at the bottom of the view: let it go.
+    near = self._rect.y + self._rect.height
+    strength = min(1.0, ((near - far) / self._rect.height - RIBBON_SHORT) / (RIBBON_FULL - RIBBON_SHORT))
+    if strength <= 0.02:
+      return
     rgb = self._path_rgb_carrot(color_idx, brake_valid)
-    bottom = self._rect.y + self._rect.height
-    top = float(min(left[:, 1].min(), right[:, 1].min()))
-    if bottom - top < 40.0:
-      return
-
-    # Rails: wide faint, medium, narrow bright; thinner with distance, gone underfoot and at the horizon.
-    # All six strokes share one gradient shape, scaled per stroke by its tint: one shader pass.
-    rails = []
-    for side in (left, right):
-      taper = 0.35 + 0.65 * np.clip((side[:, 1] - top) / (bottom - top), 0.0, 1.0)
-      for width, alpha in ((18.0, 46), (9.0, 90), (4.0, 255)):
-        rails.append((hs.stroke_ribbon(side, width / 2.0 * taper), rl.Color(255, 255, 255, alpha)))
-    hs.vertical_gradients(rails, top, bottom, (rl.Color(*rgb, 31), rl.Color(*rgb, 230), rl.Color(*rgb, 0)), (0.0, 0.78, 1.0))
-
-    # Chevrons at fixed screen depths, interpolated between the path's sample rows.
-    mid_y = (left[:, 1] + right[:, 1]) / 2.0
-    order = np.argsort(mid_y)
-    ys = mid_y[order]
-    for t, width, alpha in ((0.83, 12.0, 128), (0.55, 9.0, 97), (0.3, 7.0, 66)):
-      target = top + (bottom - top) * t
-      if target < ys[0] or target > ys[-1]:
-        continue
-      lx, ly = float(np.interp(target, ys, left[order, 0])), float(np.interp(target, ys, left[order, 1]))
-      rx, ry = float(np.interp(target, ys, right[order, 0])), float(np.interp(target, ys, right[order, 1]))
-      cx, cy = (lx + rx) / 2.0, (ly + ry) / 2.0
-      hx, hy = (rx - lx) / 2.0 * 0.8, (ry - ly) / 2.0 * 0.8
-      reach = math.hypot(hx, hy)
-      if reach < 12.0:
-        continue
-      hs.polyline([(cx - hx, cy - hy + reach * 0.25), (cx, cy - reach * 0.06), (cx + hx, cy + hy + reach * 0.25)],
-                  width, rl.Color(*rgb, alpha))
-
+    inset = (right - left) * RIBBON_INSET
+    left, right = left + inset, right - inset
+    if not self._path_ribbon.draw(left, right, rgb, strength, near, far):
+      fill = int(150 * strength)
+      hs.vertical_gradient(hs.front_facing(np.concatenate([left, right[::-1]])), far, near,
+                           (rl.Color(*rgb, 0), rl.Color(*rgb, fill), rl.Color(*rgb, 0)), (0.0, 0.5, 1.0))
 
   def _draw_mode1_to_6_carrot(self, path_draw_seq: float, path_draw_seq2: int, mode: int, color_idx: int, brake_valid: bool):
     track_vertices = self._path.projected_points
@@ -2070,16 +1944,14 @@ class ModelRenderer(Widget):
 
     show_path_mode = self._carrot_show_path_mode
 
-    # Mode 0 is the carpet itself; every other mode draws its pieces on top of it.
-    self._draw_path_carpet_carrot(show_path_mode, show_path_color, brake_valid)
-    if show_path_mode == 0:
-      pass
-    elif 13 <= show_path_mode <= 15:
-      self._draw_special_modes_carrot(show_path_mode, show_path_color, brake_valid)
-    elif show_path_mode >= 9:
-      self._draw_complex_path_carrot(show_path_color, brake_valid)
+    # From mode 9 the path is one ribbon of light. Mode 0 is a plain carpet; modes 1-8 draw their pieces on top of it.
+    if show_path_mode >= 9:
+      self._draw_path_ribbon_carrot(show_path_color, brake_valid)
     else:
-      self._draw_animated_path_carrot(sm, show_path_mode, show_path_color, brake_valid)
+      self._ribbon_far = None
+      self._draw_path_carpet_carrot(show_path_mode, show_path_color, brake_valid)
+      if show_path_mode > 0:
+        self._draw_animated_path_carrot(sm, show_path_mode, show_path_color, brake_valid)
 
     self._render_diagnostics.call('path_labels', self._draw_path_end_overlay_carrot)
     self._render_diagnostics.call('tire', self._draw_tire_trajectory_carrot, sm)

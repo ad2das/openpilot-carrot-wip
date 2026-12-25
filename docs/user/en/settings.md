@@ -329,6 +329,8 @@ Negative relative speed means the gap is closing; positive relative speed means 
 
 An APN label remaining in the `ShowRouteInfo` description refers to route-input state. It is not an indication that CarrotMan or CarrotLink is supported.
 
+`ShowPathMode` (laneless) and `ShowPathModeLane` (lane mode) draw the same ribbon of light for every value from `9` to `15`. Its rims are bright and its middle is clear, so the road stays visible, and it ends below the lead vehicle's figures. It turns red while braking and disappears when stopped right behind a lead. This changes only the display, with no effect on vehicle control.
+
 `ShowCameraWithCluster=0` keeps the existing default: while the external HUD is connected, the on-device camera is hidden. Set it to `1` to show the on-device camera video.
 
 `ShowModelView` (Driving Screen Layout) selects the C4 view: `0` camera + lanes/path, `1` camera only, `2` lanes/path on a black background, or `3` hide both. Lane/path graphics include lead-vehicle markers. It applies at every brightness setting, including automatic and 100%, with no additional wait after entering driving mode. Changes while driving appear within about five seconds without rebooting. Speed, alerts, and driver status stay visible; camera capture, driving decisions, and vehicle control are unchanged. This setting does not apply to C3/C3X. While an external HUD is connected, `ShowCameraWithCluster=0` hides both the on-device camera and lane/path graphics regardless of this choice.

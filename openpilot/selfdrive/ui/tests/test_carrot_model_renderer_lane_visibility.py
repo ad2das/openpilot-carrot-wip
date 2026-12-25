@@ -140,12 +140,15 @@ def model_renderer_module(monkeypatch):
       FONT_DIR=Path("openpilot/system/assets/fonts"),
       KR_ATLAS_SCALE=1.25,
       KR_ATLAS_RAISE=0.125,
+      GL_VERSION="#version 300 es",
     ),
+    "openpilot.common.swaglog": SimpleNamespace(cloudlog=SimpleNamespace(error=lambda *_args: None)),
     "openpilot.system.ui.lib.text_draw": SimpleNamespace(draw_text_ui_style=lambda *args, **kwargs: None),
     "openpilot.system.ui.lib.shader_polygon": SimpleNamespace(
       draw_polygon=lambda *args, **kwargs: None,
       draw_polygon_solid=lambda *args, **kwargs: None,
       draw_polygons=lambda *args, **kwargs: None,
+      VERTEX_SHADER="",
       Gradient=Gradient,
     ),
     "openpilot.system.ui.widgets": SimpleNamespace(Widget=Widget),
@@ -286,42 +289,93 @@ def test_negative_lane_type_keeps_model_geometry_visible(model_renderer_module, 
   assert all(fill[1] == module.LANE_WHITE for fill in fills)
 
 
-def test_mode9_complex_path_draws_lane_rails_and_chevrons(model_renderer_module, monkeypatch):
-  module = model_renderer_module
+def ribbon_renderer(module, near=1000.0, far=100.0):
   renderer = object.__new__(module.ModelRenderer)
-  # Two symmetric rails: six samples each, running from the bottom of the view towards the top.
-  left = np.array([[300.0 + i * 40.0, 1000.0 - i * 180.0] for i in range(6)], dtype=np.float32)
-  right = np.array([[800.0 + i * 40.0, 1000.0 - i * 180.0] for i in range(6)], dtype=np.float32)
-  renderer._path = module.ModelPoints(
-    projected_points=np.concatenate([left, right[::-1]]).astype(np.float32),
-  )
-  renderer._rect = module.rl.Rectangle(0.0, 0.0, 2160.0, 1080.0)
+  # Two symmetric rims: six rows each, running from the bottom of the view towards the horizon.
+  ys = np.linspace(near, far, 6)
+  left = np.column_stack((300.0 + np.arange(6) * 40.0, ys))
+  right = np.column_stack((800.0 - np.arange(6) * 40.0, ys))
+  renderer._path = module.ModelPoints(projected_points=np.concatenate([left, right[::-1]]).astype(np.float32))
+  renderer._rect = module.rl.Rectangle(0.0, 0.0, 2160.0, 1000.0)
+  renderer._ribbon_far = None
+  renderer._carrot_lead_status = False
+  renderer._lead_place = None
+  renderer._lead_figures_inside = False
+  renderer._lead_box_carrot = lambda: (900.0, 300.0, 200.0, 200.0)
+  drawn = []
+  renderer._path_ribbon = SimpleNamespace(draw=lambda *args: drawn.append(args) or True)
+  return renderer, drawn
 
-  gradients = []
-  monkeypatch.setattr(module.hs, "vertical_gradients",
-                      lambda ribbons, y0, y1, colors, stops: gradients.append((ribbons, y0, y1, colors, stops)))
-  chevrons = []
-  monkeypatch.setattr(module.hs, "polyline", lambda points, width, color: chevrons.append((points, width, color)))
 
-  renderer._draw_complex_path_carrot(color_idx=20, brake_valid=False)
+def test_ribbon_runs_from_the_bottom_of_the_view_to_the_end_of_the_path(model_renderer_module):
+  module = model_renderer_module
+  renderer, drawn = ribbon_renderer(module)
 
-  # Three rail strokes per side, all six batched into one shader pass; the per-stroke tint
-  # scales the shared gradient so only one pass is needed.
-  assert len(gradients) == 1
-  ribbons, y0, y1, colors, stops = gradients[0]
-  assert len(ribbons) == 6
-  assert [int(tint.a) for _, tint in ribbons] == [46, 90, 255, 46, 90, 255]
-  assert all((tint.r, tint.g, tint.b) == (255, 255, 255) for _, tint in ribbons)
-  assert all(pts.shape == (12, 2) for pts, _ in ribbons)
-  assert (y0, y1) == (100.0, 1080.0)
-  assert [color.a for color in colors] == [31, 230, 0]
-  assert tuple(stops) == (0.0, 0.78, 1.0)
-  assert all(color.r == module.PATH_PALETTE[0][0] for color in colors)
+  renderer._draw_path_ribbon_carrot(color_idx=13, brake_valid=False)
+  renderer._draw_path_ribbon_carrot(color_idx=13, brake_valid=True)
 
-  # Three chevrons at their fixed screen depths.
-  assert len(chevrons) == 3
-  assert [chevron[1] for chevron in chevrons] == [12.0, 9.0, 7.0]
-  assert all(chevron[2].r == module.PATH_PALETTE[0][0] for chevron in chevrons)
+  (left, right, rgb, strength, near, far), braking = drawn
+  assert (rgb, strength, near, far) == (module.PATH_PALETTE[3], 1.0, 1000.0, 100.0)
+  assert braking[2] == module.BRAKE_RGB
+  # Narrower than the car by the same share on both sides, on every row.
+  pts = renderer._path.projected_points
+  full_left, full_right = pts[:6], pts[::-1][:6]
+  np.testing.assert_allclose((left - full_left)[:, 0], (full_right - full_left)[:, 0] * module.RIBBON_INSET, rtol=1e-5)
+  np.testing.assert_allclose((full_right - right)[:, 0], (full_right - full_left)[:, 0] * module.RIBBON_INSET, rtol=1e-5)
+
+
+def test_ribbon_ends_below_the_figures_of_the_lead(model_renderer_module):
+  module = model_renderer_module
+  renderer, drawn = ribbon_renderer(module)
+  renderer._draw_path_ribbon_carrot(13, False)
+  renderer._carrot_lead_status, renderer._lead_place = True, (1000.0, 500.0, 100.0)
+  for _ in range(60):
+    renderer._draw_path_ribbon_carrot(13, False)
+
+  ends = [args[5] for args in drawn]
+  below_figures = 500.0 + module.LEAD_LIFT + module.LEAD_CARD_H / 2
+  assert ends[0] == 100.0 and ends[-1] == pytest.approx(below_figures, abs=0.1)
+  # It glides there: a lead that shows up never makes the ribbon jump.
+  assert all(a <= b for a, b in zip(ends, ends[1:], strict=False))
+  assert ends[1] - ends[0] == pytest.approx((below_figures - 100.0) * module.RIBBON_PACE)
+
+  renderer._lead_figures_inside = True
+  assert renderer._ribbon_far_target_carrot(100.0) == 500.0
+
+
+def test_ribbon_goes_when_only_a_stub_is_left(model_renderer_module):
+  module = model_renderer_module
+  for length, strength in ((60.0, None), (150.0, 0.5), (400.0, 1.0)):
+    renderer, drawn = ribbon_renderer(module, far=1000.0 - length)
+    renderer._draw_path_ribbon_carrot(13, False)
+    assert [args[3] for args in drawn] == ([] if strength is None else [pytest.approx(strength)])
+
+
+def test_ribbon_falls_back_to_a_plain_fill_without_its_shader(model_renderer_module, monkeypatch):
+  module = model_renderer_module
+  renderer, _ = ribbon_renderer(module)
+  renderer._path_ribbon = SimpleNamespace(draw=lambda *_args: False)
+  fills = []
+  monkeypatch.setattr(module.hs, "vertical_gradient", lambda pts, y0, y1, colors, stops: fills.append((pts, y0, y1, colors)))
+
+  renderer._draw_path_ribbon_carrot(13, False)
+
+  (pts, y0, y1, colors), = fills
+  assert (pts.shape, y0, y1) == ((12, 2), 100.0, 1000.0)
+  assert [color.a for color in colors] == [0, 150, 0]
+
+
+def test_following_distance_rule_is_not_drawn_over_the_lead(model_renderer_module, monkeypatch):
+  module = model_renderer_module
+  renderer, _ = ribbon_renderer(module)
+  rules = []
+  monkeypatch.setattr(module.hs, "polyline", lambda points, width, color: rules.append(points))
+  renderer._carrot_tf_distance = 30.0
+  renderer._carrot_lead_status, renderer._lead_place = True, (1000.0, 500.0, 100.0)  # box foot at 500
+  for y in (450.0, 499.0, 520.0):
+    renderer._carrot_tf_left, renderer._carrot_tf_right = (900.0, y), (1100.0, y)
+    renderer._draw_tf_marker_carrot()
+  assert [rule[0][1] for rule in rules] == [520.0]
 
 
 @pytest.mark.parametrize("y_shift", (-1.7, 1.7))

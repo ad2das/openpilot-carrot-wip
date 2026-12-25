@@ -15,7 +15,7 @@ def test_marker_draws_a_rule_across_the_lane_at_the_published_target(distance):
   namespace = {'hs': SimpleNamespace(polyline=lambda points, width, color: polylines.append((points, width, color)),
                                      rgba=lambda *args: args)}
   exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), namespace)
-  renderer = SimpleNamespace(_carrot_tf_distance=distance, _carrot_tf_left=(10, 20), _carrot_tf_right=(30, 20))
+  renderer = SimpleNamespace(_carrot_lead_status=False, _carrot_tf_distance=distance, _carrot_tf_left=(10, 20), _carrot_tf_right=(30, 20))
   namespace[method.name](renderer)
 
   assert len(polylines) == 1
@@ -33,7 +33,7 @@ def test_marker_hidden_without_a_target():
   namespace = {'hs': SimpleNamespace(polyline=lambda points, width, color: polylines.append((points, width, color)),
                                      rgba=lambda *args: args)}
   exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), namespace)
-  renderer = SimpleNamespace(_carrot_tf_distance=0.0, _carrot_tf_left=(10, 20), _carrot_tf_right=(30, 20))
+  renderer = SimpleNamespace(_carrot_lead_status=False, _carrot_tf_distance=0.0, _carrot_tf_left=(10, 20), _carrot_tf_right=(30, 20))
   namespace[method.name](renderer)
 
   assert polylines == []
