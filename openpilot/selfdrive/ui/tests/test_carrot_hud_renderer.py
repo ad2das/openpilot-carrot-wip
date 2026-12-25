@@ -135,6 +135,9 @@ def hud_module(monkeypatch):
   module = importlib.util.module_from_spec(spec)
   monkeypatch.setitem(sys.modules, module_name, module)
   spec.loader.exec_module(module)
+  # Baked shades and the wheel need a GL context and circle primitives the stub raylib does not have.
+  monkeypatch.setattr(module.hs, "scrim", lambda *args: None)
+  monkeypatch.setattr(module.hs, "wheel", lambda *args: None)
   return module, fake_ui_state
 
 
@@ -387,7 +390,7 @@ def test_drive_card_uses_one_limit_snapshot_and_keeps_draw_order(hud_module, mon
   renderer._type = SimpleNamespace(
     width=lambda text, size, weight, spacing=0.0: float(len(text) * 10),
     draw=lambda text, *args, **kwargs: (labels.append(text), 20.0)[1],
-    draw_mid=lambda text, *args, **kwargs: 20.0,
+    draw_mid=lambda text, *args, **kwargs: (labels.append(text), 20.0)[1],
   )
   monkeypatch.setattr(renderer, "_cruise_text", lambda: (calls.append("cruise"), "--")[1])
   monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: calls.append("animation"))
@@ -408,8 +411,49 @@ def test_drive_card_uses_one_limit_snapshot_and_keeps_draw_order(hud_module, mon
   renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
 
   assert limit_reads == [True]
-  assert calls == ["cruise", "animation", "limit", "light", "chip", "gear", "gap", "mode"]
-  assert labels == ["SET", "--", "40", "km/h"]
+  assert calls == ["cruise", "animation", "limit", "light", "gear", "chip", "gap", "mode"]
+  assert labels == ["P", "R", "N", "D", "40", "--"]  # gears, speed, set speed: no captions, no unit
+
+
+@pytest.mark.parametrize("gear, shown", [("D", "PRND"), ("R", "PRND"), ("P", "PRND"), ("S", "PRNS"), ("3", "PRN3")])
+def test_gear_row_lights_only_the_engaged_gear(hud_module, monkeypatch, gear, shown):
+  module, _ = hud_module
+  drawn = _drive_block_colours(module, monkeypatch, gear=gear)
+
+  assert [text for text in drawn if text in "PRNDS3"] == list(shown)
+  assert [text for text in shown if drawn[text] is module.hs.TEXT] == [gear]
+
+
+def test_set_speed_is_white_while_driving_and_quiet_while_not(hud_module, monkeypatch):
+  module, _ = hud_module
+
+  assert _drive_block_colours(module, monkeypatch, cruise="100")["100"] is module.hs.TEXT
+  assert _drive_block_colours(module, monkeypatch, cruise="--")["--"].a < 160
+
+
+def _drive_block_colours(module, monkeypatch, *, gear="D", cruise="--"):
+  renderer = object.__new__(module.HudRenderer)
+  renderer._debug_speed_panel = False
+  renderer.speed = 40.0
+  renderer._over_limit = 0
+  renderer._cruise_gap_levels = module.GAP_LEVELS_MAX
+  drawn = {}
+
+  def draw(text, x, y, size, color, *args, **kwargs):
+    drawn[text] = color
+    return 20.0
+
+  renderer._type = SimpleNamespace(width=lambda text, size, weight, spacing=0.0: float(len(text) * 10), draw=draw, draw_mid=draw)
+  monkeypatch.setattr(renderer, "_cruise_text", lambda: cruise)
+  monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
+  monkeypatch.setattr(renderer, "_limit_state", lambda: (0, False, False))
+  monkeypatch.setattr(renderer, "_traffic_light", lambda: None)
+  monkeypatch.setattr(renderer, "_override_chip", lambda: None)
+  monkeypatch.setattr(renderer, "_get_gear_text", lambda: gear)
+  monkeypatch.setattr(renderer, "_get_cruise_gap", lambda: 3)
+  monkeypatch.setattr(renderer, "_get_driving_mode_text_and_color", lambda: ("", module.hs.TEXT))
+  renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
+  return drawn
 
 
 @pytest.mark.parametrize("speed, limit, camera, metric, colour", [
@@ -658,11 +702,13 @@ def test_tpms_draws_only_when_that_hud_edge_is_enabled(hud_module, monkeypatch, 
   fake_ui_state.sm = {
     "carState": SimpleNamespace(tpms=SimpleNamespace(fl=31, fr=32, rl=33, rr=34)),
   }
+  renderer._system_height = lambda: 0
   module.hs.zones.clear()
-  cards = []
+  module.hs.panels.clear()
+  shades = []
   cars = []
   labels = []
-  monkeypatch.setattr(module.hs, "glass_card", lambda x, y, w, h, *args, **kwargs: cards.append((x, y, w, h)))
+  monkeypatch.setattr(module.hs, "scrim", lambda *args: shades.append(args))
   monkeypatch.setattr(renderer, "_draw_tpms_car", lambda cx, cy, lows: cars.append((cx, cy, lows)))
   renderer._type = SimpleNamespace(
     draw=lambda text, *args, **kwargs: (labels.append(text), 20.0)[1],
@@ -673,11 +719,13 @@ def test_tpms_draws_only_when_that_hud_edge_is_enabled(hud_module, monkeypatch, 
 
   renderer._draw_tpms(rect, top)
 
-  assert (len(cards) == 1) == drawn
+  assert (len(shades) == 1) == drawn
   if drawn:
     x = rect.x + rect.width - module.M_X - module.TPMS_W
     y = rect.y + module.M_TOP if top else rect.y + rect.height - module.M_BOTTOM - module.TPMS_H
-    assert cards[0] == (x, y, module.TPMS_W, module.TPMS_H)
+    # No card behind the figures, but the block still claims its place against the other blocks and labels.
+    claimed = module.hs.zones["tpms"] if top else module.hs.panels[-1]
+    assert claimed == (x, y, module.TPMS_W, module.TPMS_H)
     assert len(cars) == 1
     assert labels == ["31", "32", "33", "34"]
   else:
@@ -769,8 +817,6 @@ def test_render_draws_each_hud_section_in_order(hud_module, monkeypatch):
 
   assert calls == [
     ("params", 12.5),
-    "shade",
-    "shade",
     "turns",
     "guide",
     ("tpms", True),
@@ -784,6 +830,21 @@ def test_render_draws_each_hud_section_in_order(hud_module, monkeypatch):
     "egpu",
     "animation",
   ]
+
+
+def test_edge_shades_go_under_the_model_overlay(hud_module, monkeypatch):
+  """A near lead's figures sit low on the screen: shades drawn after them would grey them out."""
+  module, _ = hud_module
+  shades = []
+  monkeypatch.setattr(module.rl, "draw_rectangle_gradient_v", lambda *args: shades.append(args))
+
+  module.HudRenderer.draw_shades(module.rl.Rectangle(30, 30, 2100, 1020))
+
+  top, bottom = shades
+  assert top[1] == 30 and bottom[1] + bottom[3] == 1050  # flush with the screen's edges
+  assert top[1] + top[3] < bottom[1]  # the road between them stays as the camera shows it
+  view = (HUD_RENDERER_PATH.parent / "augmented_road_view.py").read_text(encoding="utf-8")
+  assert view.index("self._hud_renderer.draw_shades(") < view.index("timing.call('model'")
 
 
 def hud_prompt_renderer(module, monkeypatch, calls, *, banner_alert=False, top_exit=False):
@@ -1134,7 +1195,7 @@ def _drive_card_probe(module, monkeypatch, *, limit, light):
 
   # The light's backing capsule is the only card filled with translucent black,
   # which identifies it on both the old and the new layout.
-  light_fill = module.hs.rgba(0, 0, 0, 160)
+  light_fill = module.hs.rgba(0, 0, 0, 225)
 
   def card(x, y, w, h, fill=None, *args, **kwargs):
     if light is not None and fill == light_fill:
@@ -1187,7 +1248,7 @@ def test_override_chip_stays_left_of_the_light_capsule(hud_module, monkeypatch):
 def _system_card_probe(module, fake_ui_state, monkeypatch, *, active_carrot=0, gps_fix=False, vertices=0,
                        device=True, cpu_temp=55.0, memory_usage=48, disk_text="91%", volt_text="12.2V",
                        disp_timer=0, blink_timer=0, zones=None, rect=None):
-  """Draw the right-column system card once and return its card box, rules and text runs.
+  """Draw the right-column system card once and return its box, link dots and text runs.
 
   `active_carrot`, `gps_fix` and `vertices` are the real inputs of `_system_links`, so the
   badges under test are the ones the renderer decides on. The text drawer is replaced with
@@ -1212,7 +1273,7 @@ def _system_card_probe(module, fake_ui_state, monkeypatch, *, active_carrot=0, g
 
   texts = []
 
-  def draw_mid(text, x, middle, size, color, weight, align=0.0, spacing=0.0):
+  def draw_mid(text, x, middle, size, color, weight, align=0.0, shadow=False, spacing=0.0):
     width = 0.55 * size * len(text)
     left = x - width * align
     texts.append(SimpleNamespace(text=text, left=left, right=left + width, size=size, color=color))
@@ -1225,16 +1286,15 @@ def _system_card_probe(module, fake_ui_state, monkeypatch, *, active_carrot=0, g
   module.hs.zones.clear()
   module.hs.top_boxes.clear()
   module.hs.zones.update(zones or {})
-  cards, rules = [], []
-  monkeypatch.setattr(module.hs, "glass_card", lambda x, y, w, h, *args, **kwargs: cards.append((x, y, w, h)))
-  monkeypatch.setattr(module.hs, "card", lambda *args, **kwargs: rules.append(args))
+  dots = []
+  monkeypatch.setattr(module.hs, "dot", lambda x, y, radius, color: dots.append(color))
 
   renderer._draw_system_card(rect if rect is not None else module.rl.Rectangle(10, 50, 1000, 750))
-  return SimpleNamespace(cards=cards, rules=rules, texts=texts, renderer=renderer)
+  return SimpleNamespace(box=module.hs.zones.get("status"), dots=dots, texts=texts, renderer=renderer)
 
 
 def test_system_card_is_exactly_tpms_width_and_right_aligned(hud_module, monkeypatch):
-  """The merged card takes the tyre card's width and stacks under it, not beside the road."""
+  """The readings take the tyre block's width and stand right under it, not beside the road."""
   module, fake_ui_state = hud_module
   rect = module.rl.Rectangle(10, 50, 1000, 750)
   tpms = (rect.x + rect.width - module.M_X - module.TPMS_W, rect.y + module.M_TOP, module.TPMS_W, module.TPMS_H)
@@ -1242,12 +1302,10 @@ def test_system_card_is_exactly_tpms_width_and_right_aligned(hud_module, monkeyp
   probe = _system_card_probe(module, fake_ui_state, monkeypatch, active_carrot=1, gps_fix=True, vertices=2,
                              device=True, zones={"tpms": tpms}, rect=rect)
 
-  assert len(probe.cards) == 1, "the card was not drawn exactly once"
-  x, top, w, h = probe.cards[0]
+  x, top, w, h = probe.box
   assert w == module.TPMS_W
   assert x + w == rect.x + rect.width - module.M_X
-  assert top == tpms[1] + tpms[3] + module.STACK_GAP, "the card does not stack under the tyre card"
-  assert module.hs.zones["status"] == (x, top, w, h)
+  assert top == tpms[1] + tpms[3], "the readings do not stand under the tyres"
   assert module.hs.top_boxes == [(x, top, w, h)]
 
 
@@ -1269,11 +1327,9 @@ def test_system_card_height_follows_its_rows(hud_module, monkeypatch, links_on, 
   }
 
   if rows is None:
-    assert probe.cards == [], "an empty card was drawn"
-    assert "status" not in module.hs.zones
+    assert probe.texts == [] and probe.box is None
   else:
-    assert len(probe.cards) == 1
-    assert probe.cards[0][3] == expected[rows]
+    assert probe.box[3] == expected[rows]
 
 
 def test_system_card_text_stays_inside_the_card(hud_module, monkeypatch):
@@ -1283,7 +1339,7 @@ def test_system_card_text_stays_inside_the_card(hud_module, monkeypatch):
   probe = _system_card_probe(module, fake_ui_state, monkeypatch, active_carrot=1, gps_fix=True, vertices=2,
                              device=True, cpu_temp=100.0, memory_usage=100, disp_timer=32)
 
-  x, _, w, _ = probe.cards[0]
+  x, _, w, _ = probe.box
   lo, hi = x + module.SYS_PAD - 1, x + module.SYS_W - module.SYS_PAD + 1
   assert probe.texts
   for item in probe.texts:
@@ -1333,18 +1389,16 @@ def test_hot_values_blink_red_and_links_keep_their_colour(hud_module, monkeypatc
   drawn = {item.text: item for item in probe.texts}
 
   assert drawn["85°"].color == module.hs.WARN_RED, "a hot CPU did not blink red"
-  assert drawn["APM"].color == module.NAV_BLUE
-  assert drawn["GPS"].color == module.hs.LIVE_GREEN
-  assert drawn["ROUTE"].color == module.hs.LIVE_GREEN
-  for tag in ("CPU", "MEM"):
-    assert drawn[tag].color == module.hs.TEXT_2, f"the {tag} tag is not drawn bright"
+  assert probe.dots == [module.NAV_BLUE, module.hs.LIVE_GREEN, module.hs.LIVE_GREEN]  # APM, GPS, ROUTE
+  for label in ("APM", "GPS", "ROUTE", "CPU", "MEM"):
+    assert drawn[label].color == module.hs.TEXT, f"{label} is not drawn bright"
 
   probe = _system_card_probe(module, fake_ui_state, monkeypatch, active_carrot=2, gps_fix=True, vertices=2,
                              device=True, cpu_temp=85.0, blink_timer=0)
   drawn = {item.text: item for item in probe.texts}
 
   assert "APM" not in drawn, "the blue APM badge stayed up once APN took over"
-  assert drawn["APN"].color == module.hs.LIVE_GREEN
+  assert drawn["APN"].color == module.hs.TEXT and probe.dots[0] == module.hs.LIVE_GREEN
 
 
 # ---- toll card: NAVER's TG icon, a named plaza, green only while auto turn control steers -------------

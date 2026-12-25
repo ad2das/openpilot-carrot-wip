@@ -11,6 +11,14 @@ from openpilot.selfdrive.ui.onroad import model_renderer
 SOURCE_NOW = 10_000_000_000
 
 
+@pytest.fixture(autouse=True)
+def shades(monkeypatch):
+  """The soft shades are a baked texture, which needs a window: record where they would go instead."""
+  drawn = []
+  monkeypatch.setattr(model_renderer.hs, "scrim", lambda *args: drawn.append(args))
+  return drawn
+
+
 class FakeSubMaster(dict):
   def __init__(self, **messages):
     super().__init__(messages)
@@ -557,7 +565,7 @@ def lead_renderer(**overrides):
     "_carrot_card_on_lead": False,
     "_carrot_last_lead_roof": None,
     "_carrot_card_pos": None,
-    "_carrot_state_cols": [],
+    "_carrot_state_figures": ([], (0.0, 0.0)),
   }
   for key, value in {**defaults, **overrides}.items():
     setattr(renderer, key, value)
@@ -578,10 +586,10 @@ def test_lead_runs_are_speed_then_gap_without_trend(monkeypatch):
   # No source dots, no vision cross-check and no relative-speed arrow: the lead speed leads, then the radar gap.
   assert renderer._lead_runs_carrot() == [
     ("num", "30", model_renderer.LEAD_SIZE, model_renderer.hs.TEXT),
-    ("unit", "km/h", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT_3),
+    ("unit", "", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT),
     ("bar",),
     ("num", "12", model_renderer.LEAD_SIZE, model_renderer.hs.TEXT),
-    ("unit", "m", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT_3),
+    ("unit", "m", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT),
   ]
 
 
@@ -600,15 +608,15 @@ def test_lead_runs_keep_speed_and_gap_during_soft_hold(monkeypatch):
   # SoftHold has its own centre pill now, so an active hold leaves the readout untouched.
   assert renderer._lead_runs_carrot() == [
     ("num", "30", model_renderer.LEAD_SIZE, model_renderer.hs.TEXT),
-    ("unit", "km/h", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT_3),
+    ("unit", "", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT),
     ("bar",),
     ("num", "12", model_renderer.LEAD_SIZE, model_renderer.hs.TEXT),
-    ("unit", "m", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT_3),
+    ("unit", "m", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT),
   ]
 
 
 def test_lead_runs_read_zero_for_a_stopped_lead(monkeypatch):
-  # The speed column stays when the lead stops, so the card keeps its shape when the lead stops and pulls away.
+  # The speed column stays when the lead stops, so the row keeps its shape when the lead stops and pulls away.
   monkeypatch.setattr(model_renderer.ui_state, "is_metric", True)
   for speed, text in ((0.0, "0"), (-0.4, "0"), (0.3, "0"), (6.0, "6")):
     renderer = lead_renderer(_carrot_lead_dist=4.2, _carrot_radar_track_id=0, _carrot_lead_status=True,
@@ -622,7 +630,7 @@ def test_gap_of_a_followed_lead_never_depends_on_the_raw_model_confidence(monkey
   # On real drives a camera-only lead's confidence dipped below 0.5 about five times a minute.
   monkeypatch.setattr(model_renderer.ui_state, "is_metric", True)
   renderer = lead_renderer(_path=SimpleNamespace(raw_points=np.array([[float(x), 0.0, 0.0] for x in range(0, 101, 10)])),
-                           _map_to_screen=lambda x, y, z: None, _carrot_lead_two_status=0)
+                           _map_to_screen=lambda x, y, z: None)
   lead = SimpleNamespace(status=True, dRel=42.0, yRel=0.0, radar=radar, radarTrackId=5 if radar else -1, vLead=20.0, vRel=0.0)
   sm = FakeSubMaster(
     modelV2=SimpleNamespace(leadsV3=[SimpleNamespace(prob=prob, x=[43.52])]),
@@ -682,138 +690,188 @@ def card_renderer(monkeypatch, **state):
   return renderer
 
 
-def test_lead_card_puts_speed_and_gap_in_two_columns_with_unit_captions(monkeypatch):
+def record_draws(monkeypatch):
+  """Plates drawn, with everything else the readout draws silenced."""
+  plates = []
+  monkeypatch.setattr(model_renderer.hs, "glass_card", lambda *args, **kwargs: plates.append(args))
+  monkeypatch.setattr(model_renderer.rl, "draw_rectangle_rec", lambda *args, **kwargs: None)
+  monkeypatch.setattr(model_renderer.rl, "draw_rectangle_gradient_v", lambda *args, **kwargs: None)
+  return plates
+
+
+def test_lead_figures_stand_under_the_box_without_a_plate(monkeypatch, shades):
   renderer = card_renderer(monkeypatch, _carrot_lead_dist=49.0, _carrot_radar_track_id=0, _carrot_lead_status=True,
                            _carrot_lead_speed=80.0)
-  cards = []
-  monkeypatch.setattr(model_renderer.hs, "glass_card", lambda *args, **kwargs: cards.append(args))
-  monkeypatch.setattr(model_renderer.rl, "draw_rectangle_rec", lambda *args, **kwargs: None)
+  plates = record_draws(monkeypatch)
 
-  renderer._layout_lead_capsule_carrot(960.0, 500.0)
-  cols, cx, mid, w, h, _, state = renderer._lead_capsule
+  renderer._layout_lead_capsule_carrot(960.0, 500.0, 640.0)
+  plate, (cols, cx, mid, w) = renderer._lead_capsule
   renderer._draw_lead_capsule_carrot(*renderer._lead_capsule)
 
+  assert plate is None and plates == []
   assert [col[0][1] for col in cols] == ["80", "49"]
-  assert state is None
-  assert h == model_renderer.LEAD_CARD_H
-  # The card sits above the roof estimate and is claimed against the other floating labels.
-  assert mid + h / 2 == pytest.approx(500.0 - model_renderer.LEAD_LIFT)
+  h = model_renderer.LEAD_CARD_H
+  # The figures hang under the box and are claimed against the other floating labels.
+  assert mid - h / 2 == pytest.approx(640.0 + model_renderer.LEAD_LIFT)
   assert renderer._float_boxes == [(cx - w / 2, mid - h / 2, w, h)]
-  assert cards[0][5] is model_renderer.hs.CARD_BODY
-  texts = [d[0] for d in renderer._type.drawn]
-  assert texts == ["80", "km/h", "49", "m"]  # units written as in the rest of the HUD
+  assert [shade[:2] for shade in shades] == [(cx, mid)]
+  assert [d[0] for d in renderer._type.drawn] == ["80", "49", "m"]  # no km/h anywhere on this screen
   figures = [d for d in renderer._type.drawn if d[0] in ("80", "49")]
-  # Both figures share one size, weight and baseline; captions sit below them.
+  # Both figures share one size, weight and baseline, and the metre stands on it too.
   assert {(d[2], d[3], d[5]) for d in figures} == {(figures[0][2], model_renderer.LEAD_SIZE, model_renderer.hs.BOLD)}
-  captions = [d for d in renderer._type.drawn if d[0] in ("km/h", "m")]
-  assert all(c[2] > figures[0][2] for c in captions)
-  # Columns stay inside the card, speed left of gap.
+  assert renderer._type.drawn[-1][2] == figures[0][2]
+  # The row stays inside its slot, speed left of gap.
   assert cx - w / 2 < figures[0][1] < cx < figures[1][1] < cx + w / 2
 
 
-def test_lead_card_width_holds_while_a_digit_changes(monkeypatch):
+def test_lead_figures_width_holds_while_a_digit_changes(monkeypatch):
   renderer = card_renderer(monkeypatch, _carrot_lead_dist=49.0, _carrot_radar_track_id=0, _carrot_lead_status=True,
                            _carrot_lead_speed=80.0)
-  renderer._layout_lead_capsule_carrot(960.0, 500.0)
-  w80 = renderer._lead_capsule[3]
+  renderer._layout_lead_capsule_carrot(960.0, 500.0, 640.0)
+  w80 = renderer._lead_capsule[1][3]
   renderer._carrot_lead_speed = 81.0
-  renderer._layout_lead_capsule_carrot(960.0, 500.0)
+  renderer._layout_lead_capsule_carrot(960.0, 500.0, 640.0)
 
-  assert renderer._lead_capsule[3] == w80
+  assert renderer._lead_capsule[1][3] == w80
 
 
-def test_lead_card_turns_red_with_white_figures_when_closing(monkeypatch):
+def test_lead_figures_get_a_red_plate_and_turn_white_when_closing(monkeypatch, shades):
   renderer = card_renderer(monkeypatch, _carrot_lead_dist=20.0, _carrot_radar_track_id=0, _carrot_lead_status=True,
                            _carrot_lead_speed=40.0, _carrot_lead_closing=True)
-  cards = []
-  monkeypatch.setattr(model_renderer.hs, "glass_card", lambda *args, **kwargs: cards.append(args))
-  monkeypatch.setattr(model_renderer.rl, "draw_rectangle_rec", lambda *args, **kwargs: None)
+  plates = record_draws(monkeypatch)
 
-  renderer._layout_lead_capsule_carrot(960.0, 500.0)
+  renderer._layout_lead_capsule_carrot(960.0, 500.0, 640.0)
   renderer._draw_lead_capsule_carrot(*renderer._lead_capsule)
 
-  assert cards[0][5] is model_renderer.hs.CARD_WARN
+  assert [plate[5] for plate in plates] == [model_renderer.hs.CARD_WARN]
+  assert shades == []
   assert all(d[4] is model_renderer.hs.TEXT for d in renderer._type.drawn if d[0] in ("40", "20"))
 
 
-def test_lead_card_shows_a_state_word_alone(monkeypatch):
+def test_a_state_word_shows_alone_without_a_lead(monkeypatch):
   renderer = card_renderer(monkeypatch, _carrot_brake_hold_active=True)
-  monkeypatch.setattr(model_renderer.hs, "glass_card", lambda *args, **kwargs: None)
+  record_draws(monkeypatch)
 
-  renderer._layout_lead_capsule_carrot(960.0, 500.0)
+  renderer._layout_lead_capsule_carrot(960.0, 500.0, 640.0)
   renderer._draw_lead_capsule_carrot(*renderer._lead_capsule)
 
-  assert renderer._lead_capsule[4] == model_renderer.LEAD_STATE_H
+  assert renderer._lead_capsule[1] is None
   assert [d[0] for d in renderer._type.drawn] == ["오토홀드"]
 
 
-def _drawn_card(monkeypatch, cx=900.0, car_top=500.0, frames=1, **state):
+def test_nothing_is_drawn_without_a_lead_or_a_state(monkeypatch):
+  renderer = card_renderer(monkeypatch)
+  renderer._layout_lead_capsule_carrot(960.0, 500.0, 640.0)
+
+  assert renderer._lead_capsule is None
+  assert renderer._float_boxes == []
+
+
+def _drawn_readout(monkeypatch, cx=900.0, box_top=500.0, box_foot=640.0, **state):
   renderer = card_renderer(monkeypatch, _carrot_lead_dist=49.0, _carrot_radar_track_id=0, _carrot_lead_status=True,
                            _carrot_lead_speed=45.0, _carrot_card_on_lead=True, **state)
-  cards = []
-  monkeypatch.setattr(model_renderer.hs, "glass_card", lambda *args, **kwargs: cards.append(args))
-  monkeypatch.setattr(model_renderer.rl, "draw_rectangle_rec", lambda *args, **kwargs: None)
-  for _ in range(frames):
-    renderer._layout_lead_capsule_carrot(cx, car_top)
+  plates = record_draws(monkeypatch)
+  renderer._layout_lead_capsule_carrot(cx, box_top, box_foot)
   renderer._draw_lead_capsule_carrot(*renderer._lead_capsule)
-  return renderer, {d[0]: d[1:] for d in renderer._type.drawn}, cards[0]
+  return renderer, {d[0]: d[1:] for d in renderer._type.drawn}, plates
 
 
 SLOWING = dict(_carrot_long_active=True, _carrot_x_state=3, _carrot_v_ego=12.0, _carrot_traffic_state=1)
 
 
-def test_state_word_heads_the_lead_card_and_never_moves_its_figures(monkeypatch):
+def test_state_word_sits_over_the_box_and_never_moves_the_figures(monkeypatch):
   hs = model_renderer.hs
-  _, plain, _ = _drawn_card(monkeypatch, _carrot_lead_trend=-1)
-  _, headed, card = _drawn_card(monkeypatch, _carrot_lead_trend=-1, **SLOWING)
+  _, plain, _ = _drawn_readout(monkeypatch, _carrot_lead_trend=-1)
+  _, worded, plates = _drawn_readout(monkeypatch, _carrot_lead_trend=-1, **SLOWING)
 
-  assert list(headed) == ["신호 감속", "45", "km/h", "49", "m"]
-  # Same place, size and weight for every figure and caption with and without the word.
+  assert list(worded) == ["신호 감속", "45", "49", "m"]
+  # Same place, size and weight for every figure with and without the word.
   for text in plain:
-    assert headed[text][:3] == pytest.approx(plain[text][:3])
-    assert headed[text][4] == plain[text][4]
-  # The word is the card's one colour: the trend tint and the state's gap colour give way to white.
+    assert worded[text][:3] == pytest.approx(plain[text][:3])
+    assert worded[text][4] == plain[text][4]
+  # The word is the readout's one colour: the trend tint gives way to white.
   assert plain["45"][3] is hs.AMBER
-  assert headed["신호 감속"][2:4] == (model_renderer.LEAD_HEAD_SIZE, hs.YELLOW)
-  assert headed["45"][3] is hs.TEXT and headed["49"][3] is hs.TEXT
-  # The word sits inside the card, above the figures' cap line.
-  top, half = card[1], model_renderer.LEAD_HEAD_SIZE / 2
-  assert top < headed["신호 감속"][1] - half
-  assert headed["신호 감속"][1] + half < headed["45"][1] - model_renderer.LEAD_SIZE * hs.INTER_CAP
+  assert worded["신호 감속"][2:4] == (model_renderer.LEAD_STATE_SIZE, hs.YELLOW)
+  assert worded["45"][3] is hs.TEXT and worded["49"][3] is hs.TEXT
+  # Its plate stands clear above the box, wide enough for the word.
+  (x, y, w, h, *_), = plates
+  assert y + h == pytest.approx(500.0 - model_renderer.LEAD_LIFT)
+  assert w >= CardType().width("신호 감속", model_renderer.LEAD_STATE_SIZE) + 2 * model_renderer.LEAD_PAD
 
 
-def test_state_word_card_is_wide_enough_for_the_word(monkeypatch):
-  renderer = card_renderer(monkeypatch, _carrot_carrot_cruise=True, _carrot_lead_dist=5.0, _carrot_lead_status=True,
-                           _carrot_lead_speed=0.0, _carrot_card_on_lead=True)
-  renderer._layout_lead_capsule_carrot(900.0, 500.0)
+def test_closing_in_reddens_the_figures_and_leaves_the_word_its_colour(monkeypatch):
+  hs = model_renderer.hs
+  _, drawn, plates = _drawn_readout(monkeypatch, _carrot_lead_closing=True, **SLOWING)
 
-  word = renderer._type.width("당근 크루즈", model_renderer.LEAD_HEAD_SIZE)
-  assert renderer._lead_capsule[3] >= word + 2 * model_renderer.LEAD_PAD
-
-
-def test_state_word_card_is_red_with_white_text_when_closing(monkeypatch):
-  _, drawn, card = _drawn_card(monkeypatch, _carrot_lead_closing=True, **SLOWING)
-
-  assert card[5] is model_renderer.hs.CARD_WARN
-  assert all(drawn[text][3] is model_renderer.hs.TEXT for text in ("신호 감속", "45", "49"))
+  assert [plate[5] for plate in plates] == [hs.CARD_BODY, hs.CARD_WARN]
+  assert drawn["신호 감속"][3] is hs.YELLOW
+  assert all(drawn[text][3] is hs.TEXT for text in ("45", "49"))
 
 
 def test_state_word_keeps_the_last_figures_only_through_a_short_dropout(monkeypatch):
-  renderer, _, _ = _drawn_card(monkeypatch, **SLOWING)
+  renderer, _, _ = _drawn_readout(monkeypatch, **SLOWING)
   held = renderer._lead_capsule
   renderer._carrot_lead_status = False
   renderer._carrot_lead_dist = 0.0
-  renderer._layout_lead_capsule_carrot(960.0, 460.0)
-  assert renderer._lead_capsule == held
+  renderer._layout_lead_capsule_carrot(960.0, 460.0, 560.0)  # the caller now passes the path end
+  assert renderer._lead_capsule == held  # word and figures alike stay where they were
 
   renderer._carrot_card_on_lead = False  # gone past the pin time
-  renderer._layout_lead_capsule_carrot(960.0, 460.0)
-  assert renderer._lead_capsule[0] == []
-  assert renderer._lead_capsule[4] == model_renderer.LEAD_STATE_H
+  renderer._layout_lead_capsule_carrot(960.0, 460.0, 560.0)
+  assert renderer._lead_capsule[0] is not None and renderer._lead_capsule[1] is None
   # Back in the slot but not settled yet: still the word alone, never the old figures.
   renderer._carrot_lead_status = True
-  renderer._layout_lead_capsule_carrot(960.0, 460.0)
-  assert renderer._lead_capsule[0] == []
+  renderer._layout_lead_capsule_carrot(960.0, 460.0, 560.0)
+  assert renderer._lead_capsule[1] is None
+
+
+def box_renderer(monkeypatch, *, dist=49.0, w=127.0, base=600.0, **state):
+  renderer = card_renderer(monkeypatch, _carrot_lead_dist=dist, _carrot_lead_status=True, _carrot_lead_speed=45.0,
+                           _carrot_path_x=1080, _carrot_path_y=base, _carrot_path_width_px=w,
+                           _carrot_tf_distance=0.0, **state)
+  renderer._rect = model_renderer.rl.Rectangle(30, 30, 2100, 1020)
+  frames = []
+  monkeypatch.setattr(model_renderer.hs, "frame", lambda x, y, w, h, width, color, shade=None: frames.append((x, y, w, h, width, color)))
+  renderer._draw_path_end_overlay_carrot()
+  return renderer, frames
+
+
+@pytest.mark.parametrize("track_id, closing, colour", [
+  (0, False, model_renderer.LEAD_RADAR),
+  (7, False, model_renderer.LEAD_TRACK),
+  (-1, False, model_renderer.LEAD_BLUE),
+  (7, True, model_renderer.LEAD_RED),
+])
+def test_the_lead_stands_in_one_box_coloured_by_what_sees_it(monkeypatch, track_id, closing, colour):
+  renderer, frames = box_renderer(monkeypatch, _carrot_radar_track_id=track_id, _carrot_lead_closing=closing)
+
+  (x, y, w, h, width, drawn), = frames
+  assert drawn is colour
+  assert width == (model_renderer.LEAD_BOX_STROKE_CLOSING if closing else model_renderer.LEAD_BOX_STROKE)
+  assert x + w / 2 == pytest.approx(1080.0)
+  assert y < 600.0 < y + h  # around the car: from over its roof to just under its bumper
+  assert renderer._float_boxes[0] == (x, y, w, h)  # other cars' tags keep off it
+
+
+def test_no_box_without_a_lead(monkeypatch):
+  renderer = card_renderer(monkeypatch, _carrot_path_x=1080, _carrot_path_y=600, _carrot_path_width_px=127,
+                           _carrot_tf_distance=0.0)
+  monkeypatch.setattr(model_renderer.hs, "frame", lambda *args: pytest.fail("a box without a lead"))
+  renderer._draw_path_end_overlay_carrot()
+
+  assert renderer._lead_capsule is None
+
+
+@pytest.mark.parametrize("w, base", [(62.0, 570.0), (127.0, 600.0), (311.0, 700.0), (560.0, 870.0), (800.0, 1000.0)])
+def test_the_box_grows_with_the_lead_and_always_leaves_room_for_the_figures(monkeypatch, w, base):
+  renderer, frames = box_renderer(monkeypatch, w=w, base=base, _carrot_radar_track_id=7)
+
+  _, y, bw, bh, *_ = frames[0]
+  assert model_renderer.LEAD_BOX_MIN <= bw <= model_renderer.LEAD_BOX_MAX_W
+  assert bh <= model_renderer.LEAD_BOX_MAX_H
+  _, mid = renderer._lead_capsule[1][1:3]
+  assert mid - model_renderer.LEAD_CARD_H / 2 >= y + bh
+  assert mid + model_renderer.LEAD_CARD_H / 2 <= 1050  # on screen even right behind a stopped car
 
 
 def _signal_wait_renderer(monkeypatch):
@@ -835,8 +893,12 @@ def test_signal_wait_stays_put_while_a_far_car_blinks_in_and_out_of_the_lead_slo
     for lead, span in ((True, on_s), (False, off_s)):
       for _ in range(max(1, round(span / 0.05))):
         renderer._update_card_on_lead_carrot(lead, now)
-        renderer._layout_lead_capsule_carrot(lead_x if lead else end_x, lead_top if lead else end_top)
-        positions.append(renderer._lead_capsule[1:3])
+        renderer._carrot_lead_status = lead
+        renderer._carrot_lead_dist = 60.0 if lead else 0.0
+        renderer._layout_lead_capsule_carrot(lead_x if lead else end_x, lead_top if lead else end_top, 520.0)
+        plate, figures = renderer._lead_capsule
+        assert figures is None  # the blinking car never flashes its figures
+        positions.append(plate[1:3])
         now += 0.05
 
   assert not renderer._carrot_card_on_lead
@@ -869,45 +931,45 @@ def test_signal_wait_moves_onto_a_settled_lead_and_ignores_short_dropouts(monkey
   assert not renderer._carrot_card_on_lead
 
 
-def test_signal_wait_eases_onto_the_lead_roof_once_settled(monkeypatch):
+def test_signal_wait_eases_onto_the_lead_box_once_settled(monkeypatch):
   renderer = _signal_wait_renderer(monkeypatch)
+  renderer._layout_lead_capsule_carrot(*_end_roof(renderer), 600.0)  # over the path end first
+  start = renderer._lead_capsule[0][1:3]
   renderer._carrot_card_on_lead = True
   renderer._carrot_lead_status = True
-  lead_x, lead_top = 900.0, 380.0
-  renderer._layout_lead_capsule_carrot(lead_x, lead_top)  # first frame starts at the target
+  lead_x, box_top = 900.0, 380.0
+  renderer._layout_lead_capsule_carrot(lead_x, box_top, 520.0)
+  first = renderer._lead_capsule[0][1:3]
+  assert lead_x < first[0] < start[0]  # eased, not jumped
   for _ in range(60):
-    renderer._layout_lead_capsule_carrot(lead_x, lead_top)
+    renderer._layout_lead_capsule_carrot(lead_x, box_top, 520.0)
 
-  cx, mid = renderer._lead_capsule[1:3]
-  assert cx == pytest.approx(lead_x)
-  # Settled on a lead, the word shares the card with the lead's figures; the card's foot stays on the roof.
-  height = model_renderer.LEAD_CARD_H + model_renderer.LEAD_HEAD_H
-  assert renderer._lead_capsule[4] == height
-  assert mid + height / 2 == pytest.approx(lead_top - model_renderer.LEAD_LIFT)
+  cx, mid = renderer._lead_capsule[0][1:3]
+  assert cx == pytest.approx(lead_x, abs=0.1)
+  assert mid + model_renderer.LEAD_STATE_H / 2 == pytest.approx(box_top - model_renderer.LEAD_LIFT, abs=0.1)
 
 
-def test_signal_wait_keeps_the_lead_roof_through_a_dropout(monkeypatch):
+def test_signal_wait_keeps_its_place_through_a_dropout(monkeypatch):
   renderer = _signal_wait_renderer(monkeypatch)
   renderer._carrot_card_on_lead = True
   renderer._carrot_lead_status = True
   for _ in range(5):
-    renderer._layout_lead_capsule_carrot(900.0, 380.0)
-  held = renderer._lead_capsule[1:3]
+    renderer._layout_lead_capsule_carrot(900.0, 380.0, 520.0)
+  held = renderer._lead_capsule[0][1:3]
   # The lead drops out for a few frames; the caller then passes the path-end point.
   renderer._carrot_lead_status = False
-  end_x, end_top = _end_roof(renderer)
   for _ in range(5):
-    renderer._layout_lead_capsule_carrot(end_x, end_top)
+    renderer._layout_lead_capsule_carrot(*_end_roof(renderer), 600.0)
 
-  assert renderer._lead_capsule[1:3] == pytest.approx(held)
+  assert renderer._lead_capsule[0][1:3] == pytest.approx(held)
 
 
-def test_figure_card_still_follows_the_lead_directly(monkeypatch):
+def test_figures_follow_the_lead_directly(monkeypatch):
   renderer = card_renderer(monkeypatch, _carrot_lead_dist=30.0, _carrot_radar_track_id=0, _carrot_lead_status=True,
                            _carrot_lead_speed=0.0, _carrot_card_pos=(1.0, 2.0))
-  renderer._layout_lead_capsule_carrot(900.0, 380.0)
+  renderer._layout_lead_capsule_carrot(900.0, 380.0, 520.0)
 
-  assert renderer._lead_capsule[1] == 900.0
+  assert renderer._lead_capsule[1][1] == 900.0
   assert renderer._carrot_card_pos is None
 
 
@@ -917,7 +979,7 @@ def test_lead_runs_vision_only_shows_vision_distance_with_tenths_up_close(monkey
 
   assert renderer._lead_runs_carrot() == [
     ("num", "8.7", model_renderer.LEAD_SIZE, model_renderer.hs.TEXT),
-    ("unit", "m", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT_3),
+    ("unit", "m", model_renderer.LEAD_UNIT_SIZE, model_renderer.hs.TEXT),
   ]
 
 
@@ -939,7 +1001,7 @@ def test_lead_distance_uses_tenths_only_below_ten_metres(monkeypatch, dist, text
   (0, True, model_renderer.LEAD_RED),
   (-1, True, model_renderer.LEAD_RED),
 ])
-def test_lead_crescent_neutral_radar_amber_track_blue_camera_red_only_when_closing(track_id, closing, colour):
+def test_lead_colour_neutral_radar_amber_track_blue_camera_red_only_when_closing(track_id, closing, colour):
   renderer = lead_renderer(_carrot_radar_track_id=track_id, _carrot_lead_closing=closing)
 
   assert renderer._lead_stroke_carrot() is colour

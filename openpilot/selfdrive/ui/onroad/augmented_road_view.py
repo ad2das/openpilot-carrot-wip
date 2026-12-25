@@ -133,6 +133,7 @@ class AugmentedRoadView(CameraView):
     if not self._suppress_camera_for_cluster:
       # Draw the model overlay only with the camera view
       _t = time.monotonic()
+      self._hud_renderer.draw_shades(self._content_rect)
       timing.call('model', self.model_renderer.render, self._content_rect)
       model_ms = (time.monotonic() - _t) * 1000.0
     _t = time.monotonic()

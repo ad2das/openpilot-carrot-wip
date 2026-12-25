@@ -288,7 +288,7 @@ class Type:
     left = x - width * align
     top = baseline - base * size
     if shadow:
-      self._raw(font, text, left, top + max(2.0, size * 0.03), size, rl.Color(0, 0, 0, min(170, color.a)), spacing)
+      self._raw(font, text, left, top + min(4.0, max(2.0, size * 0.03)), size, rl.Color(0, 0, 0, min(170, color.a)), spacing)
     self._raw(font, text, left, top, size, color, spacing)
     return width
 
@@ -394,6 +394,16 @@ def card(x: float, y: float, w: float, h: float, fill: rl.Color = GLASS, radius:
     rl.draw_rectangle_rounded_lines_ex(_rect, roundness, 12, edge_width, edge)
 
 
+def frame(x: float, y: float, w: float, h: float, width: float, color: rl.Color, shade: "rl.Color | None" = None) -> None:
+  """Rounded outline with the stroke inside the box; `shade` is a slightly wider dark line under it for bright roads."""
+  r = min(w, h) * 0.11 + 6.0
+  _rect.x, _rect.y, _rect.width, _rect.height = x + width, y + width, w - 2 * width, h - 2 * width
+  roundness = min(1.0, 2.0 * r / min(_rect.width, _rect.height))
+  if shade is not None:
+    rl.draw_rectangle_rounded_lines_ex(_rect, roundness, 10, width + 3.0, shade)
+  rl.draw_rectangle_rounded_lines_ex(_rect, roundness, 10, width, color)
+
+
 def pill(x: float, y: float, w: float, h: float, fill: rl.Color, edge: "rl.Color | None" = None) -> None:
   card(x, y, w, h, fill, h / 2.0, edge, 2.0)
 
@@ -431,14 +441,15 @@ def vignette(cx: float, cy: float, radius: float, color: rl.Color) -> None:
 # fades downwards and a soft drop shadow. Tiles are opaque gradients in a signal colour.
 
 # (top, sheen end, bottom) body colours, alpha included.
-CARD_BODY = (rgba(38, 42, 50, 242), rgba(20, 23, 30, 244), rgba(10, 12, 16, 246))
-CARD_WARN = (rgba(87, 32, 35, 240), rgba(57, 12, 14, 241), rgba(34, 8, 10, 242))
-CARD_EDGE = (rgba(255, 255, 255, 64), rgba(255, 255, 255, 16), rgba(255, 255, 255, 10))
+CARD_BODY = (rgba(8, 9, 12, 224),) * 3
+CARD_WARN = (rgba(74, 16, 20, 246),) * 3
+CARD_EDGE = (rgba(8, 9, 12, 120),) * 3
 TILE_RED = (rgba(255, 107, 97), rgba(200, 30, 30))
 TILE_AMBER = (rgba(255, 179, 42), rgba(240, 138, 0))
-CHIP_FILL = rgba(13, 16, 21, 228)
+CHIP_FILL = rgba(22, 24, 29, 246)
 WHITE = rgba(255, 255, 255)
 NAV = rgba(43, 155, 255)
+DRIVE_BLUE = rgba(38, 104, 246)
 LIVE_GREEN = rgba(52, 199, 89)
 WARN_RED = rgba(255, 69, 58)
 PROMPT_AMBER = rgba(255, 159, 10)
@@ -452,6 +463,15 @@ zones: dict[str, tuple[float, float, float, float]] = {}
 
 _RIBBONS: dict[tuple, np.ndarray] = {}
 _ORIGIN = rl.Rectangle(0.0, 0.0, 1.0, 1.0)
+
+
+def wheel(cx: float, cy: float, size: float, color: rl.Color) -> None:
+  """Steering wheel: rim, hub and three spokes."""
+  radius, stroke = size / 2.0, size * 0.115
+  rl.draw_ring(rl.Vector2(cx, cy), radius - stroke, radius, 0.0, 360.0, 48, color)
+  rl.draw_circle_v(rl.Vector2(cx, cy), size * 0.12, color)
+  for angle in (180.0, 0.0, 90.0):
+    rl.draw_line_ex(rl.Vector2(cx, cy), rl.Vector2(*polar(cx, cy, radius - stroke / 2, angle)), stroke, color)
 
 
 def front_facing(pts: np.ndarray) -> np.ndarray:
@@ -631,7 +651,7 @@ def glass_card(x: float, y: float, w: float, h: float, r: float = 38.0, body=CAR
     return
   def layers():
     pad = int(math.ceil(18 * 0.6)) + 2
-    stack = _shadow_layers(h, r, 10.0, 18.0, 120) if shadow else []
+    stack = _shadow_layers(h, r, 8.0, 18.0, 70) if shadow else []
     stack.append((0.0, 0.0, 0.0, h, r, CARD_EDGE, (0.0, 0.5, 1.0), 0.0))
     stack.append((1.5, 1.5, -3.0, h - 3.0, r - 1.5, body, (0.0, 0.45, 1.0), 0.0))
     return h, pad, pad, pad, pad + 10 + 2, int(math.ceil(r + 18 * 0.6)) + 2, stack
@@ -639,7 +659,7 @@ def glass_card(x: float, y: float, w: float, h: float, r: float = 38.0, body=CAR
   if _slices.draw(("card", round(h, 1), round(r, 1), tuple((c.r, c.g, c.b, c.a) for c in body), shadow), layers, x, y, w, tint):
     return
   if shadow:
-    soft_shadow(x, y, w, h, r, alpha=int(120 * alpha))
+    soft_shadow(x, y, w, h, r, dy=8.0, alpha=int(70 * alpha))
   if alpha < 1.0:
     body = tuple(with_alpha(c, int(c.a * alpha)) for c in body)
   edge = CARD_EDGE if alpha >= 1.0 else tuple(with_alpha(c, int(c.a * alpha)) for c in CARD_EDGE)
@@ -698,17 +718,36 @@ def bottom_band(x: float, y: float, w: float, h: float, r: float, fill: rl.Color
   draw_polygon_solid(front_facing(np.ascontiguousarray(np.concatenate([left, right[::-1]]), dtype=np.float32)), fill)
 
 
-def ellipse_glow(cx: float, cy: float, rx: float, ry: float, color: rl.Color) -> None:
-  """Radial glow squashed into an ellipse (a light pool on the road)."""
-  rl.rl_push_matrix()
-  rl.rl_translatef(float(cx), float(cy), 0.0)
-  rl.rl_scalef(1.0, float(ry) / float(rx), 1.0)
-  rl.draw_circle_gradient(rl.Vector2(0.0, 0.0), float(rx), color, rgba(color.r, color.g, color.b, 0))
-  rl.rl_pop_matrix()
-
-
 def glow(cx: float, cy: float, radius: float, color: rl.Color) -> None:
   rl.draw_circle_gradient(rl.Vector2(float(cx), float(cy)), float(radius), color, rgba(color.r, color.g, color.b, 0))
+
+
+_scrim_tex: "rl.Texture | None" = None
+
+
+def _scrim_texture() -> rl.Texture:
+  """A round shade baked once: solid over the middle, then a smooth fall to nothing, so it never shows an edge."""
+  global _scrim_tex
+  if _scrim_tex is None:
+    n = 128
+    axis = (np.arange(n, dtype=np.float32) + 0.5) / n * 2.0 - 1.0
+    d = np.clip((np.hypot(axis[None, :], axis[:, None]) - 0.25) / 0.75, 0.0, 1.0)
+    alpha = 1.0 - d * d * (3.0 - 2.0 * d)
+    pixels = np.zeros((n, n, 4), dtype=np.uint8)
+    pixels[..., 3] = np.clip(alpha * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    image = rl.gen_image_color(n, n, rl.Color(0, 0, 0, 0))
+    rl.ffi.memmove(image.data, pixels.tobytes(), pixels.nbytes)
+    _scrim_tex = rl.load_texture_from_image(image)
+    rl.unload_image(image)
+    rl.set_texture_filter(_scrim_tex, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+  return _scrim_tex
+
+
+def scrim(cx: float, cy: float, rx: float, ry: float, alpha: int) -> None:
+  """Soft shade behind type that stands on the camera image without a card: one textured quad."""
+  tex = _scrim_texture()
+  rl.draw_texture_pro(tex, rl.Rectangle(0, 0, tex.width, tex.height), rl.Rectangle(cx - rx, cy - ry, 2 * rx, 2 * ry),
+                      rl.Vector2(0, 0), 0.0, rgba(255, 255, 255, alpha))
 
 
 def hgradient_line(x: float, y: float, w: float, h: float, color: rl.Color) -> None:
@@ -866,14 +905,6 @@ def stroke_ribbon(points, half) -> np.ndarray:
   d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-6)
   n = np.stack([-d[:, 1], d[:, 0]], axis=1) * np.reshape(np.asarray(half, dtype=np.float32), (-1, 1))
   return front_facing(np.ascontiguousarray(np.concatenate([pts + n, (pts - n)[::-1]])))
-
-
-def taper_curve(p0, p1, p2, width: float, color: rl.Color, steps: int = 18) -> None:
-  """Quadratic Bezier crescent: full width at the middle, tapering to points at both ends (one draw)."""
-  pts = [p0] + _quad_points(p0, p1, p2, steps)
-  t = np.linspace(0.0, 1.0, len(pts))
-  half = np.maximum(width / 2.0 * np.sin(np.pi * t) ** 0.6, 0.35)
-  draw_polygon_solid(stroke_ribbon(pts, half), color)
 
 
 def polyline(points, width: float, color: rl.Color) -> None:

@@ -26,46 +26,48 @@ WEEKDAYS_KO = ("일", "월", "화", "수", "목", "금", "토")
 # Layout, in content-rect pixels. Four instrument cards hold the corners (guidance top-left, tyres
 # top-right, drive bottom-left, trip bottom-right); the clock floats top-centre over the image.
 EDGE_X = 36
-M_X = 36
-M_TOP = 32
-M_BOTTOM = 30
-CARD_R = 38
+M_X = 44
+M_TOP = 38
+M_BOTTOM = 40
+CARD_R = 36
 TOP_SHADE_H = 250
 BOTTOM_SHADE_H = 400
 DRIVE_W = 740
-DRIVE_H = 412
-DRIVE_FOOT_H = 86    # status strip under the speed: gear, gap, mode
+DRIVE_H = 372
 GAP_LEVELS_MIN = 2   # CruiseGapLevels range: how many following gaps the gap button cycles
 GAP_LEVELS_MAX = 4
-GAP_LEFT = 124.0     # meter span inside the foot strip, from the card's left edge
-GAP_RIGHT = 448.0
+GAP_LEFT = 6.0       # meter span in the foot row, from the block's left edge
+GAP_RIGHT = 330.0
 GAP_SEG_H = 20.0
 GAP_SEG_GAP = 8.0
 GAP_CAR_W = 54.0
 GAP_GLASS = hs.rgba(30, 33, 40, 255)
-SET_SIZE = 92
-SET_LABEL_SIZE = 42
-SET_BASE = 92
-CHIP_SIZE = 52
-CHIP_LABEL_SIZE = 46
+SET_SIZE = 72         # set speed under the limit sign
+SET_WHEEL = 52
+GEAR_MID = 34         # top row: gears, then the reason for a lower speed
+GEAR_PITCH = 58
+GEAR_X = 16
+CHIP_X = 262
+CHIP_SIZE = 54
+CHIP_LABEL_SIZE = 48
 CHIP_H = 76
-SPEED_SIZE = 248
-SPEED_BASE = 300
-UNIT_SIZE = 44
+SPEED_SIZE = 312
+SPEED_BASE = 286
 OVER_LIMIT_AMBER = 2  # shown speed more than this over the limit turns amber
 OVER_LIMIT_RED = 10  # km/h over the limit that turns it red
 OVER_LIMIT_HOLD = 2  # a colour stays while within this much below its threshold: cruising at limit + 10 must not flicker
-SIGN_R = 100
-SIGN_RIGHT = 122
-SIGN_Y = 190
-LIGHT_W = 150        # traffic light: a horizontal capsule in the card's top-right corner, so the sign never moves
+SIGN_R = 98
+SIGN_X = 620
+SIGN_Y = 172
+LIGHT_W = 150        # traffic light: a horizontal capsule above the sign, so the sign never moves
 LIGHT_H = 62
-LIGHT_MID = 50
-STATUS_SIZE = 42
+LIGHT_MID = 28
+STATUS_SIZE = 50
+GEAR_SIZE = 54
 NAV_W_MIN = 540
 NAV_W_MAX = 920
 NAV_H = 290
-NAV_H_SHORT = 232
+NAV_H_SHORT = 226
 NAV_TILE = 176
 NAV_DISTANCE_SIZE = 142
 NAV_UNIT_SIZE = 60
@@ -79,7 +81,7 @@ NEXT_ARROW = 84
 NEXT_DISTANCE_SIZE = 66
 NEXT_UNIT_SIZE = 34
 CLOCK_SIZE = 132
-DATE_SIZE = 56
+DATE_SIZE = 60
 CLOCK_H = 160
 SOFTHOLD_SIZE = 100  # SoftHold pill, screen centre
 SOFTHOLD_H = 160
@@ -89,30 +91,30 @@ TOPX_LAMP_W = 128
 TOPX_LAMP_H = 54
 BADGE_SIZE = 44
 BADGE_H = 80
-TPMS_W = 340
-TPMS_H = 250
-TPMS_SIZE = 62
+TPMS_W = 370
+TPMS_H = 226
+TPMS_SIZE = 68
+TPMS_SHIFT = 26       # the figures end on the same right edge as the trip row below
 SYS_W = TPMS_W         # link + device card: the tyre card's width, so the right column stays out of the road
-SYS_R = 30
-SYS_PAD = 26
+SYS_PAD = 12
 SYS_LINK_H = 66
 SYS_LINK_SIZE = 38
+SYS_DOT_R = 8         # link state dot before its label
+SYS_DOT_W = 24
 SYS_DEVICE_H = 150
 SYS_VALUE_SIZE = 80    # only CPU temperature and memory, large
 SYS_VALUE_MID = 62
 SYS_MIN_GAP = 14
-SYS_LABEL_SIZE = 34
+SYS_LABEL_SIZE = 36
 SYS_LABEL_MID = 124
-TRIP_STATS_H = 172     # three-column stats row
-TRIP_HEAD_H = 74       # road-name header above it
-TRIP_COL_MIN = 224
-TRIP_COL_PAD = 36
-TRIP_SIZE = 78
-TRIP_UNIT_SIZE = 44
-TRIP_LABEL_SIZE = 36
-TRIP_ROAD_SIZE = 44
+TRIP_STATS_H = 92     # arrival, time left, distance left in one row
+TRIP_HEAD_H = 78       # road-name header above it
+TRIP_COL_PAD = 6
+TRIP_COL_GAP = 46
+TRIP_SIZE = 92
+TRIP_UNIT_SIZE = 48
+TRIP_ROAD_SIZE = 52
 STACK_GAP = 16
-DIM_GREY = hs.rgba(142, 147, 155)
 NAV_BLUE = hs.NAV
 # SetSpeedOverrideState.speed_color_mode -> chip colour (eco, deceleration, vehicle navigation, external navigation).
 OVERRIDE_COLORS = {1: hs.LIVE_GREEN, 2: hs.PROMPT_AMBER, 3: hs.rgba(175, 82, 222), 4: hs.CARROT}
@@ -371,6 +373,15 @@ class HudRenderer(Widget):
     speed_conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self.speed = max(0.0, v_ego * speed_conversion)
 
+  @staticmethod
+  def draw_shades(rect: rl.Rectangle) -> None:
+    """Shades under the top and bottom rows, drawn on the camera image before the model overlay so they never dim the
+    lead's figures. The corner blocks add their own, so white type holds on a sunlit road."""
+    top, bottom = int(rect.y), int(rect.y + rect.height)
+    rl.draw_rectangle_gradient_v(int(rect.x), top, int(rect.width), TOP_SHADE_H, rl.Color(0, 0, 0, 165), rl.BLANK)
+    rl.draw_rectangle_gradient_v(int(rect.x), bottom - BOTTOM_SHADE_H, int(rect.width), BOTTOM_SHADE_H,
+                                 rl.BLANK, rl.Color(0, 0, 0, 170))
+
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
     self._refresh_hud_params(time.monotonic())
@@ -379,12 +390,6 @@ class HudRenderer(Widget):
     hs.top_boxes.clear()
     self._blink_timer = (self._blink_timer + 1) % 16
     self._disp_timer = (self._disp_timer + 1) % 64
-
-    # Soft shades under the top and bottom card rows; the cards themselves carry the contrast.
-    top, bottom = int(rect.y), int(rect.y + rect.height)
-    rl.draw_rectangle_gradient_v(int(rect.x), top, int(rect.width), TOP_SHADE_H, rl.Color(0, 0, 0, 140), rl.BLANK)
-    rl.draw_rectangle_gradient_v(int(rect.x), bottom - BOTTOM_SHADE_H, int(rect.width), BOTTOM_SHADE_H,
-                                 rl.BLANK, rl.Color(0, 0, 0, 158))
 
     info = self._get_turn_info_hud_data()
     self._draw_guidance_card(rect, info)
@@ -795,74 +800,58 @@ class HudRenderer(Widget):
     label = OVERRIDE_LABELS.get(label.lower(), label.upper())
     return label, value, OVERRIDE_COLORS.get(mode, hs.LIVE_GREEN), mode == 3
 
-  # ---- drive card (bottom-left): SET row, speed + sign, gear/gap/mode ------------------------
+  # ---- drive block (bottom-left): gears, speed, limit sign over the set speed, gap and mode -------
 
   def _draw_drive_card(self, rect: rl.Rectangle) -> None:
     t = self._type
     x = rect.x + M_X
     y = rect.y + rect.height - M_BOTTOM - DRIVE_H
-    right = x + DRIVE_W
-    hs.glass_card(x, y, DRIVE_W, DRIVE_H, 40)
+    foot = y + DRIVE_H
+    # No card: one shade that leaves the corner of the screen darkest and fades out into the road.
+    hs.scrim(x + 190, foot - 110, 760, 420, 215)
     hs.panels.append((x, y, DRIVE_W, DRIVE_H))
     hs.zones["drive"] = (x, y, DRIVE_W, DRIVE_H)
 
     cruise_text = self._cruise_text()
     self._update_cruise_speed_animation(cruise_text)
     engaged = cruise_text != "--"
-    if engaged:
-      hs.hgradient_line(x + 60, y, DRIVE_W - 120, 4, hs.LIVE_GREEN)
-
-    # Right column: the limit sign keeps one place; a traffic light sits above it in the top-right corner.
     limit, camera, alarm = self._limit_state()
     light = self._traffic_light()
-    sign_x = right - SIGN_RIGHT
-    column = sign_x - SIGN_R - 20 if limit > 0 else right - 32
-    light_x = right - 32 - LIGHT_W
+    sign_x = x + SIGN_X
 
-    # SET row: the label carries the engagement colour; an active override reads as a solid pill.
-    sx = x + 32
-    sx += t.draw("SET", sx, y + SET_BASE, SET_LABEL_SIZE, hs.LIVE_GREEN if engaged else DIM_GREY, hs.BOLD, spacing=2) + 14
-    number_w = t.draw(cruise_text, sx, y + SET_BASE, SET_SIZE, hs.TEXT if engaged else hs.with_alpha(hs.TEXT, 150), hs.SEMI)
-    self._set_anchor = (sx + number_w / 2, y + SET_BASE)
+    # Gears: the one engaged stands out; a manual step or a sport gear takes the place of D.
+    gear = self._get_gear_text()
+    for i, name in enumerate(("P", "R", "N", gear if gear not in ("P", "R", "N") else "D")):
+      on = name == gear
+      t.draw_mid(name, x + GEAR_X + i * GEAR_PITCH, y + GEAR_MID, GEAR_SIZE if on else 46,
+                 hs.TEXT if on else hs.with_alpha(hs.TEXT, 120), hs.BOLD if on else hs.SEMI, align=0.5, shadow=True)
+
     chip = self._override_chip()
     if chip is not None:
       label, value, fill, white = chip
       ink = hs.TEXT if white else hs.INK
-      mid = y + SET_BASE - SET_SIZE * hs.INTER_CAP / 2
-      # The pill stops short of the sign's rim at its lower edge; the reason drops before the speed does.
-      limit_x = light_x - 16 if light else right - 32
-      if limit > 0:
-        dy = (y + SIGN_Y) - (mid + CHIP_H / 2)
-        if dy < SIGN_R:
-          limit_x = min(limit_x, sign_x - math.sqrt(SIGN_R * SIGN_R - dy * dy) - 10)
-      cx = sx + number_w + 20
-      # Full size, then a compact pill, and only then without the reason word.
-      for label_size, value_size, _chip_h, pad in ((CHIP_LABEL_SIZE, CHIP_SIZE, CHIP_H, 28), (40, 46, 68, 24)):
+      mid, limit_x = y + GEAR_MID, sign_x - LIGHT_W / 2 - 16
+      for label_size, value_size, chip_h, pad in ((CHIP_LABEL_SIZE, CHIP_SIZE, CHIP_H, 28), (42, 48, 68, 22)):  # noqa: B007 (drawn below)
         value_w = t.width(value, value_size, hs.BOLD)
         label_w = t.width(label, label_size, hs.BOLD) + 12 if label else 0.0
-        if cx + label_w + value_w + 2 * pad <= limit_x:
+        if x + CHIP_X + label_w + value_w + 2 * pad <= limit_x:
           break
       else:
         label, label_w = "", 0.0
-      cw = label_w + value_w + 2 * pad
-      hs.card(cx, mid - _chip_h / 2, cw, _chip_h, fill, _chip_h / 2, None)
+      cx = x + CHIP_X
+      hs.card(cx, mid - chip_h / 2, label_w + value_w + 2 * pad, chip_h, fill, chip_h / 2, None)
       if label:
         t.draw_mid(label, cx + pad, mid, label_size, ink, hs.BOLD)
       t.draw_mid(value, cx + pad + label_w, mid, value_size, ink, hs.BOLD)
 
-    # Speed numerals: amber a little over the limit, red well over it or over a camera's limit. One size for every
-    # speed: it is fitted to a three-digit slot beside the limit sign whether or not a sign is up, so the figure never
-    # jumps at 100 or when a sign appears.
+    # Speed: amber a little over the limit, red well over it or over a camera's limit. One size for every speed, fitted
+    # to three digits beside the sign, so the figure never jumps at 100 or when a sign appears.
     speed_text = "123" if self._debug_speed_panel else str(int(round(self.speed)))
-    unit = tr("km/h") if ui_state.is_metric else tr("mph")
-    room = min(column, right - SIGN_RIGHT - SIGN_R - 20) - (x + 26)
-    slot = "0" * max(3, len(speed_text))
-    need = t.width(slot, SPEED_SIZE, hs.SEMI, -8.0) + 12 + t.width(unit, UNIT_SIZE, hs.MEDIUM)
-    size = SPEED_SIZE * min(1.0, max(0.6, room / need))
+    room = SIGN_X - SIGN_R - 22
+    size = SPEED_SIZE * min(1.0, max(0.6, room / t.width("0" * max(3, len(speed_text)), SPEED_SIZE, hs.BOLD, -9.0)))
     self._over_limit = self._over_limit_next(self._over_limit, round(self.speed) - limit if limit > 0 else 0, camera)
     speed_color = (hs.TEXT, hs.AMBER, hs.WARN_RED)[self._over_limit]
-    w = t.draw(speed_text, x + 26, y + SPEED_BASE, size, speed_color, hs.SEMI, spacing=-8 * size / SPEED_SIZE)
-    t.draw(unit, x + 26 + w + 12, y + SPEED_BASE, UNIT_SIZE, hs.TEXT_3, hs.MEDIUM)
+    t.draw(speed_text, x - 4, y + SPEED_BASE, size, speed_color, hs.BOLD, shadow=True, spacing=-9 * size / SPEED_SIZE)
 
     if limit > 0:
       if alarm:
@@ -870,28 +859,31 @@ class HudRenderer(Widget):
         hs.glow(sign_x, y + SIGN_Y, 124 * SIGN_R / 86, hs.rgba(255, 69, 58, int(90 + 90 * pulse)))
       hs.regulatory_sign(sign_x, y + SIGN_Y, str(limit), t, SIGN_R / 86)
     if light:
-      ly = y + LIGHT_MID
-      hs.card(light_x, ly - LIGHT_H / 2, LIGHT_W, LIGHT_H, hs.rgba(0, 0, 0, 160), LIGHT_H / 2, hs.rgba(255, 255, 255, 46), 1.5)
+      ly, light_x = y + LIGHT_MID, sign_x - LIGHT_W / 2
+      hs.card(light_x, ly - LIGHT_H / 2, LIGHT_W, LIGHT_H, hs.rgba(0, 0, 0, 225), LIGHT_H / 2, None)
       for cx, color, on in ((light_x + LIGHT_W * 0.28, hs.WARN_RED, light == "red"),
                             (light_x + LIGHT_W * 0.72, hs.LIVE_GREEN, light == "green")):
         if on:
           hs.glow(cx, ly, 50, hs.with_alpha(color, 150))
         hs.dot(cx, ly, 21, color if on else hs.with_alpha(color, 46))
 
-    # Status strip: a recessed band along the card's foot, split from the speed by a hairline.
-    foot = y + DRIVE_H - DRIVE_FOOT_H
-    hs.bottom_band(x + 1.5, foot, DRIVE_W - 3, DRIVE_FOOT_H - 1.5, 38.5, hs.rgba(0, 0, 0, 78))
-    hs.card(x + 1.5, foot, DRIVE_W - 3, 1.5, hs.HAIRLINE, 0, None)
-    mid = foot + DRIVE_FOOT_H / 2
-    hs.card(x + 30, mid - 28, 64, 56, hs.with_alpha(hs.TEXT, 240), 13, None)
-    t.draw_mid(self._get_gear_text(), x + 62, mid, 40, hs.INK, hs.BOLD, align=0.5)
+    # Set speed: a wheel and the figure in the same white as everything else, quieter while we do not drive.
+    mid = foot - 24
+    ink = hs.TEXT if engaged else hs.with_alpha(hs.TEXT, 130)
+    number_w = t.width(cruise_text, SET_SIZE, hs.BOLD)
+    start = sign_x - (SET_WHEEL + 14 + number_w) / 2
+    hs.wheel(start + SET_WHEEL / 2, mid, SET_WHEEL, ink)
+    t.draw_mid(cruise_text, start + SET_WHEEL + 14, mid, SET_SIZE, ink, hs.BOLD, shadow=True)
+    self._set_anchor = (start + SET_WHEEL + 14 + number_w / 2, mid + SET_SIZE * hs.INTER_CAP / 2)
+
+    # Foot row: following gap and driving mode.
+    mid = foot - 22
     self._draw_gap_meter(x + GAP_LEFT, x + GAP_RIGHT, mid, self._get_cruise_gap(), self._cruise_gap_levels)
     mode_text, mode_color = self._get_driving_mode_text_and_color()
     if self._debug_speed_panel:
       mode_text, mode_color = "safe", hs.AMBER
     if mode_text:
-      mode_w = t.draw_mid(mode_text, right - 32, mid, STATUS_SIZE, hs.TEXT, hs.SEMI, align=1.0)
-      hs.dot(right - 32 - mode_w - 20, mid, 9, mode_color)
+      t.draw_mid(mode_text, x + GAP_RIGHT + 28, mid, STATUS_SIZE, mode_color, hs.BOLD, shadow=True)
 
   @staticmethod
   def _draw_gap_meter(x0: float, x1: float, cy: float, gap: int, levels: int) -> None:
@@ -952,6 +944,9 @@ class HudRenderer(Widget):
   def _device_items(self) -> tuple[tuple[str, str, bool], ...]:
     return (("CPU", f"{self._cpu_temp:.0f}°", self._cpu_temp > 80), ("MEM", self._memory_usage_text, self._memory_usage > 85))
 
+  def _system_height(self) -> int:
+    return (SYS_LINK_H if self._system_links() else 0) + (SYS_DEVICE_H if self._show_device_state > 0 else 0)
+
   def _draw_system_card(self, rect: rl.Rectangle) -> None:
     """Link dots over the device readings in one card under the tyre card, never wider than it."""
     links = self._system_links()
@@ -962,8 +957,10 @@ class HudRenderer(Widget):
     t = self._type
     h = (SYS_LINK_H if links else 0) + (SYS_DEVICE_H if device else 0)
     right = rect.x + rect.width - M_X
-    x, top = right - SYS_W, self._right_column_top(rect)
-    hs.glass_card(x, top, SYS_W, h, SYS_R)
+    tyres = hs.zones.get("tpms")
+    x, top = right - SYS_W, (tyres[1] + tyres[3] if tyres is not None else self._right_column_top(rect))
+    if tyres is None:
+      hs.scrim(x + SYS_W / 2 + 50, top + h / 2 - 20, 390, h * 1.1, 190)
     box = (x, top, SYS_W, h)
     hs.top_boxes.append(box)
     hs.zones["status"] = box
@@ -972,16 +969,15 @@ class HudRenderer(Widget):
     y = top
     if links:
       # Justified across the card, each active link lit in its own colour (APM keeps its blue).
-      widths = [t.width(label, SYS_LINK_SIZE, hs.BOLD, 0.5) for label, _ in links]
+      widths = [SYS_DOT_W + t.width(label, SYS_LINK_SIZE, hs.BOLD, 0.5) for label, _ in links]
       space = (inner - sum(widths)) / (len(widths) - 1) if len(widths) > 1 else 0.0
       lx = x + SYS_PAD if len(widths) > 1 else x + (SYS_W - widths[0]) / 2
       mid = y + SYS_LINK_H / 2 + (2 if device else 0)
       for (label, color), item_w in zip(links, widths, strict=True):
-        t.draw_mid(label, lx, mid, SYS_LINK_SIZE, color, hs.BOLD, spacing=0.5)
+        hs.dot(lx + SYS_DOT_R, mid, SYS_DOT_R, color)
+        t.draw_mid(label, lx + SYS_DOT_W, mid, SYS_LINK_SIZE, hs.TEXT, hs.BOLD, shadow=True, spacing=0.5)
         lx += item_w + space
       y += SYS_LINK_H
-      if device:
-        hs.card(x + SYS_PAD, y - 1, inner, 2, hs.rgba(255, 255, 255, 40), 1, None)
 
     if device:
       # Value over its tag, columns justified edge to edge; a hot value blinks red.
@@ -999,8 +995,8 @@ class HudRenderer(Widget):
       cx = x + SYS_PAD
       for (label, value, hot), col in zip(device, cols, strict=True):
         t.draw_mid(value, cx + col / 2, y + SYS_VALUE_MID, size, hs.WARN_RED if hot and blink else hs.TEXT,
-                   hs.SEMI, align=0.5)
-        t.draw_mid(label, cx + col / 2, y + SYS_LABEL_MID, SYS_LABEL_SIZE, hs.TEXT_2, hs.BOLD, align=0.5, spacing=1.5)
+                   hs.BOLD, align=0.5, shadow=True)
+        t.draw_mid(label, cx + col / 2, y + SYS_LABEL_MID, SYS_LABEL_SIZE, hs.TEXT, hs.BOLD, align=0.5, shadow=True, spacing=1.5)
         cx += col + space
 
   # ---- clock and link badges (top-centre) -------------------------------------------------------
@@ -1022,7 +1018,7 @@ class HudRenderer(Widget):
     pad, sep = 48.0, 32.0
     clock_w = t.width(clock, CLOCK_SIZE, hs.BOLD) if clock else 0.0
     date_w = t.width(date, DATE_SIZE, hs.SEMI) if date else 0.0
-    w = pad * 2 + clock_w + date_w + (2 * sep + 2 if clock and date else 0.0)
+    w = pad * 2 + clock_w + date_w + (sep if clock and date else 0.0)
     if clock and date and w > hi - lo:
       date, w = "", pad * 2 + clock_w
     if w > hi - lo:
@@ -1030,15 +1026,14 @@ class HudRenderer(Widget):
     cx = min(max(rect.x + rect.width / 2, lo + w / 2), hi - w / 2)
     x, top = cx - w / 2, rect.y + M_TOP
     mid = top + CLOCK_H / 2
-    hs.chip(x, top, w, CLOCK_H)
+    hs.scrim(cx, mid, w * 0.85, CLOCK_H * 1.05, 175)
     x += pad
     if clock:
-      x += t.draw(clock, x, mid + CLOCK_SIZE * hs.INTER_CAP / 2, CLOCK_SIZE, hs.TEXT, hs.BOLD)
+      x += t.draw(clock, x, mid + CLOCK_SIZE * hs.INTER_CAP / 2, CLOCK_SIZE, hs.TEXT, hs.BOLD, shadow=True)
       if date:
-        hs.card(x + sep, mid - 36, 2, 72, hs.rgba(255, 255, 255, 56), 1, None)
-        x += 2 * sep + 2
+        x += sep
     if date:
-      t.draw(date, x, mid + DATE_SIZE * 0.39, DATE_SIZE, hs.TEXT_2, hs.SEMI)
+      t.draw(date, x, mid + DATE_SIZE * 0.39, DATE_SIZE, hs.TEXT, hs.BOLD, shadow=True)
     hs.top_boxes.append((cx - w / 2, top, w, CLOCK_H))
 
   def _draw_top_exit_prompt(self, rect: rl.Rectangle) -> None:
@@ -1142,19 +1137,21 @@ class HudRenderer(Widget):
       trip = hs.zones.get("trip")
       bottom = trip[1] if trip is not None else rect.y + rect.height - M_BOTTOM + STACK_GAP
       y = bottom - STACK_GAP - TPMS_H
-    hs.glass_card(x, y, TPMS_W, TPMS_H, CARD_R)
+    # On top, the links and device readings stand in the same card, under the tyres.
+    foot = self._system_height() if top else 0
+    hs.scrim(x + TPMS_W / 2 + 50, y + (TPMS_H + foot) / 2 - 20, 390, (TPMS_H + foot) * 0.85, 190)
     if not top:
       hs.panels.append((x, y, TPMS_W, TPMS_H))
     lows = tuple(self._get_tpms_color(value) == COLORS.TPMS_LOW for value in values)
-    self._draw_tpms_car(x + TPMS_W / 2, y + TPMS_H / 2, lows)
+    self._draw_tpms_car(x + TPMS_W / 2 + TPMS_SHIFT, y + TPMS_H / 2, lows)
 
     t = self._type
-    cx, cy = x + TPMS_W / 2, y + TPMS_H / 2
+    cx, cy = x + TPMS_W / 2 + TPMS_SHIFT, y + TPMS_H / 2
     top_base, bottom_base = cy - 50 + TPMS_SIZE * hs.INTER_CAP / 2, cy + 50 + TPMS_SIZE * hs.INTER_CAP / 2
-    for value, low, vx, vy, align in zip(values, lows, (cx - 62, cx + 62, cx - 62, cx + 62),
+    for value, low, vx, vy, align in zip(values, lows, (cx - 72, cx + 72, cx - 72, cx + 72),
                                          (top_base, top_base, bottom_base, bottom_base),
                                          (1.0, 0.0, 1.0, 0.0), strict=True):
-      t.draw(self._get_tpms_text(value).strip(), vx, vy, TPMS_SIZE, hs.WARN_RED if low else hs.TEXT, hs.SEMI, align=align)
+      t.draw(self._get_tpms_text(value).strip(), vx, vy, TPMS_SIZE, hs.WARN_RED if low else hs.TEXT, hs.BOLD, align=align, shadow=True)
 
   @staticmethod
   def _draw_tpms_car(cx: float, cy: float, low: tuple[bool, bool, bool, bool]) -> None:
@@ -1304,7 +1301,7 @@ class HudRenderer(Widget):
       dist = turn_dist
       text, extra = (self._toll_label(info["tbt_main_text"]) if turn_info == hs.TURN_TOLL else ""), ""
       atc = hs.atc_engaged(info["atc_type"])
-      body, bar = hs.CARD_BODY, hs.LIVE_GREEN if atc else NAV_BLUE
+      body, bar = hs.CARD_BODY, hs.LIVE_GREEN if atc else hs.DRIVE_BLUE
       key = ("turn", turn_info)
       dist_text = self._format_turn_distance_text(dist)
 
@@ -1357,7 +1354,7 @@ class HudRenderer(Widget):
     if not number or turn_info not in hs.MANEUVER_ICONS:
       return
     w = 28 + NEXT_ARROW + 18 + t.width(number, NEXT_DISTANCE_SIZE, hs.SEMI, -2) + 10 + t.width(unit, NEXT_UNIT_SIZE, hs.MEDIUM) + 34
-    hs.glass_card(x, y, w, NEXT_H, 30, hs.CARD_BODY)
+    hs.glass_card(x, y, w, NEXT_H, CARD_R, hs.CARD_BODY)
     hs.top_boxes.append((x, y, w, NEXT_H))
     mid = y + NEXT_H / 2
     hs.maneuver_arrow(turn_info, x + 28 + NEXT_ARROW / 2, mid, NEXT_ARROW / 140.0, hs.TEXT_2)
@@ -1382,7 +1379,7 @@ class HudRenderer(Widget):
     else:
       mi = dist_m / 1609.344
       distance = [(f"{mi:.1f}" if mi < 100 else f"{mi:.0f}", True), ("mi", False)]
-    return [([(f"{eta_tm.tm_hour:02d}:{eta_tm.tm_min:02d}", True)], "도착 예정"),
+    return [([(f"{eta_tm.tm_hour:02d}:{eta_tm.tm_min:02d}", True), ("도착", False)], "도착 예정"),
             (duration, "남은 시간"), (distance, "남은 거리")]
 
   def _trip_run_width(self, runs: list[tuple[str, bool]]) -> float:
@@ -1391,7 +1388,7 @@ class HudRenderer(Widget):
     for i, (text, number) in enumerate(runs):
       if i:
         width += 12 if number else 6  # unit hugs its figure; the next figure gets air
-      width += t.width(text, TRIP_SIZE, hs.SEMI, -1.0) if number else t.width(text, TRIP_UNIT_SIZE, hs.SEMI)
+      width += t.width(text, TRIP_SIZE, hs.BOLD, -1.0) if number else t.width(text, TRIP_UNIT_SIZE, hs.BOLD)
     return width
 
   def _draw_trip(self, rect: rl.Rectangle, info: dict) -> None:
@@ -1401,48 +1398,37 @@ class HudRenderer(Widget):
 
     t = self._type
     columns = self._trip_runs(remain_sec, dist_m)
-    # Each column hugs its own figure, so a long duration does not widen the others.
-    widths = [max(TRIP_COL_MIN, max(self._trip_run_width(runs), t.width(caption, TRIP_LABEL_SIZE, hs.MEDIUM)) + TRIP_COL_PAD * 2)
-              for runs, caption in columns]
-    w = sum(widths)
+    widths = [self._trip_run_width(runs) for runs, _caption in columns]
+    w = sum(widths) + TRIP_COL_GAP * (len(widths) - 1) + 2 * TRIP_COL_PAD
     road = info["road_name"]
     if road:
-      road = t.ellipsize(road, TRIP_ROAD_SIZE, w - 2 * TRIP_COL_PAD - 34, hs.SEMI)
+      road = t.ellipsize(road, TRIP_ROAD_SIZE, w - 2 * TRIP_COL_PAD, hs.SEMI)
     h = TRIP_STATS_H + (TRIP_HEAD_H if road else 0)
     right = rect.x + rect.width - M_X
     y = rect.y + rect.height - M_BOTTOM - h
     x = right - w
-    hs.glass_card(x, y, w, h, CARD_R)
+    hs.scrim(right - w * 0.42, y + h * 0.75, w * 0.82, 270, 205)
     hs.panels.append((x, y, w, h))
     hs.zones["trip"] = (x, y, w, h)
 
     top = y
     if road:
-      # Header: the road we are on, quiet, above a hairline.
-      mid = y + TRIP_HEAD_H / 2 + 4
-      hs.dot(x + TRIP_COL_PAD + 8, mid, 8, NAV_BLUE)
-      t.draw_mid(road, x + TRIP_COL_PAD + 32, mid, TRIP_ROAD_SIZE, hs.TEXT, hs.SEMI)
-      hs.card(x + 26, y + TRIP_HEAD_H, w - 52, 2, hs.HAIRLINE, 1, None)
+      t.draw_mid(road, right - TRIP_COL_PAD, y + TRIP_HEAD_H / 2, TRIP_ROAD_SIZE, hs.TEXT, hs.BOLD, align=1.0, shadow=True)
       top = y + TRIP_HEAD_H
 
-    # Stats: big figure with its unit, caption underneath; columns split by hairlines.
-    base = top + 96
-    caption_mid = top + TRIP_STATS_H - 38
-    left = x
-    for i, ((runs, caption), col_w) in enumerate(zip(columns, widths, strict=True)):
-      cx = left + col_w / 2
-      if i:
-        hs.card(left - 1, top + 30, 2, TRIP_STATS_H - 60, hs.HAIRLINE, 1, None)
-      left += col_w
-      tx = cx - self._trip_run_width(runs) / 2
+    # The units name the figures, so no captions and no rules between them.
+    base = top + TRIP_STATS_H - 10
+    tx = x + TRIP_COL_PAD
+    for (runs, _caption), col_w in zip(columns, widths, strict=True):
+      cx = tx
       for j, (text, number) in enumerate(runs):
         if j:
-          tx += 12 if number else 6
+          cx += 12 if number else 6
         if number:
-          tx += t.draw(text, tx, base, TRIP_SIZE, hs.TEXT, hs.SEMI, spacing=-1.0)
+          cx += t.draw(text, cx, base, TRIP_SIZE, hs.TEXT, hs.BOLD, shadow=True, spacing=-1.0)
         else:
-          tx += t.draw(text, tx, base, TRIP_UNIT_SIZE, hs.TEXT_3, hs.SEMI)
-      t.draw_mid(caption, cx, caption_mid, TRIP_LABEL_SIZE, hs.TEXT_3, hs.SEMI, align=0.5)
+          cx += t.draw(text, cx, base, TRIP_UNIT_SIZE, hs.TEXT, hs.BOLD, shadow=True)
+      tx += col_w + TRIP_COL_GAP
 
   def _banner_alert_active(self) -> bool:
     """Small/mid alerts take the top-centre slot from the clock."""
