@@ -1,5 +1,12 @@
 # Repository memory
 
+- On 2026-12-25, the user removed two things that ended openpilot without a
+  driver input: the 2026-09-29 suspected-impact countdown (it saved
+  OpenpilotEnabledToggle=false and rebooted into Dashcam mode) with its detector,
+  prompt, control gates and Params, and the ESC/ABS-active soft disable and entry
+  block (espActive). espDisabled (ESC switched off) still disengages. The event
+  names stay in the schema for old logs. Do not bring either back.
+
 - On 2026-10-12, the user requested a butter-smooth final stop that never
   releases or creeps into a lead. Params ButterStop (int, default 1, Carrot
   Web incl. labels) plus lib/butter_stop.py: below 3 m/s the braking ceiling
@@ -538,8 +545,8 @@
   and use the existing bounded reboot sound helper. Saved OFF persists until
   manually enabled; reboot interrupts recording. No incident file protection or
   upload is implied. The 1.5g threshold, drop/rough-road rejection, physical
-  display/audio and actual vehicle reboot remain unvalidated. See
-  docs/impact_dashcam_20260929.md.
+  display/audio and actual vehicle reboot remain unvalidated. Removed on
+  2026-12-25, see above.
 
 - On 2026-09-29, the user expanded the Carrot Web auto-update reboot sound request
   to ordinary reboots. Use the stdlib-parent common/reboot.py helper for hardware,

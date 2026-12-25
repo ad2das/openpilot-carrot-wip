@@ -219,8 +219,6 @@ class CarSpecificEvents:
       events.add(EventName.wrongCarMode)
     if CS.espDisabled:
       events.add(EventName.espDisabled)
-    if CS.espActive:
-      events.add(EventName.espActive)
     if CS.stockFcw:
       events.add(EventName.stockFcw)
     if CS.stockAeb:

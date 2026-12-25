@@ -353,14 +353,6 @@ class Car:
       self.params.put_bool_nonblocking("ControlsReady", True)
 
     if self.sm.all_alive(['carControl']):
-      # Guard the final application boundary, including a queued pre-reboot CC.
-      if self.params.get_bool("ImpactDashcamReboot"):
-        CC = CC.as_builder()
-        CC.enabled = CC.latActive = CC.longActive = False
-        CC.actuators = car.CarControl.Actuators.new_message()
-        CC.cruiseControl.resume = CC.cruiseControl.override = False
-        CC.cruiseControl.cancel = CS.cruiseState.enabled
-        CC = CC.as_reader()
       # Independently confirm startup once at the final application boundary.
       # Later input failures do not rearm this process-lifetime latch.
       lateral_ready = self.lateral_startup.update(self.sm, CS, 'carControl')

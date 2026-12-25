@@ -560,17 +560,9 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # Retain the schema event for historical logs, without a fallback banner.
   EventName.driverMonitorFallback: {},
 
-  # The global UI renders the cancellable countdown, including over settings.
-  # Keep sound below critical driving alerts and honor normal user volume.
-  EventName.impactDetected: {
-    ET.PERMANENT: Alert("", "", AlertStatus.normal, AlertSize.none, Priority.LOW,
-                        VisualAlert.none, AudibleAlert.prompt, 0.2),
-  },
-  EventName.impactDashcamReboot: {
-    ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("Rebooting into Dashcam Mode"),
-    ET.NO_ENTRY: NoEntryAlert("Dashcam Mode"),
-    ET.PERMANENT: NormalPermanentAlert("Rebooting into Dashcam Mode", priority=Priority.LOW),
-  },
+  # Retired; kept in the schema for old logs.
+  EventName.impactDetected: {},
+  EventName.impactDashcamReboot: {},
 
   EventName.systemReady: {
     ET.PERMANENT: Alert("", "", AlertStatus.normal, AlertSize.none, Priority.LOWEST,
@@ -985,10 +977,8 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.NO_ENTRY: NoEntryAlert("Cruise Fault: Restart the Car"),
   },
 
-  EventName.espActive: {
-    ET.SOFT_DISABLE: soft_disable_alert("Electronic Stability Control Active"),
-    ET.NO_ENTRY: NoEntryAlert("Electronic Stability Control Active"),
-  },
+  # ESC or ABS at work does not end the drive; kept in the schema for old logs.
+  EventName.espActive: {},
 
   EventName.controlsMismatch: {
     ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("Controls Mismatch"),
