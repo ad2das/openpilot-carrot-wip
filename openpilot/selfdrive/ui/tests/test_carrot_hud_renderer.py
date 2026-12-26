@@ -740,6 +740,15 @@ def test_tpms_draws_only_when_that_hud_edge_is_enabled(hud_module, monkeypatch, 
     assert cars == []
 
 
+@pytest.mark.parametrize("hour, minute, expected", [
+  (0, 5, ("오전", "12:05")), (9, 0, ("오전", "9:00")), (11, 59, ("오전", "11:59")),
+  (12, 0, ("오후", "12:00")), (13, 7, ("오후", "1:07")), (23, 59, ("오후", "11:59")),
+])
+def test_clock_12h(hud_module, hour, minute, expected):
+  module, _ = hud_module
+  assert module.clock_12h(stdlib_time.struct_time((2026, 7, 16, hour, minute, 0, 3, 197, 0))) == expected
+
+
 def test_clock_reformats_only_when_minute_key_changes(hud_module, monkeypatch):
   module, _ = hud_module
   renderer = object.__new__(module.HudRenderer)
@@ -762,19 +771,19 @@ def test_clock_reformats_only_when_minute_key_changes(hud_module, monkeypatch):
     stdlib_time.struct_time((2026, 7, 16, 13, 2, 0, 3, 197, 0)),
   ))
   localtime_calls = []
-  strftime_calls = []
-  real_strftime = stdlib_time.strftime
+  format_calls = []
+  real_clock_12h = module.clock_12h
 
   def fake_localtime():
     localtime_calls.append(True)
     return next(moments)
 
-  def fake_strftime(fmt, now):
-    strftime_calls.append((fmt, now.tm_hour, now.tm_min))
-    return real_strftime(fmt, now)
+  def counting_clock_12h(now):
+    format_calls.append((now.tm_hour, now.tm_min))
+    return real_clock_12h(now)
 
   monkeypatch.setattr(module.time, "localtime", fake_localtime)
-  monkeypatch.setattr(module.time, "strftime", fake_strftime)
+  monkeypatch.setattr(module, "clock_12h", counting_clock_12h)
   rect = module.rl.Rectangle(0, 0, 1000, 600)
 
   for _ in range(4):
@@ -782,16 +791,16 @@ def test_clock_reformats_only_when_minute_key_changes(hud_module, monkeypatch):
 
   assert len(localtime_calls) == 4
   # The wall-clock string is rebuilt only when the minute key changes.
-  assert strftime_calls == [("%H:%M", 12, 1), ("%H:%M", 12, 2), ("%H:%M", 13, 2)]
-  assert draws == ["12:01", "7월 16일 (목)", "12:01", "7월 16일 (목)",
-                   "12:02", "7월 16일 (목)", "13:02", "7월 16일 (목)"]
+  assert format_calls == [(12, 1), (12, 2), (13, 2)]
+  assert draws == ["오후", "12:01", "7월 16일 (목)", "오후", "12:01", "7월 16일 (목)",
+                   "오후", "12:02", "7월 16일 (목)", "오후", "1:02", "7월 16일 (목)"]
   assert renderer._date_time_minute_key == (2026, 197, 13, 2, 0)
   assert renderer._date_text == "7월 16일 (목)"
 
   renderer._show_date_time = 0
   monkeypatch.setattr(module.time, "localtime", lambda: pytest.fail("hidden clock read the clock"))
   renderer._draw_clock(rect)
-  assert len(draws) == 8
+  assert len(draws) == 12
 
 
 def test_render_draws_each_hud_section_in_order(hud_module, monkeypatch):

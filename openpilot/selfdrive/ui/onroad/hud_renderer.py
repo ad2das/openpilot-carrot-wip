@@ -82,6 +82,7 @@ NEXT_DISTANCE_SIZE = 66
 NEXT_UNIT_SIZE = 34
 CLOCK_SIZE = 132
 DATE_SIZE = 60
+AM_PM_GAP = 20  # 오전/오후 sits in front of the figures, in the size of the date
 CLOCK_H = 160
 SOFTHOLD_SIZE = 100  # SoftHold pill, screen centre
 SOFTHOLD_H = 160
@@ -243,6 +244,10 @@ class SetSpeedOverride:
     )
 
 
+def clock_12h(tm: time.struct_time) -> tuple[str, str]:
+  return "오전" if tm.tm_hour < 12 else "오후", f"{tm.tm_hour % 12 or 12}:{tm.tm_min:02d}"
+
+
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
@@ -301,6 +306,7 @@ class HudRenderer(Widget):
     self._cruise_gap_levels = GAP_LEVELS_MAX
 
     self._date_time_minute_key: tuple[int, int, int, int, int] | None = None
+    self._am_pm_text = ""
     self._date_time_text = ""
     self._date_text = ""
 
@@ -1014,7 +1020,8 @@ class HudRenderer(Widget):
     lo = guide[0] + guide[2] + 24 if guide is not None else rect.x
     hi = tpms[0] - 24 if tpms is not None else rect.x + rect.width
     pad, sep = 48.0, 32.0
-    clock_w = t.width(clock, CLOCK_SIZE, hs.BOLD) if clock else 0.0
+    am_pm_w = t.width(self._am_pm_text, DATE_SIZE, hs.BOLD) + AM_PM_GAP if clock else 0.0
+    clock_w = am_pm_w + t.width(clock, CLOCK_SIZE, hs.BOLD) if clock else 0.0
     date_w = t.width(date, DATE_SIZE, hs.SEMI) if date else 0.0
     w = pad * 2 + clock_w + date_w + (sep if clock and date else 0.0)
     if clock and date and w > hi - lo:
@@ -1027,6 +1034,8 @@ class HudRenderer(Widget):
     hs.scrim(cx, mid, w * 0.85, CLOCK_H * 1.05, 175)
     x += pad
     if clock:
+      t.draw(self._am_pm_text, x, mid + DATE_SIZE * 0.39, DATE_SIZE, hs.TEXT, hs.BOLD, shadow=True)
+      x += am_pm_w
       x += t.draw(clock, x, mid + CLOCK_SIZE * hs.INTER_CAP / 2, CLOCK_SIZE, hs.TEXT, hs.BOLD, shadow=True)
       if date:
         x += sep
@@ -1097,7 +1106,7 @@ class HudRenderer(Widget):
       return
 
     weekday = WEEKDAYS_KO[(now.tm_wday + 1) % 7]
-    self._date_time_text = time.strftime("%H:%M", now)
+    self._am_pm_text, self._date_time_text = clock_12h(now)
     self._date_text = f"{now.tm_mon}월 {now.tm_mday}일 ({weekday})"
     self._date_time_minute_key = minute_key
 
@@ -1377,7 +1386,8 @@ class HudRenderer(Widget):
     else:
       mi = dist_m / 1609.344
       distance = [(f"{mi:.1f}" if mi < 100 else f"{mi:.0f}", True), ("mi", False)]
-    return [([(f"{eta_tm.tm_hour:02d}:{eta_tm.tm_min:02d}", True), ("도착", False)], "도착 예정"),
+    am_pm, eta = clock_12h(eta_tm)
+    return [([(am_pm, False), (eta, True), ("도착", False)], "도착 예정"),
             (duration, "남은 시간"), (distance, "남은 거리")]
 
   def _trip_run_width(self, runs: list[tuple[str, bool]]) -> float:
