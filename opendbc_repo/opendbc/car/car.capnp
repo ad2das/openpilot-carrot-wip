@@ -280,6 +280,7 @@ struct CarState {
   steeringTouch @94 :SteeringTouch;
   clusterSpeedLimit @100 :Float32 = -1; # limit sign the car's own cluster shows, kph; 0 = no sign up, -1 = not received
   speedCameraDistance @101 :Float32; # meters to the camera the stock navigation warns about now; 0 = no warning or place unknown
+  vehicleNaviFreeway @102 :Bool; # the car's own navigation puts us on the main line of a freeway, not on a ramp; false when unknown
 
   # Optional original vehicle receive signal. Separate from torque/override.
   struct SteeringTouch {

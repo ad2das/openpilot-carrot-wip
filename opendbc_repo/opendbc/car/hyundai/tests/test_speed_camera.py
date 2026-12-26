@@ -1260,3 +1260,25 @@ def test_cluster_speed_limit(raw, age_ns, metric, expected):
   assert state._cluster_speed_limit(cp_cam) == -1  # not on this car
   state.ccnc_0x162 = {"SPEEDLIMIT": raw}
   assert state._cluster_speed_limit(cp_cam) == pytest.approx(expected, abs=0.01)
+
+
+@pytest.mark.parametrize(("link_class", "age_ns", "expected"), (
+  (1, 0, True), (1, 1_000_000_000, True), (1, 1_000_000_001, False),
+  (0, 0, False), (2, 0, False), (3, 0, False), (4, 0, False), (5, 0, False), (7, 0, False),   # ramps and junctions lead to traffic lights
+))
+def test_freeway_from_the_cars_own_navigation(link_class, age_ns, expected):
+  state = _car_state()
+  state.CP = SimpleNamespace(carFingerprint=CAR.KIA_K5_DL3_24)
+  cp = SimpleNamespace(ts_nanos={"HDA_INFO_4A3": {"LinkClass": 5_000_000_000}}, _last_update_nanos=5_000_000_000 + age_ns)
+  assert state._vehicle_navi_on_freeway(cp) is False    # not received
+  state.hda_info_4a3 = {"LinkClass": link_class}
+  assert state._vehicle_navi_on_freeway(cp) is expected
+  state.CP.carFingerprint = CAR.HYUNDAI_IONIQ_5    # its road class was never checked
+  assert state._vehicle_navi_on_freeway(cp) is False
+
+
+def test_freeway_needs_a_received_message():
+  state = _car_state()
+  state.CP = SimpleNamespace(carFingerprint=CAR.KIA_K5_DL3_24)
+  state.hda_info_4a3 = {"LinkClass": 1}
+  assert state._vehicle_navi_on_freeway(SimpleNamespace(ts_nanos={}, _last_update_nanos=0)) is False

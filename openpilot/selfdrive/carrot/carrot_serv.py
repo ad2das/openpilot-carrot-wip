@@ -161,10 +161,14 @@ TLV_TOP_EXIT_MAX_S = 120.0
 TLV_YELLOW_AFTER_GREEN_S = 3.0
 TLV_YELLOW_RUN_GAP_S = 1.0
 TLV_YELLOW_SPOT = 0.2
-# W148: no TLV on expressways (NAVER roadCategory 0 = Expressway, 1 = CityExpressway).
+# W148: no TLV on expressways (NAVER roadCategory 0 = Expressway, 1 = CityExpressway; without a phone the car's own
+# navigation: 812 km of K5 logs on its freeway class hold no stop and no traffic light).
 TLV_HIGHWAY_CATEGORIES = (0, 1)
 TLV_HIGHWAY_FRESH_S = 2.0   # carrotNavi is 2 Hz
 TLV_HIGHWAY_EXIT_S = 5.0    # non-expressway (or stale) this long before TLV comes back
+# The car's map may match a street beneath a freeway to the freeway, so slower than this it does not count and the lights
+# are back. Costs 3 s of the 341 s of false red the K5 logs hold on that class.
+TLV_HIGHWAY_CAR_MIN_MPS = 60.0 / 3.6
 
 
 def tlv_state_color(state_raw: int, left_intent: bool) -> str | None:
@@ -326,7 +330,7 @@ class CarrotServ:
     self.tlv_detect_mode_poll = 0.0
     self.tlv_stop_go = 0        # W-FGO2: CarrotTlvStopGo, polled with TrafficLightDetectMode
     self.tlv_fast_go_count = 0
-    # W148: expressway gate, fed only by the carrotNavi roadCategory.
+    # W148: expressway gate, fed by the carrotNavi roadCategory, else by carState.vehicleNaviFreeway.
     self.tlv_navi_road_category = None
     self.tlv_navi_road_category_t = -1e9
     self.tlv_highway_gate = False
@@ -537,17 +541,26 @@ class CarrotServ:
     self.traffic_light_q.append((x,y,color,cnf))
 
 
-  def _update_tlv_highway_gate(self, now) -> bool:
+  def _on_expressway(self, now, car_freeway) -> bool:
+    """A phone navigation that knows the road decides, otherwise the car's own one (LinkClass, carState.vehicleNaviFreeway).
+
+    The car's own one never takes back a red that is already up.
+    """
+    category = getattr(self, "tlv_navi_road_category", None)
+    if category is not None and now - getattr(self, "tlv_navi_road_category_t", -1e9) <= TLV_HIGHWAY_FRESH_S:
+      return category in TLV_HIGHWAY_CATEGORIES
+    red_up = self.traffic_state_src == 1 and self.traffic_state in (1, TLV_GRADED_TRAFFIC_STATE)
+    return bool(car_freeway) and not red_up
+
+  def _update_tlv_highway_gate(self, now, car_freeway=False) -> bool:
     """W148: True while the navi says the ego is on an expressway.
 
     Expressways have no signals, so the TLV must not feed carrotMan at all.
-    carrotNavi repeats at 2 Hz; a stale category is treated as non-expressway.
+    carrotNavi repeats at 2 Hz; a stale category is treated as unknown.
     Leaving takes TLV_HIGHWAY_EXIT_S so a single missing frame at an exit does
     not immediately re-enable the TLV.
     """
-    hwy = (getattr(self, "tlv_navi_road_category", None) in TLV_HIGHWAY_CATEGORIES
-           and now - getattr(self, "tlv_navi_road_category_t", -1e9) <= TLV_HIGHWAY_FRESH_S)
-    if hwy:
+    if self._on_expressway(now, car_freeway):
       if not getattr(self, "tlv_highway_gate", False):
         self.tlv_highway_gate = True
         self._log_tlv_highway_gate()
@@ -580,8 +593,10 @@ class CarrotServ:
     # WHOLE1: H1/H2/H3 exist for the stop line, where the car creeps at 0.3-1.7 m/s
     # (6e1 0.33, 6e3 <= 1.74). At speed a held red would brake for a light the car
     # no longer sees, so gate all three on being slow and off the gas.
+    car_freeway = False
     try:
       car_state = sm['carState']
+      car_freeway = bool(getattr(car_state, "vehicleNaviFreeway", False)) and float(car_state.vEgo) >= TLV_HIGHWAY_CAR_MIN_MPS
       self.tlv_hole_slow = float(car_state.vEgo) <= TLV_HOLE_HOLD_MAX_MPS and not bool(car_state.gasPressed)
     except Exception:
       self.tlv_hole_slow = False
@@ -602,7 +617,7 @@ class CarrotServ:
     # W148: on an expressway the TLV feeds nothing. Clear a held src-1 state so
     # the coast cap, red stop/hold, starts and the green chime all turn off
     # together; navi-sourced (src 0) states are not touched.
-    if self._update_tlv_highway_gate(now):
+    if self._update_tlv_highway_gate(now, car_freeway):
       self._release_unlatch()
       self.tlv_top_exit = None
       self.tlv_det_support = 0

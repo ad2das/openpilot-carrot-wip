@@ -11,9 +11,12 @@ import pytest
 
 from test_tlv_fusion import FakeSM, make_serv as base_make_serv, tlv_message
 
+from openpilot.cereal import car
+
 import openpilot.selfdrive.carrot.carrot_serv as carrot_serv
 from openpilot.selfdrive.carrot.carrot_serv import (
   CarrotServ,
+  TLV_HIGHWAY_CAR_MIN_MPS,
   TLV_HIGHWAY_CATEGORIES,
   TLV_HIGHWAY_EXIT_S,
   TLV_HIGHWAY_FRESH_S,
@@ -261,3 +264,69 @@ def test_updated_carrot_navi_records_category_always(monkeypatch):
   assert serv.tlv_navi_road_category is None
   assert serv.tlv_navi_road_category_t == 101.0
   assert serv.roadcate == 8
+
+
+def _drive(serv, state: str, freeway, n: int = 3, v_ego: float = 25.0):
+  for _ in range(n):
+    # the real message: a car that never sets the field publishes its default
+    car_state = car.CarState.new_message(vEgo=v_ego)
+    if freeway is not None:
+      car_state.vehicleNaviFreeway = freeway
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message(state, conf=0.9), carState=car_state))
+  return serv.traffic_state, serv.traffic_state_src
+
+
+@pytest.mark.parametrize(("category", "age", "freeway", "gated"), (
+  (None, 0.0, True, True),     # no phone: the car's own navigation decides
+  (None, 0.0, False, False),
+  (None, 0.0, None, False),    # a car that does not send it
+  (2, 0.0, True, False),       # the phone knows the road: a street under an elevated freeway
+  (-1, 0.0, True, False),
+  (0, 0.0, False, True),
+  (2, TLV_HIGHWAY_FRESH_S + 0.1, True, True),    # the phone went away
+  (0, TLV_HIGHWAY_FRESH_S + 0.1, False, False),
+))
+def test_the_cars_own_navigation_gates_when_no_phone_knows_the_road(monkeypatch, category, age, freeway, gated):
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: 100.0)
+  capture_events(monkeypatch)
+  serv = make_serv(2)
+  record_category(serv, category, 100.0 - age)
+  assert _drive(serv, "red", freeway) == ((0, 0) if gated else (1, 1))
+  assert serv.tlv_highway_gate is gated
+
+
+def test_red_at_the_end_of_a_ramp_is_seen_again_after_the_freeway(monkeypatch):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  capture_events(monkeypatch)
+  serv = make_serv(2)
+  assert _drive(serv, "red", True) == (0, 0)
+  assert _drive(serv, "red", False) == (0, 0)   # the ramp begins, the exit time runs
+  clock[0] += TLV_HIGHWAY_EXIT_S
+  assert _drive(serv, "red", False) == (1, 1)
+
+
+@pytest.mark.parametrize(("state", "shown"), (("red", 1), ("redLikely", 4)))
+@pytest.mark.parametrize("v_ego", (0.0, 25.0))
+def test_the_cars_own_navigation_does_not_take_back_a_red(monkeypatch, v_ego, state, shown):
+  # the map jumps from the street to the freeway above it, in front of a red
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: 100.0)
+  capture_events(monkeypatch)
+  serv = make_serv(2)
+  assert _drive(serv, state, False, v_ego=v_ego) == (shown, 1)
+  assert _drive(serv, state, True, v_ego=v_ego) == (shown, 1)
+  assert serv.tlv_highway_gate is False
+  serv.traffic_state = serv.traffic_state_src = 0   # the red is over
+  assert _drive(serv, "red", True, v_ego=v_ego) == ((0, 0) if v_ego else (1, 1))
+
+
+def test_lights_are_back_when_slow_on_the_cars_freeway(monkeypatch):
+  clock = [100.0]
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  capture_events(monkeypatch)
+  serv = make_serv(2)
+  slow = TLV_HIGHWAY_CAR_MIN_MPS - 0.1
+  assert _drive(serv, "red", True, v_ego=TLV_HIGHWAY_CAR_MIN_MPS + 0.1) == (0, 0)
+  assert _drive(serv, "red", True, v_ego=slow) == (0, 0)
+  clock[0] += TLV_HIGHWAY_EXIT_S
+  assert _drive(serv, "red", True, v_ego=slow) == (1, 1)

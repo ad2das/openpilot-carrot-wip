@@ -89,6 +89,20 @@ def test_ev_pedal_and_gear_decode(staria_params, gear, expected, pedal):
   assert str(result.gearShifter) == expected
 
 
+@pytest.mark.parametrize(("link_class", "expected"), ((1, True), (2, False)))
+def test_freeway_from_the_cars_own_navigation_reaches_car_state(staria_params, link_class, expected):
+  make, _, _ = staria_params
+  cp = make(CAR.KIA_K5_DL3_24)
+  state = carstate.CarState(cp)
+  parsers = state.get_can_parsers(cp)
+  parser = parsers[Bus.pt]
+  assert state.update_canfd(parsers).vehicleNaviFreeway is False
+  parser._add_message("HDA_INFO_4A3", ignore_counter=True)
+  parser.update([1_000_000_000, [CANPacker("hyundai_canfd_generated").make_can_msg("HDA_INFO_4A3", 0, {"LinkClass": link_class})]])
+  state.hda_info_4a3 = parser.vl["HDA_INFO_4A3"]
+  assert state.update_canfd(parsers).vehicleNaviFreeway is expected
+
+
 def test_original_staria_and_torque_fallback_unchanged(staria_params):
   make, fingerprint, _ = staria_params
   original = make(CAR.HYUNDAI_STARIA_4TH_GEN)

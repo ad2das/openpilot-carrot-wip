@@ -33,6 +33,8 @@ VEHICLE_NAVI_CAMERA_MATCH_MARGIN = 40.0
 VEHICLE_NAVI_MAX_EVENTS = 32
 VEHICLE_NAVI_CAMERA_KINDS = (0, 1, 2)
 VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES = (1, 2, 3)  # Freeway, IC, JC
+VEHICLE_NAVI_FREEWAY_LINK_CLASS = 1
+VEHICLE_NAVI_LINK_CLASS_TIMEOUT_NS = 1_000_000_000  # sent at 5 Hz
 VEHICLE_NAVI_CONTROLLED_ACCESS_ROAD_CLASSES = (1, 2)  # Freeway, arterial/city freeway
 VEHICLE_NAVI_SCHOOL_ZONE_MAX_DISTANCE = 1000.0
 VEHICLE_NAVI_POSITION_TIMEOUT_NS = 1_000_000_000
@@ -856,6 +858,17 @@ class CarState(CarStateBase):
     return (link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES or
             self.vehicleNaviRoadClass in VEHICLE_NAVI_CONTROLLED_ACCESS_ROAD_CLASSES)
 
+  def _vehicle_navi_on_freeway(self, cp):
+    """Main line of a freeway, where no traffic light stands. A ramp (IC) can end at one, so it does not count.
+
+    Only on the K5: no other car's LinkClass was checked against real drives.
+    """
+    if self.CP.carFingerprint != CAR.KIA_K5_DL3_24 or self.hda_info_4a3 is None:
+      return False
+    timestamp = self._vehicle_navi_message_timestamp(cp, "HDA_INFO_4A3")
+    return (timestamp > 0 and 0 <= cp._last_update_nanos - timestamp <= VEHICLE_NAVI_LINK_CLASS_TIMEOUT_NS and
+            int(self.hda_info_4a3["LinkClass"]) == VEHICLE_NAVI_FREEWAY_LINK_CLASS)
+
   @staticmethod
   def _decode_vehicle_navi_profile(values):
     return {
@@ -1446,6 +1459,7 @@ class CarState(CarStateBase):
     speed_limit_cam = self._update_vehicle_navi_events(cp, ret, speed_limit_cam, cp_alt) or speed_limit_cam
     ret.speedCameraDistance = self._speed_camera_distance(cp, camera_warning_speed)
     ret.clusterSpeedLimit = self._cluster_speed_limit(cp_cam)
+    ret.vehicleNaviFreeway = self._vehicle_navi_on_freeway(cp)
     self.update_speed_limit(ret, speed_limit_cam, distance_time_changed)
 
     paddle_button = self.paddle_button_prev

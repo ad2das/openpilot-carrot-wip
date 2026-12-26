@@ -390,6 +390,9 @@ PV5 구간단속은 A-CAN `0x380` byte 10 bit 4 (`SECTION_ALERT`) 상승 에지�
 삭제하고 현재 적용 중인 종류 7 제한속도 상태도 해제한다.
 `0x4BE` 무효값 `0xffffffff`, Offset 8191, 2.5 km 밖 이벤트와 지원하지 않는 값은 무시한다.
 
+`HDA_INFO_4A3 LinkClass=1`(Freeway 본선)이면 `carState.vehicleNaviFreeway`가 켜진다. 폰 내비가 도로 종류를 알려 주지 않을 때
+고속도로에서 60 km/h 이상일 때 신호등 인식(TLV)을 끄는 데만 쓴다. 이미 잡은 빨간불은 풀지 않는다. 실제 주행으로 확인한 K5(DL3 2024)에서만 켜진다. 끝에 신호등이 있을 수 있는 나들목(2)·분기점(3)은 제외한다.
+
 `AutoNaviCountDownMode`가 켜져 있으면 차량이 경고 중인 카메라로 감속하는 동안(`VehicleNaviCanControl=0` 포함) 기존
 `leftSec` 음성 카운트다운을 사용한다. 거리는 0x4BE로 받은 실제 카메라 위치인 `carState.speedCameraDistance`이고,
 위치를 모르면 감속에 쓰는 `speedLimitDistance`이다. `speedCameraDistance`는 소리 전용이며 감속 목표에는 쓰지 않는다. mode 2에서는 `speedBumpDistance`도 포함한다. 카운트다운 대상이
