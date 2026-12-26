@@ -230,10 +230,9 @@ def test_carrot_serv_set_time_invalid_timezone_preserves_localtime_and_uses_time
   assert puts == []
   assert len(calls) == 1
   cmd, kwargs = calls[0]
-  assert cmd[:2] == ["date", "-s"]
+  assert cmd[:5] == ["sudo", "-n", "date", "-u", "-s"]  # the process runs as the user comma
   assert not kwargs.get("shell", False)
   assert kwargs.get("timeout") == 10
-  assert kwargs.get("env", {}).get("TZ") == "UTC"
 
 
 def test_carrot_serv_set_time_localtime_regular_file(tmp_path, monkeypatch):

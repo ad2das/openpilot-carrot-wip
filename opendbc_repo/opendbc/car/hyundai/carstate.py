@@ -305,7 +305,7 @@ class CarState(CarStateBase):
     self.LOCAL_TIME = True if 1264 in fingerprints[pt_bus] else False
 
     self.cp_bsm = None
-    self.time_zone = "UTC"
+    self.time_zone = None  # of the device, until the navigation names the country
 
     self.cp = None
     self.cp_cam = None
@@ -1371,9 +1371,11 @@ class CarState(CarStateBase):
       if int(self.hda_info_4a3["MapSource"]) == 2:
         speed_limit_cam = True
 
-      if self.time_zone == "UTC":
+      if self.time_zone is None:
+        # Not a country while the navigation starts, and 0 before its first message.
         country_code = int(self.hda_info_4a3["CountryCode"])
-        self.time_zone = ZoneInfo(NUMERIC_TO_TZ.get(country_code, "UTC"))
+        if country_code in NUMERIC_TO_TZ:
+          self.time_zone = ZoneInfo(NUMERIC_TO_TZ[country_code])
 
     if self.canfd_wrapped_navi:
       speed_limit_cam = self._update_pv5_camera_warning(cp, cp_alt)
@@ -1406,7 +1408,7 @@ class CarState(CarStateBase):
         #ret.cruiseState.nonAdaptive = cp.vl["MANUAL_SPEED_LIMIT_ASSIST"]["MSLA_ENABLED"] == 1
         ret.cruiseState.nonAdaptive = self.manual_speed_limit_assist["MSLA_ENABLED"] == 1
 
-    if self.LOCAL_TIME and self.time_zone != "UTC":
+    if self.LOCAL_TIME and self.hda_info_4a3 is not None:
       lt = cp.vl["LOCAL_TIME"]
       y, m, d, H, M, S = int(lt["YEAR"]) + 2000, int(lt["MONTH"]), int(lt["DATE"]), int(lt["HOURS"]), int(lt["MINUTES"]), int(lt["SECONDS"])
       try:

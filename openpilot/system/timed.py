@@ -2,6 +2,7 @@
 import datetime
 import subprocess
 import time
+from pathlib import Path
 from typing import NoReturn
 
 import openpilot.cereal.messaging as messaging
@@ -9,6 +10,7 @@ from openpilot.common.time_helpers import min_date, MAX_DATE, system_time_valid
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.gps import get_gps_location_service
+from openpilot.common.utils import atomic_write
 from openpilot.system.zone_file import migrate_zone_link
 from openpilot.system.timezone_helper import (
   SOURCE_PRIORITY, current_source, apply_timezone,
@@ -16,7 +18,46 @@ from openpilot.system.timezone_helper import (
 )
 
 
-def set_time(new_epoch):
+# The processor's clock chip counts on while the device is off, but nothing can set it. So the difference to the
+# real time is kept in a file, and the next start knows the time without internet or GPS.
+CLOCK_CHIP = Path("/sys/class/rtc/rtc0/since_epoch")
+CLOCK_CHIP_STORE = Path("/data/carrot/clock_chip")  # "<chip seconds when saved> <real time - chip seconds>"
+NTP_SYNCED = Path("/run/systemd/timesync/synchronized")
+CAR_CLOCK_WINDOW = 30.0  # s; the car's clock can lag up to 20 s in its own first seconds
+
+
+def read_clock_chip() -> int | None:
+  try:
+    return int(CLOCK_CHIP.read_text())
+  except (OSError, ValueError):
+    return None
+
+
+def time_from_clock_chip() -> int | None:
+  chip = read_clock_chip()
+  try:
+    saved_chip, offset = map(int, CLOCK_CHIP_STORE.read_text().split())
+  except (OSError, ValueError):
+    return None
+  # Without power the chip starts again from 0, and the kept difference means nothing.
+  if chip is None or chip < saved_chip or chip <= time.monotonic() + 60:
+    return None
+  return chip + offset
+
+
+def save_clock_chip() -> None:
+  chip = read_clock_chip()
+  if chip is None:
+    return
+  try:
+    CLOCK_CHIP_STORE.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_write(str(CLOCK_CHIP_STORE), overwrite=True) as f:
+      f.write(f"{chip} {round(time.time()) - chip}")  # noqa: TID251
+  except OSError:
+    cloudlog.exception("timed.failed_saving_clock_chip")
+
+
+def set_time(new_epoch, source="GPS"):
   # new_epoch: GPS에서 받은 UNIX epoch(UTC 초). 화면 시계(localtime)는 시스템시계 + 타임존을
   # 읽으므로, 시스템시계를 GPS UTC로만 정확히 맞추면 로컬 시각으로 표시된다.
   diff = abs(time.time() - new_epoch)
@@ -24,7 +65,7 @@ def set_time(new_epoch):
     cloudlog.debug(f"Time diff too small: {diff:.1f}s")
     return
 
-  cloudlog.info(f"Setting system time from GPS (diff {diff:.1f}s)")
+  cloudlog.info(f"Setting system time from {source} (diff {diff:.1f}s)")
   try:
     # '@<epoch>'는 절대 UTC 순간을 지정 -> 타임존 이중변환 버그 없음.
     # sudo 필수: 일반 권한의 `date -s`는 조용히 실패한다.
@@ -36,7 +77,7 @@ def set_time(new_epoch):
 def main() -> NoReturn:
   """
     timed has two responsibilities:
-    - getting the current time from GPS
+    - getting the current time from GPS, and until then from the clock chip or the car
     - publishing the time in the logs
 
     AGNOS will also use NTP to update the time.
@@ -52,7 +93,14 @@ def main() -> NoReturn:
   gps_location_service = get_gps_location_service(params)
 
   pm = messaging.PubMaster(['clocks'])
-  sm = messaging.SubMaster([gps_location_service])
+  sm = messaging.SubMaster([gps_location_service, 'carState'], poll=gps_location_service)
+
+  # Every start begins at the time of the last shutdown, so the right time can only be later.
+  chip_time = time_from_clock_chip()
+  if chip_time is not None and time.time() < chip_time < MAX_DATE.timestamp() and not NTP_SYNCED.exists():  # noqa: TID251
+    set_time(chip_time, "clock chip")
+  time_known = False  # from NTP or GPS, in this run
+  car_clock_since = None
 
   last_tz_attempt = 0.0
   while True:
@@ -82,6 +130,18 @@ def main() -> NoReturn:
         elif gps_ok:                         # [3순위] GPS 경도 근사 (최후수단)
           apply_timezone(timezone_from_gps(gps.longitude), "gps", params)
 
+    if not time_known and NTP_SYNCED.exists():
+      time_known = True
+      save_clock_chip()
+
+    # The car's own clock (Hyundai CAN FD, set by its navigation), until something better is there.
+    car_epoch = sm['carState'].datetime / 1000.
+    if not time_known and sm.updated['carState'] and min_date().timestamp() < car_epoch < MAX_DATE.timestamp():
+      if car_clock_since is None:
+        car_clock_since = time.monotonic()
+      if time.monotonic() - car_clock_since < CAR_CLOCK_WINDOW:
+        set_time(car_epoch, "car")
+
     # 시스템 시계(절대 UTC)는 GPS fix가 있어야 설정 가능
     if not gps_ok:
       continue
@@ -91,6 +151,9 @@ def main() -> NoReturn:
       continue
 
     set_time(gps_epoch)
+    if not time_known:
+      time_known = True
+      save_clock_chip()
     time.sleep(10)
 
 if __name__ == "__main__":

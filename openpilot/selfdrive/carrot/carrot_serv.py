@@ -2277,7 +2277,7 @@ class CarrotServ:
 
     formatted_time = new_time.strftime("%Y-%m-%d %H:%M:%S")
     try:
-      subprocess.run(["date", "-s", formatted_time], env={**os.environ, "TZ": "UTC"}, check=True, timeout=10)
+      subprocess.run(["sudo", "-n", "date", "-u", "-s", formatted_time], check=True, timeout=10)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
       print("timed.failed_setting_time")
 
