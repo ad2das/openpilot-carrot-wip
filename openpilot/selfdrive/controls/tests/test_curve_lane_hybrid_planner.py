@@ -70,17 +70,6 @@ class StubMpc:
     self.solve_time = 0.001
 
 
-class StubBendCenter:
-  """No bend in these tests asks for the outward push (test_bend_center.py covers it)."""
-  curvature = 0.0
-
-  def reset(self):
-    pass
-
-  def update(self, *args, **kwargs):
-    return 0.0
-
-
 class StubLanePlanner:
   """Lane geometry with a real sign convention: ll_x ascending, centre = amp * x^2."""
 
@@ -200,7 +189,6 @@ def build_planner(lra=0, path_offset=0, curve_hybrid=True):
     'LaneModelSpeedGuard': LaneModelSpeedGuard,
     'SArcShadow': SArcShadow,
     'LaneCenterBlend': StubLaneCenterBlend,
-    'BendCenter': StubBendCenter,
     'CurveLaneHybrid': CurveLaneHybrid,
     'CausalMedian': CausalMedian,
     'HybridFrame': HybridFrame,
@@ -249,17 +237,15 @@ def inputs(t, speed=SPEED, lane_speed=0.0, lat=True, y_off=0.0, dc=0.02, desire=
   )
   sm = {
     'modelV2': model,
-    'carState': SimpleNamespace(vEgo=speed, useLaneLineSpeed=lane_speed, steeringPressed=False,
-                                leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False),
+    'carState': SimpleNamespace(vEgo=speed, useLaneLineSpeed=lane_speed, steeringPressed=False),
     'controlsState': SimpleNamespace(curvature=0.01, desiredCurvature=dc),
-    'carControl': SimpleNamespace(latActive=lat, actuators=SimpleNamespace(torque=0.0)),
+    'carControl': SimpleNamespace(latActive=lat),
     'carrotMan': SimpleNamespace(vTurnSpeed=200),
     'logMonoTime': {'modelV2': int(round(t / 1e-9)), 'carState': 0, 'carControl': 0},
     'recv_time': {'modelV2': t},
   }
   sm['all_checks'] = lambda service_list: True
   sm['seen'] = {'carControl': True}
-  sm['alive'] = sm['valid'] = {'liveTracks': False}
   return _Msg(sm)
 
 
@@ -274,7 +260,6 @@ def drive(planner, frames, start_t=1.0, shape=CURVE_A, **kwargs):
     planner.update(sm, SimpleNamespace(atc_active=False))
     planner.publish(sm, pm, SimpleNamespace())
     published.append(pm.sent[-1][1].lateralPlan)
-  assert planner.bend_center_errors == 0
   return published
 
 

@@ -46,17 +46,6 @@ class StubLaneCenterBlend:
     return 0.0
 
 
-class StubBendCenter:
-  """No bend in these tests asks for the outward push (test_bend_center.py covers it)."""
-  curvature = 0.0
-
-  def reset(self):
-    pass
-
-  def update(self, *args, **kwargs):
-    return 0.0
-
-
 class StubLanePlanner:
   def __init__(self):
     self.debugText = ''
@@ -104,7 +93,6 @@ def make_planner():
     'LaneModelSpeedGuard': LaneModelSpeedGuard,
     'SArcShadow': _NoShadow,
     'LaneCenterBlend': StubLaneCenterBlend,
-    'BendCenter': StubBendCenter,
     'dump_table': lambda table: '[]',
     'load_table': lambda text: None,
     'time': SimpleNamespace(monotonic=lambda: 0),
@@ -130,28 +118,21 @@ def make_planner():
   return namespace['LateralPlanner'](cp)
 
 
-class _Sm(dict):
-  alive = valid = {'liveTracks': False}
-
-
 def inputs(speed=30.0, start=30.0, end=30.0, lane_speed=1):
   model = SimpleNamespace(
     position=SimpleNamespace(x=np.linspace(0, 300, 33), y=np.zeros(33), z=np.zeros(33), t=np.linspace(0, 10, 33)),
     orientation=SimpleNamespace(x=np.zeros(33), z=np.zeros(33)),
     orientationRate=SimpleNamespace(z=np.zeros(33)),
-    laneLineStds=[0.1, 0.1, 0.1, 0.1],
     velocity=SimpleNamespace(x=np.linspace(start, end, 33), y=np.zeros(33), z=np.zeros(33)),
     acceleration=SimpleNamespace(x=np.zeros(33)),
     meta=SimpleNamespace(desire=0, laneChangeState=0, laneWidthLeft=3.5, laneWidthRight=3.5),
   )
-  return _Sm({
+  return {
     'modelV2': model,
-    'carState': SimpleNamespace(vEgo=speed, useLaneLineSpeed=lane_speed, steeringPressed=False,
-                                leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False),
+    'carState': SimpleNamespace(vEgo=speed, useLaneLineSpeed=lane_speed, steeringPressed=False),
     'controlsState': SimpleNamespace(curvature=0.0),
-    'carControl': SimpleNamespace(latActive=False, actuators=SimpleNamespace(torque=0.0)),
     'carrotMan': SimpleNamespace(vTurnSpeed=200),
-  })
+  }
 
 
 def update(planner, sm):

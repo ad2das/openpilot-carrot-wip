@@ -1418,7 +1418,7 @@ struct LateralPlan @0xe1e9318e2ae8b51e {
   sArcControlsMonoTime @76 :UInt64; # sm.logMonoTime['controlsState'] this frame used
   sArcSrcFlags @77 :UInt16;         # s_arc_io.src_flags: bit 2i alive, bit 2i+1 valid of SRC_FLAG_SERVICES[i]
 
-  bendCenterCurvature @78 :Float32;  # bend_center.py, 1/m + right; already part of laneCenterBlendCurvature
+  bendCenterCurvature @78 :Float32;  # retired 2026-12-26 with bend_center.py, always 0; keep the number
 
   struct SolverState {
     x @0 :List(List(Float32));
