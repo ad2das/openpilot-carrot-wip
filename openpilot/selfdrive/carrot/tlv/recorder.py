@@ -16,6 +16,8 @@ Sampling (decided on the hot path with cheap comparisons only):
   evidence   separate allowance of 2 per 10 s for a current observation,
              only with spare processing credit and a completely idle ring.
              Does not reset transition, light or background sampling.
+At a red light the wide camera's photos (w<seq>.jpg, see widecam.py) go to a
+separate wide.jsonl: readers of index.jsonl keep finding road photos only.
 
 Storage: root <= 1.0 GB (oldest session dirs deleted first, never the current
 one; a current session over 1.0 GB stops recording), and a pause below 5 GB
@@ -84,6 +86,8 @@ ERROR_LOG_INTERVAL_S = 60.0
 
 SESSION_ROTATE_S = 60.0
 ACTIVE_NAME = ".active"
+INDEX_NAME = "index.jsonl"
+WIDE_INDEX_NAME = "wide.jsonl"
 ACTIVE_HEARTBEAT_S = 5.0
 SESSION_NAME_BUMP_MAX = 60
 
@@ -317,11 +321,7 @@ class TlvRecorder:
 
       # Resolve a partial classify-only frame only after admission. The
       # background writer must never hold the reusable camera workspace.
-      plane = (model_input.model_input if isinstance(model_input, FramePreprocessor) else model_input)[0]
-      dest = self._slots[slot]
-      np.copyto(dest[:, :, 0], plane[0])
-      np.copyto(dest[:, :, 1], plane[1])
-      np.copyto(dest[:, :, 2], plane[2])
+      self._copy_image(slot, model_input)
       seq = self._next_seq
       self._next_seq = seq + 1
       if wall_time_iso is None:
@@ -401,6 +401,43 @@ class TlvRecorder:
         self._busy[slot] = False
       return False
 
+  @property
+  def wide_ready(self) -> bool:
+    """Leaves two free slots to the road camera, whose photo of the same moment may be in the ring already."""
+    return self.observing and sum(self._busy) < RING_SLOTS - 2
+
+  def offer_wide(self, model_input, *, geom, reason: str, tracks, **fields) -> bool:
+    """Queue one wide-camera photo. Never raises."""
+    slot: int | None = None
+    try:
+      slot = self._take_slot() if self.wide_ready else None
+      if slot is None:
+        return False
+      self._copy_image(slot, model_input)
+      seq = self._next_seq
+      self._next_seq = seq + 1
+      self._queue.put_nowait((slot, {
+        "file": f"w{seq:07d}.jpg",
+        "wall_time_iso": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        "view": "wide",
+        "geom": _geom_dict(geom),
+        "reason": reason,
+        "road_tracks": [self._track_meta(t) for t in tracks],
+        **fields,
+      }))
+      return True
+    except Exception:
+      if slot is not None:
+        self._busy[slot] = False
+      return False
+
+  def _copy_image(self, slot: int, model_input) -> None:
+    plane = (model_input.model_input if isinstance(model_input, FramePreprocessor) else model_input)[0]
+    dest = self._slots[slot]
+    np.copyto(dest[:, :, 0], plane[0])
+    np.copyto(dest[:, :, 1], plane[1])
+    np.copyto(dest[:, :, 2], plane[2])
+
   @staticmethod
   def _track_meta(track) -> dict:
     meta = {
@@ -450,6 +487,7 @@ class TlvRecorder:
 
   def _handle(self, item) -> None:
     slot, meta = item
+    wide = meta["view"] == "wide"
     pending_path = None
     written_ok = linked = False
     try:
@@ -458,7 +496,7 @@ class TlvRecorder:
         # Only the writer knows which offers reached both files. Distinguish
         # queue admission from a successful save in the next valid record.
         record = dict(meta)
-        if self._unsaved_images:
+        if self._unsaved_images and not wide:
           record["write_loss"] = {"images": self._unsaved_images, "frames": self._unsaved_frames, "gaps": self._unsaved_gaps}
         line, linked = _metadata_line(record)
         jpeg = self._encode(self._slots[slot])
@@ -468,10 +506,11 @@ class TlvRecorder:
         with open(path, "xb") as f:
           pending_path = path
           f.write(jpeg)
-        with open(os.path.join(self.root, self._session_name, "index.jsonl"), "a", encoding="utf-8") as f:
+        with open(os.path.join(self.root, self._session_name, WIDE_INDEX_NAME if wide else INDEX_NAME), "a", encoding="utf-8") as f:
           f.write(line)
         written_ok = True
-        self._unsaved_images = self._unsaved_frames = self._unsaved_gaps = 0
+        if not wide:
+          self._unsaved_images = self._unsaved_frames = self._unsaved_gaps = 0
         written = len(jpeg) + len(line)
         self._sizes[self._session_name] = self._sizes.get(self._session_name, 0) + written
         self._bytes += written
@@ -484,10 +523,11 @@ class TlvRecorder:
         self._results.append((written_ok and linked, obs["frames"][-1]))
       if not written_ok:
         self.dropped_write += 1
-        self._unsaved_images += 1
-        gaps = meta.get("interruptions", {})
-        self._unsaved_frames += len(obs.get("frames", ())) + obs.get("lost", 0)
-        self._unsaved_gaps += len(gaps.get("spans", ())) + gaps.get("lost", 0)
+        if not wide:
+          self._unsaved_images += 1
+          gaps = meta.get("interruptions", {})
+          self._unsaved_frames += len(obs.get("frames", ())) + obs.get("lost", 0)
+          self._unsaved_gaps += len(gaps.get("spans", ())) + gaps.get("lost", 0)
         if pending_path is not None:
           try:
             os.unlink(pending_path)

@@ -314,6 +314,16 @@ def test_tlvrec_upload_orders_jpgs_then_index_and_deletes(tmp_path, monkeypatch)
   assert not os.path.exists(session_dir)
 
 
+@pytest.mark.parametrize("index", [True, False])
+def test_tlvrec_upload_takes_the_wide_photos_along(tmp_path, monkeypatch, index):
+  tlv_root, uploads = tlv_prepare(monkeypatch, tmp_path)
+  session_dir = write_tlv_session(tlv_root, jpgs=("0000001.jpg", "w0000002.jpg"), index=index,
+                                  extra=("wide.jsonl", "wx000003.jpg", "wide.jsonl.tmp"), mtime=old_timestamp())
+  assert asyncio.run(log_sync.LogSync().run_once()) == 0.5
+  assert uploads[0]["filenames"] == ["0000001.jpg", "w0000002.jpg", "wide.jsonl"] + ["index.jsonl"] * index
+  assert not os.path.exists(session_dir)
+
+
 def test_tlvrec_failure_keeps_session_and_backs_off(tmp_path, monkeypatch):
   tlv_root, uploads = tlv_prepare(monkeypatch, tmp_path, upload_result=False)
   session_dir = write_tlv_session(tlv_root, mtime=old_timestamp())
@@ -491,6 +501,7 @@ def test_tlvrec_constants_match_recorder():
   assert log_sync.TLVREC_ROOT == recorder.DEFAULT_ROOT
   assert log_sync.TLVREC_SESSION_RE.pattern == recorder.SESSION_NAME_RE.pattern
   assert log_sync.TLVREC_ACTIVE_NAME == recorder.ACTIVE_NAME
+  assert all(log_sync.TLVREC_FILE_RE.fullmatch(name) for name in (recorder.INDEX_NAME, recorder.WIDE_INDEX_NAME))
 
 
 def test_tlvrec_during_drive_rotation_uploads_old_keeps_new(tmp_path, monkeypatch):

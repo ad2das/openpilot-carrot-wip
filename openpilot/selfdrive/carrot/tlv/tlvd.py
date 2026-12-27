@@ -38,7 +38,7 @@ from collections import deque
 # spawn child before importing this module; the module level must stay free of
 # os.environ writes so the manager's preimport (process.py:181-187) leaks
 # nothing. main() re-applies setdefaults for direct runs.
-from openpilot.selfdrive.carrot.tlv import backends, crops, observations, pipeline, range_est, recorder, resources, signs, tracker
+from openpilot.selfdrive.carrot.tlv import backends, crops, observations, pipeline, range_est, recorder, resources, signs, tracker, widecam
 from openpilot.selfdrive.carrot.tlv.watchdog import STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, SuspendWatchdog
 
 CONNECT_RETRY_S = 0.5
@@ -311,6 +311,8 @@ class TlvRunner:
     self._recorder_failures = 0
     self.recorder = None
     self._sync_recorder_mode()
+    self.wide_photos = widecam.WidePhotos()
+    self.wide_camera = widecam.WideCamera()
 
     # W99: strict CPU credit budget (replaces the pacing governor) and the
     # ego-motion odometry used for track-box prediction between detect frames.
@@ -382,6 +384,11 @@ class TlvRunner:
     self._last_camera_id = None
     self._capture_times.clear()
     print(f"tlvd: connected road stream {client.width}x{client.height}", flush=True)
+    if self.recorder is not None:
+      try:
+        self.wide_camera.connect()
+      except Exception as exc:
+        self._log_error(f"tlvd: wide stream error: {exc!r}", now)
     return True
 
   def _disconnect(self) -> None:
@@ -582,6 +589,36 @@ class TlvRunner:
       state_conf=float(out.state_conf),
       red_likely=bool(out.red_likely),
     )
+
+  def _offer_wide(self, now: float) -> None:
+    """One wide-camera photo at a red light, after the publish and only with processor time to spare: standing at a
+    visible red there is hardly any, and every millisecond comes off the next look at the light."""
+    rec = self.recorder
+    if not isinstance(rec, recorder.TlvRecorder) or not self.sm.seen["carState"] or self._status()[0] != STATUS_RUNNING:
+      return
+    v_ego = float(self.sm["carState"].vEgo)
+    state = self.pipeline.last_state
+    reason = self.wide_photos.due(now, v_ego, state)
+    if (reason is None or not rec.wide_ready
+        or self.budget.credit_now() < self.budget.estimate("detect") + self.budget.estimate("classify")):
+      return
+    calib = self.sm["liveCalibration"] if self.sm.seen["liveCalibration"] else None
+    wide_from_device = [float(x) for x in calib.wideFromDeviceEuler] if calib is not None else None
+    photo = self.wide_camera.grab(self._last_camera_sof, self._calib_rpy, wide_from_device)
+    if photo is None:
+      return
+    if self._live_camera and time.clock_gettime_ns(time.CLOCK_BOOTTIME) - photo["timestamp_sof"] > widecam.MAX_AGE_S * 1e9:
+      return
+    box = self.pipeline.last_relevant_box
+    if rec.offer_wide(
+      **photo, reason=reason, tracks=self.pipeline.tracker.tracks, t_mono=time.monotonic(),
+      calib_rpy=self._calib_rpy, wide_from_device=wide_from_device, v_ego=v_ego,
+      state=int(state), state_conf=float(self.pipeline.last_conf), since_red_s=now - self.wide_photos.last_red,
+      top_exit=bool(self.sm.seen["carrotMan"] and self.sm["carrotMan"].tlvTopExit),
+      relevant_track_id=int(self.pipeline.last_track_id), relevant_box=None if box is None else [float(v) for v in box],
+      road_frame_id=self._last_camera_id, road_timestamp_sof=self._last_camera_sof, road_horizon_y=self._horizon_y,
+    ):
+      self.wide_photos.last_photo = now
 
   def _path_x(self):
     if self.sm is not None and self.sm.seen["modelV2"] and self._model_fresh():
@@ -1100,6 +1137,10 @@ class TlvRunner:
           self._disconnect()
 
       self._publish_tick(now, frame, kind)
+      try:
+        self._offer_wide(now)
+      except Exception as exc:
+        self._log_error(f"tlvd: wide photo error: {exc!r}", now)
       self._maybe_log_stats(now)
       rk.keep_time()
 
