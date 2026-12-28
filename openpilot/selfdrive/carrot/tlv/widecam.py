@@ -1,8 +1,9 @@
-"""Wide-camera photos at a red light. Recording only: no light is read here and nothing tlvd publishes depends on it.
+"""Wide-camera photos of traffic lights. Recording only: no light is read here and nothing tlvd publishes depends on it.
 
 A car that stops close to a light loses it over the top of the road camera's picture, 13 degrees above the horizon.
 The red is then held and the driver has to start the car. The wide camera sees 47 degrees up. These photos show how
 a light looks there, by day and by night, before anything is built on it (12-28).
+A light the car drives past leaves the road picture the same way: 21 times an hour, a stop only every few days.
 """
 from __future__ import annotations
 
@@ -20,8 +21,14 @@ MAX_V_MS = 8.0
 AFTER_RED_S = 120.0       # the longest time the red is held without a light in view (TLV_TOP_EXIT_MAX_S)
 AFTER_RED_M = 40.0        # by then the car has passed the light
 GONE_INTERVAL_S = 1.0     # no light in view any more, or still rolling
-LIGHT_INTERVAL_S = 3.0    # standing with the light in view, like the road camera's photos
+LIGHT_INTERVAL_S = 10.0   # standing with the light in view: the same picture, and no credit to spare for long
 STANDSTILL_V_MS = 1.0
+LIGHT_CREDIT_S = 1.0      # of 2 s, with a light in view: a photo costs 20 ms on the car, half a look at the light
+
+PASS_LIGHT_PX = 80.0      # width of the light in the road picture: 41 m away
+PASS_AFTER_M = 15.0       # it leaves the road picture 12 to 30 m ahead and this one 7 m ahead
+PASS_STEP_M = 5.0
+
 MAX_ROAD_OFFSET_S = 0.3
 MAX_AGE_S = 0.7           # camerad comes back to the same buffer after 0.9 s
 
@@ -29,25 +36,34 @@ RED_STATES = (tracker.SignalState.red, tracker.SignalState.redLeft)
 
 
 class WidePhotos:
-  """When a wide photo is due: slow, and at most 120 s and 40 m after a red."""
+  """When a wide photo is due: slow, at most 120 s and 40 m after a red, or driving past a light that is not red."""
 
   def __init__(self) -> None:
     self.last_red = self.last_photo = self.last_tick = -math.inf
-    self.driven_m = 0.0
+    self.red_m = self.light_m = self.photo_m = math.inf  # driven since a red, a near light, the last photo
 
-  def due(self, now: float, v_ego: float, state) -> str | None:
-    if state in RED_STATES:
-      self.last_red, self.driven_m = now, 0.0
-    elif math.isfinite(self.last_tick):
-      self.driven_m += v_ego * (now - self.last_tick)
+  def due(self, now: float, v_ego: float, state, light_px: float) -> str | None:
+    step = max(0.0, v_ego * (now - self.last_tick)) if math.isfinite(self.last_tick) else 0.0
     self.last_tick = now
-    if not (v_ego <= MAX_V_MS and now - self.last_red <= AFTER_RED_S and self.driven_m <= AFTER_RED_M):
-      return None
-    gone = state == tracker.SignalState.none
-    interval = GONE_INTERVAL_S if gone or v_ego >= STANDSTILL_V_MS else LIGHT_INTERVAL_S
-    if now - self.last_photo < interval:
-      return None
-    return "gone" if gone else "light"
+    self.red_m, self.light_m, self.photo_m = self.red_m + step, self.light_m + step, self.photo_m + step
+    if state in RED_STATES:
+      self.last_red, self.red_m = now, 0.0
+    if state in RED_STATES or state == tracker.SignalState.redLikely:
+      self.light_m = math.inf
+    elif light_px >= PASS_LIGHT_PX and state != tracker.SignalState.none:
+      self.light_m = 0.0
+    if v_ego <= MAX_V_MS and now - self.last_red <= AFTER_RED_S and self.red_m <= AFTER_RED_M:
+      gone = state == tracker.SignalState.none
+      interval = GONE_INTERVAL_S if gone or v_ego >= STANDSTILL_V_MS else LIGHT_INTERVAL_S
+      if now - self.last_photo < interval:
+        return None
+      return "gone" if gone else "light"
+    if self.light_m <= PASS_AFTER_M and self.photo_m >= PASS_STEP_M:
+      return "pass"
+    return None
+
+  def taken(self, now: float) -> None:
+    self.last_photo, self.photo_m = now, 0.0
 
 
 def vanishing_point(rpy_calib, wide_from_device, focal_px: float, width: int, height: int) -> tuple[float, float]:

@@ -590,17 +590,21 @@ class TlvRunner:
       red_likely=bool(out.red_likely),
     )
 
-  def _offer_wide(self, now: float) -> None:
-    """One wide-camera photo at a red light, after the publish and only with processor time to spare: standing at a
+  def _offer_wide(self, now: float, looked: bool) -> None:
+    """One wide-camera photo of a light, after the publish and only with processor time to spare: standing at a
     visible red there is hardly any, and every millisecond comes off the next look at the light."""
-    rec = self.recorder
-    if not isinstance(rec, recorder.TlvRecorder) or not self.sm.seen["carState"] or self._status()[0] != STATUS_RUNNING:
+    if not self.sm.seen["carState"]:
       return
     v_ego = float(self.sm["carState"].vEgo)
     state = self.pipeline.last_state
-    reason = self.wide_photos.due(now, v_ego, state)
-    if (reason is None or not rec.wide_ready
-        or self.budget.credit_now() < self.budget.estimate("detect") + self.budget.estimate("classify")):
+    box = self.pipeline.last_relevant_box
+    reason = self.wide_photos.due(now, v_ego, state, 0.0 if box is None else box[2] - box[0])
+    rec = self.recorder  # without a look in this tick the boxes are older than the road frame id
+    if (reason is None or not looked or not isinstance(rec, recorder.TlvRecorder) or not rec.wide_ready
+        or self._status()[0] != STATUS_RUNNING):
+      return
+    spare = self.budget.estimate("detect") + self.budget.estimate("classify") if reason == "gone" else widecam.LIGHT_CREDIT_S
+    if self.budget.credit_now() < spare:
       return
     calib = self.sm["liveCalibration"] if self.sm.seen["liveCalibration"] else None
     wide_from_device = [float(x) for x in calib.wideFromDeviceEuler] if calib is not None else None
@@ -609,16 +613,16 @@ class TlvRunner:
       return
     if self._live_camera and time.clock_gettime_ns(time.CLOCK_BOOTTIME) - photo["timestamp_sof"] > widecam.MAX_AGE_S * 1e9:
       return
-    box = self.pipeline.last_relevant_box
+    since_red = now - self.wide_photos.last_red
     if rec.offer_wide(
       **photo, reason=reason, tracks=self.pipeline.tracker.tracks, t_mono=time.monotonic(),
       calib_rpy=self._calib_rpy, wide_from_device=wide_from_device, v_ego=v_ego,
-      state=int(state), state_conf=float(self.pipeline.last_conf), since_red_s=now - self.wide_photos.last_red,
+      state=int(state), state_conf=float(self.pipeline.last_conf), since_red_s=since_red if math.isfinite(since_red) else None,
       top_exit=bool(self.sm.seen["carrotMan"] and self.sm["carrotMan"].tlvTopExit),
       relevant_track_id=int(self.pipeline.last_track_id), relevant_box=None if box is None else [float(v) for v in box],
       road_frame_id=self._last_camera_id, road_timestamp_sof=self._last_camera_sof, road_horizon_y=self._horizon_y,
     ):
-      self.wide_photos.last_photo = now
+      self.wide_photos.taken(now)
 
   def _path_x(self):
     if self.sm is not None and self.sm.seen["modelV2"] and self._model_fresh():
@@ -1138,7 +1142,7 @@ class TlvRunner:
 
       self._publish_tick(now, frame, kind)
       try:
-        self._offer_wide(now)
+        self._offer_wide(now, kind is not None)
       except Exception as exc:
         self._log_error(f"tlvd: wide photo error: {exc!r}", now)
       self._maybe_log_stats(now)

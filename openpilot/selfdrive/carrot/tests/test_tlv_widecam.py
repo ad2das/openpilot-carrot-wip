@@ -1,4 +1,4 @@
-"""Wide-camera photos at a red light (tlv/widecam.py): when they are taken, what is in them, and that they stay out of the way."""
+"""Wide-camera photos of traffic lights (tlv/widecam.py): when they are taken, what is in them, and that they stay out of the way."""
 from __future__ import annotations
 
 import json
@@ -22,14 +22,14 @@ W, H = crops.REFERENCE_WIDTH, crops.REFERENCE_HEIGHT
 
 
 def drive(steps, saved=lambda i: True):
-  """[(seconds, v_ego, state)] at 10 Hz -> [(t, reason)] of the photos taken."""
+  """[(seconds, v_ego, state, width of the light)] at 10 Hz -> [(t, reason)] of the photos taken."""
   photos, taken, i = widecam.WidePhotos(), [], 0
-  for seconds, v_ego, state in steps:
+  for seconds, v_ego, state, *light_px in steps:
     for _ in range(round(seconds * 10)):
       t = 100.0 + i / 10
-      reason = photos.due(t, v_ego, state)
+      reason = photos.due(t, v_ego, state, *light_px or [0.0])
       if reason is not None and saved(i):
-        photos.last_photo = t
+        photos.taken(t)
         taken.append((round(t - 100.0, 1), reason))
       i += 1
   return taken
@@ -44,7 +44,7 @@ def test_no_photo_without_a_red():
 def test_light_lost_over_the_top_until_the_driver_leaves():
   taken = drive([(5, 3.0, S.red), (10, 0.0, S.red), (30, 0.0, S.none), (3, 4.0, S.none), (5, 9.0, S.none), (30, 0.0, S.none)])
   assert [t for t, _ in taken if t < 5] == [0, 1, 2, 3, 4]
-  assert [t for t, _ in taken if 5 <= t < 15] == [7, 10, 13]
+  assert [t for t, _ in taken if 5 <= t < 15] == [14]
   assert [t for t, r in taken if r == "gone"] == [float(t) for t in range(15, 48)]
   assert max(t for t, _ in taken) < 48  # 40 m further the light is behind the car
 
@@ -55,7 +55,7 @@ def test_photos_stop_two_minutes_after_the_last_red():
 
 
 def test_a_photo_that_could_not_be_taken_is_taken_at_the_next_look():
-  assert drive([(12, 0.0, S.red), (3, 0.0, S.green)], saved=lambda i: i >= 95) == [(9.5, "light"), (12.5, "light")]
+  assert drive([(12, 0.0, S.red), (3, 0.0, S.green)], saved=lambda i: i >= 95) == [(9.5, "light")]
   assert drive([(12, 0.0, S.red), (3, 0.0, S.none)], saved=lambda i: i >= 125) == [(12.5, "gone"), (13.5, "gone"), (14.5, "gone")]
 
 
@@ -68,6 +68,33 @@ def test_a_red_first_seen_at_speed_counts_once_the_car_has_slowed_down():
   taken = drive([(2, 14.0, S.red), (1, 7.0, S.none), (10, 0.0, S.none)])
   assert taken[0] == (2.0, "gone") and len(taken) == 11
   assert drive([(2, 14.0, S.red), (4, 14.0, S.none), (10, 0.0, S.none)]) == []
+
+
+def test_a_light_driven_past_every_5_m_until_it_is_behind():
+  taken = drive([(5, 20.0, S.green, 79.0), (1, 20.0, S.green, 80.0), (1, 20.0, S.none), (5, 20.0, S.none)])
+  assert {r for _, r in taken} == {"pass"}
+  assert [t for t, _ in taken] == pytest.approx([5.0, 5.3, 5.6, 5.9, 6.2, 6.5], abs=0.01)  # 15 m = 0.75 s after 5.9
+
+
+@pytest.mark.parametrize("state, moving, standing", [(S.green, 4, 1), (S.yellow, 4, 1), (S.left, 4, 1), (S.none, 0, 0),
+                                                     (S.red, 0, 6), (S.redLikely, 0, 0)])
+def test_a_passed_light_has_been_read_and_is_not_red(state, moving, standing):
+  assert len(drive([(2, 10.0, state, 100.0)])) == moving
+  assert len(drive([(60, 0.0, state, 100.0)])) == standing
+  assert drive([(20, 20.0, state, 0.0)]) == []
+
+
+def test_a_light_that_turns_red_is_no_longer_passed():
+  assert max(t for t, _ in drive([(1, 10.0, S.green, 100.0), (1, 10.0, S.red, 120.0), (3, 10.0, S.none)])) < 1
+
+
+def test_leaving_a_red_at_5_to_8_m_s_keeps_one_photo_per_second():
+  taken = drive([(3, 0.0, S.red, 100.0), (5, 7.0, S.green, 100.0)])
+  assert taken == [(0.0, "light"), *((float(t), "light") for t in range(3, 8))]
+
+
+def test_a_bad_speed_does_not_stick():
+  assert drive([(1, math.nan, S.green, 100.0), (2, 10.0, S.green, 100.0)])[1:] == [(t, "pass") for t in (1.4, 1.9, 2.4, 2.9)]
 
 
 # -- the picture ----------------------------------------------------------------------------------------------------------
@@ -293,14 +320,14 @@ def runner(tmp_path):
 def test_runner_saves_the_wide_photo_of_a_held_red(runner, tmp_path):
   runner._update_horizon()
   runner.pipeline.last_state = S.red
-  runner.credit = 0.03
-  runner._offer_wide(20.0)
-  assert len(runner.wide_camera.client.frames) == 9  # a visible red, no spare time: the wide stream is not even touched
+  runner.credit = 0.99
+  runner._offer_wide(20.0, True)
+  assert len(runner.wide_camera.client.frames) == 9  # a visible red and little spare time: the wide stream is not even touched
   runner.pipeline.last_state = S.none
-  runner.credit = 2.0
+  runner.credit = 0.1
   before = {k: v for k, v in vars(runner.pipeline).items() if isinstance(v, (int, float, str, bool, tuple, type(None)))}
   for t in (20.1, 20.5, 21.2):
-    runner._offer_wide(t)
+    runner._offer_wide(t, True)
     assert runner.recorder.wait_idle()
   assert before == {k: vars(runner.pipeline)[k] for k in before}
   first, second = rows(str(tmp_path), "wide.jsonl")
@@ -311,14 +338,44 @@ def test_runner_saves_the_wide_photo_of_a_held_red(runner, tmp_path):
   assert not rows(str(tmp_path), "index.jsonl")
 
 
+def test_runner_takes_a_passing_light_only_with_half_the_credit_left(runner, tmp_path):
+  runner.sm["carState"].vEgo = 20.0
+  runner.sm["carrotMan"].tlvTopExit = False
+  runner.pipeline.last_state = S.green
+  runner.pipeline.last_relevant_box = (900.0, 40.0, 1000.0, 80.0)
+  runner.credit = 0.99
+  runner._offer_wide(20.0, True)
+  runner.credit = 1.0
+  runner._offer_wide(20.05, False)  # the road frame was not looked at
+  assert len(runner.wide_camera.client.frames) == 9
+  runner._offer_wide(20.1, True)
+  runner.pipeline.last_relevant_box = None
+  runner._offer_wide(20.2, True)
+  runner._offer_wide(20.4, True)
+  assert runner.recorder.wait_idle()
+  first, second = rows(str(tmp_path), "wide.jsonl")
+  assert first["reason"] == second["reason"] == "pass" and "invalid_metadata" not in first
+  assert first["since_red_s"] is None and first["relevant_box"] == [900.0, 40.0, 1000.0, 80.0] and second["relevant_box"] is None
+
+
 @pytest.mark.parametrize("age_s, saved", [(0.1, 1), (0.6, 1), (0.8, 0)])
 def test_runner_drops_a_picture_whose_buffer_is_about_to_be_reused(runner, monkeypatch, age_s, saved):
   runner._live_camera = True
   monkeypatch.setattr(time, "clock_gettime_ns", lambda clock: 5_000_000_000 + int(age_s * 1e9))
   monkeypatch.setattr(time, "CLOCK_BOOTTIME", 7, raising=False)
   runner.pipeline.last_state = S.red
-  runner._offer_wide(20.0)
+  runner._offer_wide(20.0, True)
   assert runner.recorder.wait_idle() and runner.recorder.saved == saved
+
+
+def test_runner_keeps_counting_the_distance_while_suspended(runner):
+  runner.sm["carState"].vEgo = 7.5
+  runner.pipeline.last_state = S.red
+  runner._offer_wide(20.0, True)
+  runner.pipeline.last_state, runner.status = S.none, "suspended"
+  for i in range(1, 60):
+    runner._offer_wide(20.0 + i / 10, True)
+  assert runner.wide_photos.red_m == pytest.approx(44.25) and len(runner.wide_camera.client.frames) == 8
 
 
 @pytest.mark.parametrize("off", ["status", "recorder", "no_car", "paused"])
@@ -334,6 +391,6 @@ def test_runner_leaves_the_wide_stream_alone(runner, off):
     rec._paused = "disk_low"
   for i in range(30):
     runner.pipeline.last_state = S.red if i < 10 else S.none
-    runner._offer_wide(20.0 + i / 10)
+    runner._offer_wide(20.0 + i / 10, True)
   assert len(runner.wide_camera.client.frames) == 9 and rec.saved == 0
   runner.recorder = rec

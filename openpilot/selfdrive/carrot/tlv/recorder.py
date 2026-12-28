@@ -16,7 +16,7 @@ Sampling (decided on the hot path with cheap comparisons only):
   evidence   separate allowance of 2 per 10 s for a current observation,
              only with spare processing credit and a completely idle ring.
              Does not reset transition, light or background sampling.
-At a red light the wide camera's photos (w<seq>.jpg, see widecam.py) go to a
+The wide camera's photos of a light (w<seq>.jpg, see widecam.py) go to a
 separate wide.jsonl: readers of index.jsonl keep finding road photos only.
 
 Storage: root <= 1.0 GB (oldest session dirs deleted first, never the current
