@@ -603,7 +603,7 @@ class TlvRunner:
     if (reason is None or not looked or not isinstance(rec, recorder.TlvRecorder) or not rec.wide_ready
         or self._status()[0] != STATUS_RUNNING):
       return
-    spare = self.budget.estimate("detect") + self.budget.estimate("classify") if reason == "gone" else widecam.LIGHT_CREDIT_S
+    spare = self.budget.estimate("detect") + self.budget.estimate("classify") if reason in ("gone", "stop") else widecam.LIGHT_CREDIT_S
     if self.budget.credit_now() < spare:
       return
     calib = self.sm["liveCalibration"] if self.sm.seen["liveCalibration"] else None
@@ -622,7 +622,7 @@ class TlvRunner:
       relevant_track_id=int(self.pipeline.last_track_id), relevant_box=None if box is None else [float(v) for v in box],
       road_frame_id=self._last_camera_id, road_timestamp_sof=self._last_camera_sof, road_horizon_y=self._horizon_y,
     ):
-      self.wide_photos.taken(now)
+      self.wide_photos.taken(now, reason)
 
   def _path_x(self):
     if self.sm is not None and self.sm.seen["modelV2"] and self._model_fresh():
@@ -837,8 +837,13 @@ class TlvRunner:
       d.y1 = float(det.y1)
       d.x2 = float(det.x2)
       d.y2 = float(det.y2)
+    track = self.pipeline.tracker.track_by_id(self.pipeline.last_track_id) if self.pipeline.last_track_id >= 0 else None
     out.state = "redLikely" if self.pipeline.last_red_likely else self.pipeline.last_state.name
     out.stateConf = float(self.pipeline.last_conf)
+    if self.pipeline.last_red_likely and track is not None and track.votes:
+      # Before the first confirmed colour last_conf is 0, and carrot_serv drops a state below TLV_CONF_MIN:
+      # 695 of 695 first suspected reds from 12-23 to 12-28 never reached the car.
+      out.stateConf = max(out.stateConf, float(track.votes[-1][2]))
     out.relevantTrackId = int(self.pipeline.last_track_id)
     # W136: the relevant track's ego-predicted full-frame box for this frame.
     # Zero box otherwise (relevantTrackId < 0 or no box). Unlike dets[0] this
@@ -882,7 +887,6 @@ class TlvRunner:
     # consumer still waiting for a cue must check the current votes afresh.
     out.releaseMovement = "none"
     vote_cls, vote_prob, vote_age_ms = -1, 0.0, 0
-    track = self.pipeline.tracker.track_by_id(self.pipeline.last_track_id) if self.pipeline.last_track_id >= 0 else None
     if track is not None and track.votes:
       t, vote_cls, vote_prob = track.votes[-1]
       captured = t

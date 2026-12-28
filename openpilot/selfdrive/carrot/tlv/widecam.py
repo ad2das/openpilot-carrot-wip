@@ -23,7 +23,8 @@ AFTER_RED_M = 40.0        # by then the car has passed the light
 GONE_INTERVAL_S = 1.0     # no light in view any more, or still rolling
 LIGHT_INTERVAL_S = 10.0   # standing with the light in view: the same picture, and no credit to spare for long
 STANDSTILL_V_MS = 1.0
-LIGHT_CREDIT_S = 1.0      # of 2 s, with a light in view: a photo costs 20 ms on the car, half a look at the light
+LIGHT_CREDIT_S = 1.0      # of 2 s, with a light in view: a photo costs 20 ms on the car, half a look at the light.
+                          # Half of the red stops never have that much, so the first photo of a stop ("stop") needs less
 
 PASS_LIGHT_PX = 80.0      # width of the light in the road picture: 41 m away
 PASS_AFTER_M = 15.0       # it leaves the road picture 12 to 30 m ahead and this one 7 m ahead
@@ -41,11 +42,14 @@ class WidePhotos:
   def __init__(self) -> None:
     self.last_red = self.last_photo = self.last_tick = -math.inf
     self.red_m = self.light_m = self.photo_m = math.inf  # driven since a red, a near light, the last photo
+    self.stop_taken = False  # the visible red of this stop has its photo
 
   def due(self, now: float, v_ego: float, state, light_px: float) -> str | None:
     step = max(0.0, v_ego * (now - self.last_tick)) if math.isfinite(self.last_tick) else 0.0
     self.last_tick = now
     self.red_m, self.light_m, self.photo_m = self.red_m + step, self.light_m + step, self.photo_m + step
+    standing = v_ego < STANDSTILL_V_MS
+    self.stop_taken &= self.photo_m < PASS_STEP_M
     if state in RED_STATES:
       self.last_red, self.red_m = now, 0.0
     if state in RED_STATES or state == tracker.SignalState.redLikely:
@@ -54,16 +58,18 @@ class WidePhotos:
       self.light_m = 0.0
     if v_ego <= MAX_V_MS and now - self.last_red <= AFTER_RED_S and self.red_m <= AFTER_RED_M:
       gone = state == tracker.SignalState.none
-      interval = GONE_INTERVAL_S if gone or v_ego >= STANDSTILL_V_MS else LIGHT_INTERVAL_S
+      stop = state in RED_STATES and standing and not self.stop_taken
+      interval = GONE_INTERVAL_S if gone or stop or not standing else LIGHT_INTERVAL_S
       if now - self.last_photo < interval:
         return None
-      return "gone" if gone else "light"
+      return "gone" if gone else "stop" if stop else "light"
     if self.light_m <= PASS_AFTER_M and self.photo_m >= PASS_STEP_M:
       return "pass"
     return None
 
-  def taken(self, now: float) -> None:
+  def taken(self, now: float, reason: str) -> None:
     self.last_photo, self.photo_m = now, 0.0
+    self.stop_taken |= reason == "stop"
 
 
 def vanishing_point(rpy_calib, wide_from_device, focal_px: float, width: int, height: int) -> tuple[float, float]:

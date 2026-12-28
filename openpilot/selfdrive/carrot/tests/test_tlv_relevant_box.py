@@ -71,6 +71,20 @@ def test_publish_zero_relevant_box_when_box_none(monkeypatch):
   assert (out.relevantBox.x1, out.relevantBox.y1, out.relevantBox.x2, out.relevantBox.y2) == (0.0, 0.0, 0.0, 0.0)
 
 
+@pytest.mark.parametrize("red_likely, last_state, last_conf, conf", [
+  (True, tracker.SignalState.none, 0.0, 0.85),   # the first suspected red: no colour confirmed yet (12-28 20:08:50)
+  (True, tracker.SignalState.green, 1.0, 1.0),
+  (False, tracker.SignalState.none, 0.0, 0.0),
+  (False, tracker.SignalState.red, 0.75, 0.75),
+])
+def test_a_suspected_red_carries_the_probability_of_its_vote(monkeypatch, red_likely, last_state, last_conf, conf):
+  runner, _sent = _make_publish_runner(7, (10.0, 20.0, 30.0, 40.0), votes=[(0.0, int(tracker.LampClass.RED), 0.85)])
+  runner.pipeline.last_red_likely, runner.pipeline.last_state, runner.pipeline.last_conf = red_likely, last_state, last_conf
+  out = _publish_captured(monkeypatch, runner)
+  assert str(out.state) == ("redLikely" if red_likely else last_state.name)
+  assert out.stateConf == pytest.approx(conf)
+
+
 def test_publish_marks_message_valid(monkeypatch):
   # W138: the carrotTlv default valid bit is False; the missing bit kept every
   # message out of carrot_serv's fusion path, so _publish must set it True.

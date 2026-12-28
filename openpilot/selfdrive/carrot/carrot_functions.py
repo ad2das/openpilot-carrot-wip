@@ -116,6 +116,7 @@ TLV_FAST_GATE_MODEL_S = 3.0
 # the latched episode only after raw red has been inactive this long, so a
 # mid-approach flicker never drops the coast cap or re-arms the gate.
 TLV_FAST_GATE_RESET_S = 0.5
+TLV_KNOWN_RED_S = 5.0  # gas on a suspected red this soon after a confirmed one overrides that red
 # W143: a TLV red->green/left start also needs the model stop cue to have been
 # CLEAR for this long, so a momentary clear is not taken as the green. Measured
 # non-terminal model-clear runs at standstill during real reds on 44c/44d/44e/
@@ -312,6 +313,8 @@ class CarrotPlanner:
     self.last_event_time = -1e9
     self.last_model_start_sign = False
     self.tlv_red_active = False
+    self.tlv_red_suspected = False  # no confirmed red yet in this episode
+    self.tlv_confirmed_red_t = -1e9
     self.coast_cap_active = False
     self.lead_follow_active = False
     # W-TSG1: experimental camera signal stop (CarrotTlvStopGo).
@@ -696,7 +699,8 @@ class CarrotPlanner:
     control effect for 10 s after release, in frame/DT_MDL timing. Ordinary
     non-TLV behavior continues."""
     effect_active = (
-      self.coast_cap_active
+      # Gas on a red that is only suspected overrides nothing: the 10 s would swallow the real red right after it.
+      (self.coast_cap_active and not getattr(self, 'tlv_red_suspected', False))
       or self.tlv_standstill_hold_frames > 0
       or (self.carrot_stay_stop and self.trafficState_carrot_src == 1)
       or getattr(self, 'tlv_stop_committed', False)
@@ -1103,7 +1107,9 @@ class CarrotPlanner:
     cont = (self._fast_gate_last_red_t is not None
             and (now - self._fast_gate_last_red_t) <= TLV_FAST_GATE_RESET_S)
     if not cont:
-      # New red episode.
+      # New red episode. The driver knows a red that was confirmed just now or is still held: gas overrides that one.
+      self.tlv_red_suspected = (now - getattr(self, 'tlv_confirmed_red_t', -1e9) > TLV_KNOWN_RED_S
+                                and not (self.trafficState_carrot == 1 and self.trafficState_carrot_src == 1))
       self._fast_gate_ep_start = now
       self._fast_gate_started_slow = v_ego < TLV_FAST_GATE_MPS
       self._fast_gate_applied = False
@@ -1477,6 +1483,9 @@ class CarrotPlanner:
       self.tlv_red_active = self._apply_fast_gate(True, sm, v_ego)
     else:
       self._apply_fast_gate(False, sm, v_ego)
+    if self._read_tlv_confirmed_red(sm):
+      self.tlv_red_suspected = False
+      self.tlv_confirmed_red_t = time.monotonic()
     self._update_ride_along(radarstate.leadOne, sm, v_ego, tlv_red_raw)
     self._update_coast_cap(v_ego)
     self._update_tlv_stop_go(sm, carstate, v_ego, bool(lead_detected), float(y[-1]), float(stop_model_x_rl),

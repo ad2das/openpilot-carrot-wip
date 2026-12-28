@@ -164,19 +164,21 @@ class TlvStopTiers:
     self.cue_t0 = (self.cue_t0 if self.cue_t0 is not None else i.t) if (valid and rx <= CUE_RX_MAX) else None
     cue = self.cue_t0 is not None and i.t - self.cue_t0 >= CUE_MIN_S
 
-    # raw red episode (tier 2)
+    # raw red episode (tier 2): a suspected red (state 4) keeps it going, its age and speed count from the confirmed one
     if i.raw_red:
       if self.last_raw_t is None or i.t - self.last_raw_t > TIER_H_S:
-        self.ep_t0, self.ep_v0 = i.t, i.v_ego
+        self.ep_t0 = self.ep_v0 = None
       self.last_raw_t = i.t
     if i.conf:
+      if self.ep_t0 is None:
+        self.ep_t0, self.ep_v0 = i.t, i.v_ego
       self.last_conf_t = i.t
     if i.go:
       self.last_go_t = i.t
 
-    # a green seen after the last red ends that red for any new commit
-    # (no re-commit while the held red decays)
-    red_newer = self.last_raw_t is not None and (self.last_go_t is None or self.last_raw_t > self.last_go_t)
+    # a green seen after the last confirmed red ends that red for any new commit
+    # (no re-commit while the held red decays, nor on a suspected red after the green)
+    red_newer = self.last_conf_t is not None and (self.last_go_t is None or self.last_conf_t > self.last_go_t)
     held_raw = self.last_raw_t is not None and i.t - self.last_raw_t <= TIER_H_S
     conf_recent = self.last_conf_t is not None and i.t - self.last_conf_t <= TIER_H_S
 

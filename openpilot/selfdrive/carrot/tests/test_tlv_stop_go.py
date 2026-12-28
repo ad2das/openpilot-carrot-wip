@@ -221,6 +221,26 @@ def test_graded_red_likely_alone_never_commits():
   assert calls == []
 
 
+def test_gas_on_a_suspected_red_does_not_switch_off_the_confirmed_one():
+  """12-28 07:43:06: driver gas while the light was only suspected, released, confirmed 0.1 s later."""
+  p, calls = planner(2, toggle=1)
+  sm = inputs_at(7.2, 40.)
+  sm['carState'].gasPressed = True
+  steps(p, sm, 8, confirmed=False)
+  assert p.coast_cap_active is True and p.tlv_gas_cooldown_frames == 0
+  sm['carState'].gasPressed = False
+  steps(p, sm, 2, confirmed=False)
+  step(p, sm)
+  assert p.tlv_stop_committed is True and calls == [('commit', 'slow_no_veto')]
+
+  p, calls = planner(2, toggle=1)  # gas on a red once confirmed overrides it as before, also while it flickers
+  steps(p, sm, 1)
+  steps(p, sm, 2, confirmed=False)
+  sm['carState'].gasPressed = True
+  steps(p, sm, 1, confirmed=False)
+  assert p.tlv_gas_cooldown_frames == replay()['cooldown']
+
+
 def test_mode_zero_and_high_mode_never_commit():
   p, calls = planner(0, toggle=1)
   steps(p, inputs_at(13.89, 100.), 3)

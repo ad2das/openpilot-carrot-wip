@@ -247,6 +247,37 @@ def test_mode2_red_likely_is_graded_not_a_confirmed_color():
   assert snapshot(weak) == (0, 0, -1, [])
 
 
+def test_first_confirmed_red_after_a_suspected_one_leaves_no_gap():
+  def feed(serv, *states):
+    seen = []
+    for state in states:
+      serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message(state, conf=0.75, go_after_red=True)))
+      seen.append((serv.traffic_state, serv.traffic_state_src))
+    return seen
+  assert feed(make_serv(2), "redLikely", "red", "red") == [(4, 1), (4, 1), (1, 1)]
+  assert feed(make_serv(2), "redLikely", "redLeft", "redLeft") == [(4, 1), (4, 1), (1, 1)]
+  assert feed(make_serv(2), "red", "red") == [(0, 0), (1, 1)]  # as before without a suspected red
+  assert feed(make_serv(2), "redLikely", "green") == [(4, 1), (0, 0)]
+  serv = make_serv(2)
+  serv.traffic_state, serv.traffic_state_src = 4, 1
+  serv.traffic_light(0.5, 0.5, "Red Light", 0.9)  # a red that does not come from the camera
+  assert (serv.traffic_state, serv.traffic_state_src) == (0, 0)
+
+
+@pytest.mark.parametrize("vote_cls, blinker, atc, state", [
+  (3, True, "", 0), (3, False, "turn left", 0),  # red with the left arrow lit, turning left: that is a go
+  (3, False, "", 4), (3, False, "turn right", 4),
+  (0, True, "", 4), (5, True, "", 4),
+])
+def test_a_suspected_red_with_a_left_arrow_does_not_slow_a_left_turn(vote_cls, blinker, atc, state):
+  serv = make_serv(2)
+  serv.atcType = atc
+  msg = tlv_message("redLikely", conf=0.9)
+  msg.relevantVoteCls = vote_cls
+  serv._update_tlv_fusion(FakeSM(carrotTlv=msg, carState=SimpleNamespace(leftBlinker=blinker)))
+  assert (serv.traffic_state, serv.traffic_state_src) == (state, int(state != 0))
+
+
 def test_mode2_feed_red_then_green_uses_existing_trigger_logic():
   serv = make_serv(2)
   # traffic_light() latches a color only once the same spot repeats.
@@ -1099,6 +1130,24 @@ def test_gas_cooldown_suppresses_and_rearms_the_red_active_cap():
   planner._update_coast_cap(0.0)
   assert planner.tlv_gas_cooldown_frames == 0
   assert planner.coast_cap_active is True  # rearmed 10 s after release
+
+
+@pytest.mark.parametrize("stored, since_confirmed_s, overrides", [
+  (0, None, False), (0, 6.0, False),
+  (0, 1.0, True),    # the same red, back after a gap
+  (1, 60.0, True),   # held at the stop line with the light out of the picture, then a suspected look at it
+])
+def test_gas_on_a_suspected_red_overrides_only_a_red_the_driver_knows(monkeypatch, stored, since_confirmed_s, overrides):
+  monkeypatch.setattr(carrot_functions.time, "monotonic", lambda: 1000.0)
+  planner = accel_planner(2)
+  planner.tlv_fast_gate_open, planner._fast_gate_last_red_t = False, None
+  planner.trafficState_carrot = planner.trafficState_carrot_src = stored
+  planner.tlv_confirmed_red_t = 1000.0 - since_confirmed_s if since_confirmed_s is not None else -1e9
+  planner.tlv_red_active = planner._apply_fast_gate(True, None, 0.0)
+  planner._update_coast_cap(0.0)
+  assert planner.coast_cap_active is True
+  planner._update_tlv_gas_cooldown(SimpleNamespace(gasPressed=True))
+  assert planner.tlv_gas_cooldown_frames == (TLV_GAS_COOLDOWN_FRAMES if overrides else 0)
 
 
 def test_gas_during_tlv_red_suppresses_edges_for_10s():

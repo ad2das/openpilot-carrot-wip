@@ -261,6 +261,30 @@ def test_a_go_ends_the_red_so_no_commit_until_a_new_one():
   assert ('stop', 'commit', 'cue') in commit[3]
 
 
+def test_a_suspected_red_after_a_go_commits_nothing():
+  state = TlvStopTiers()
+
+  def make(t, conf_again=False):
+    red, go = t < 0.5 - 1e-9, 0.5 - 1e-9 <= t < 1.2 - 1e-9
+    return tier_in(t, v=10.0, x_end=50.0, stop_x=60.0, raw_red=not go, conf=red or conf_again, gated_red=not go, go=go)
+
+  assert walk(state, 0.0, 0.45, make)[0][2]
+  assert not any(r[2] for r in walk(state, 0.5, 2.9, make))  # 1.2 s: suspected again, 0.7 s after the last confirmed red
+  assert walk(state, 2.95, 2.95, lambda t: make(t, True))[0][2]  # a confirmed one stops the car at once
+
+
+def test_the_age_and_speed_of_a_red_count_from_the_confirmed_one():
+  state = TlvStopTiers()
+  make = lambda t: tier_in(t, v=25.0, x_end=150.0, stop_x=200.0, conf=t >= 2.0 - 1e-9)
+  commit = next(r for r in walk(state, 0.0, 4.0, make) if r[2])
+  assert commit[0] == pytest.approx(3.0)
+
+  # route 58b 19:12:44: suspected at 38 km/h, confirmed at 41, later 40 and no slowdown planned by the model
+  state = TlvStopTiers()
+  make = lambda t: tier_in(t, v=10.6 if t < 0.4 - 1e-9 else 11.4 if t < 2.0 else 11.0, stop_x=60.0, conf=t >= 0.4 - 1e-9)
+  assert not any(r[2] for r in walk(state, 0.0, 5.0, make))
+
+
 def test_gas_through_a_held_red_blocks_both_tiers_until_that_red_ends():
   state = TlvStopTiers()
 

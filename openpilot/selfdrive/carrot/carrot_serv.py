@@ -122,6 +122,7 @@ TLV_COLOR_LEFT = "Left turn"
 # 0 none / 1 red / 2 green / 3 left ordinals stay unchanged for every consumer.
 TLV_RED_LIKELY_STATE = 7
 TLV_GRADED_TRAFFIC_STATE = 4
+TLV_VOTE_RED_LEFT = 3  # LampClass.RED_LEFT: a go for a left turn
 # W150: carrotTlv State ordinals that are a red the release latch may suppress,
 # and the green/left ones that end it (the normal W143 path then takes over).
 TLV_RED_FAMILY_STATES = (1, 5)          # red, redLeft
@@ -535,6 +536,9 @@ class CarrotServ:
         self.traffic_state = 2
       elif color == "Left turn":
         self.traffic_state = 3
+    elif src == 1 and self.traffic_state == 0 and prev == (TLV_GRADED_TRAFFIC_STATE, 1) and color == "Red Light":
+      # The first confirmed red after a suspected one has no match in the queue yet: keep coasting until the next.
+      self.traffic_state = TLV_GRADED_TRAFFIC_STATE
 
     self.traffic_state_src = src if self.traffic_state != 0 else 0
 
@@ -718,7 +722,8 @@ class CarrotServ:
     # so without this the very same publish would put traffic_state back to 1.
     red_suppressed = self.tlv_release_latched and released_flag
     if state_raw == TLV_RED_LIKELY_STATE:  # graded redLikely: no confirmed color
-      if float(msg.stateConf) < TLV_CONF_MIN or red_suppressed:
+      left_go = int(getattr(msg, "relevantVoteCls", -1)) == TLV_VOTE_RED_LEFT and self._tlv_left_intent(sm)
+      if float(msg.stateConf) < TLV_CONF_MIN or red_suppressed or left_go:
         self.tlv_det_support = 0
         return
       self.traffic_state = TLV_GRADED_TRAFFIC_STATE

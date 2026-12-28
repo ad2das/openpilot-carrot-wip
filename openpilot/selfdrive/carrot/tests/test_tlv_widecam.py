@@ -29,7 +29,7 @@ def drive(steps, saved=lambda i: True):
       t = 100.0 + i / 10
       reason = photos.due(t, v_ego, state, *light_px or [0.0])
       if reason is not None and saved(i):
-        photos.taken(t)
+        photos.taken(t, reason)
         taken.append((round(t - 100.0, 1), reason))
       i += 1
   return taken
@@ -44,7 +44,7 @@ def test_no_photo_without_a_red():
 def test_light_lost_over_the_top_until_the_driver_leaves():
   taken = drive([(5, 3.0, S.red), (10, 0.0, S.red), (30, 0.0, S.none), (3, 4.0, S.none), (5, 9.0, S.none), (30, 0.0, S.none)])
   assert [t for t, _ in taken if t < 5] == [0, 1, 2, 3, 4]
-  assert [t for t, _ in taken if 5 <= t < 15] == [14]
+  assert [(t, r) for t, r in taken if 5 <= t < 15] == [(5, "stop")]
   assert [t for t, r in taken if r == "gone"] == [float(t) for t in range(15, 48)]
   assert max(t for t, _ in taken) < 48  # 40 m further the light is behind the car
 
@@ -55,7 +55,7 @@ def test_photos_stop_two_minutes_after_the_last_red():
 
 
 def test_a_photo_that_could_not_be_taken_is_taken_at_the_next_look():
-  assert drive([(12, 0.0, S.red), (3, 0.0, S.green)], saved=lambda i: i >= 95) == [(9.5, "light")]
+  assert drive([(12, 0.0, S.red), (3, 0.0, S.green)], saved=lambda i: i >= 95) == [(9.5, "stop")]
   assert drive([(12, 0.0, S.red), (3, 0.0, S.none)], saved=lambda i: i >= 125) == [(12.5, "gone"), (13.5, "gone"), (14.5, "gone")]
 
 
@@ -90,7 +90,26 @@ def test_a_light_that_turns_red_is_no_longer_passed():
 
 def test_leaving_a_red_at_5_to_8_m_s_keeps_one_photo_per_second():
   taken = drive([(3, 0.0, S.red, 100.0), (5, 7.0, S.green, 100.0)])
-  assert taken == [(0.0, "light"), *((float(t), "light") for t in range(3, 8))]
+  assert taken == [(0.0, "stop"), *((float(t), "light") for t in range(3, 8))]
+
+
+def test_the_first_photo_of_every_stop_at_a_red_has_its_own_name():
+  stops = [(3, 5.0, S.red), (25, 0.0, S.red), (3, 2.0, S.redLeft), (12, 0.2, S.redLeft), (5, 0.0, S.green)]
+  taken = drive(stops, saved=lambda i: not 280 <= i < 310)
+  assert [t for t, r in taken if r == "stop"] == [3.0, 31.0]
+  assert [t for t, r in taken if r == "light"] == [0.0, 1.0, 2.0, 13.0, 23.0, 41.0]
+  assert [t for t, r in drive(stops) if r == "stop"] == [3.0]  # photographed while rolling up, the last 2 m before
+  assert [r for _, r in drive([(1, 5.0, S.red), (2, 0.0, S.green)])] == ["light"]  # not for a light that has changed
+
+
+def test_creeping_in_the_queue_is_not_a_new_stop():
+  queue = [(2, 0.0, S.red), (1, 1.2, S.red)] * 10
+  assert [t for t, r in drive(queue, saved=lambda i: i % 30 < 20) if r == "stop"] == [0.0]
+
+
+def test_a_photo_without_the_light_does_not_stand_in_for_the_red_one():
+  taken = drive([(1, 0.0, S.red), (2, 0.0, S.none), (5, 0.0, S.red)], saved=lambda i: i >= 10)
+  assert taken == [(1.0, "gone"), (2.0, "gone"), (3.0, "stop")]
 
 
 def test_a_bad_speed_does_not_stick():
@@ -320,6 +339,7 @@ def runner(tmp_path):
 def test_runner_saves_the_wide_photo_of_a_held_red(runner, tmp_path):
   runner._update_horizon()
   runner.pipeline.last_state = S.red
+  runner.wide_photos.stop_taken, runner.wide_photos.photo_m = True, 0.0
   runner.credit = 0.99
   runner._offer_wide(20.0, True)
   assert len(runner.wide_camera.client.frames) == 9  # a visible red and little spare time: the wide stream is not even touched
@@ -336,6 +356,16 @@ def test_runner_saves_the_wide_photo_of_a_held_red(runner, tmp_path):
   assert (first["frame_id"], first["road_frame_id"]) == (610, 610)
   assert first["wide_from_device"] == pytest.approx([0.0, 0.03, -0.017]) and first["calib_rpy"] == pytest.approx([0.0, 0.1, 0.0])
   assert not rows(str(tmp_path), "index.jsonl")
+
+
+def test_runner_needs_little_credit_for_the_first_photo_of_a_stop(runner, tmp_path):
+  runner.pipeline.last_state = S.red
+  for t, credit in ((20.0, 0.09), (20.1, 0.1), (31.0, 0.99), (31.1, 1.0)):
+    runner.credit = credit
+    runner._offer_wide(t, True)
+    assert runner.recorder.wait_idle()
+  assert [(r["reason"], r["state"]) for r in rows(str(tmp_path), "wide.jsonl")] == [("stop", 1), ("light", 1)]
+  assert len(runner.wide_camera.client.frames) == 7
 
 
 def test_runner_takes_a_passing_light_only_with_half_the_credit_left(runner, tmp_path):
