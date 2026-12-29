@@ -652,16 +652,16 @@ def _fast_serv(detect: int = 2, toggle: int = 1) -> CarrotServ:
   return serv
 
 
-def _fast_sm(msg, ts=2, v=0.0, left=False, atc=""):
+def _fast_sm(msg, ts=2, v=0.0, left=False, atc="", right=False):
   return _live_sm(carrotTlv=msg,
                   longitudinalPlan=SimpleNamespace(trafficState=ts, xState=SimpleNamespace(raw=5)),
-                  carState=SimpleNamespace(vEgo=v, leftBlinker=left, gasPressed=False, brakePressed=False),
+                  carState=SimpleNamespace(vEgo=v, leftBlinker=left, rightBlinker=right, gasPressed=False, brakePressed=False),
                   carrotMan=SimpleNamespace(atcType=atc))
 
 
-def _fast_publish(serv, clock, msg, ts=2, v=0.0, left=False, atc="", dt=0.05):
+def _fast_publish(serv, clock, msg, ts=2, v=0.0, left=False, atc="", dt=0.05, right=False):
   clock[0] += dt
-  serv._update_tlv_fusion(_fast_sm(msg, ts=ts, v=v, left=left, atc=atc))
+  serv._update_tlv_fusion(_fast_sm(msg, ts=ts, v=v, left=left, atc=atc, right=right))
 
 
 def _events(monkeypatch):
@@ -717,17 +717,51 @@ def test_fast_go_needs_a_straight_green_vote(monkeypatch):
     assert serv.tlv_fast_go_count == 0, cls
 
 
-def test_fast_go_needs_no_left_intent(monkeypatch):
-  cases = ({"left": True}, {"atc": "turn left"}, {"atc": "atc left"})
-  for kw in cases:
-    clock = [100.0]
-    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda clock=clock: clock[0])
-    serv = _armed(_fast_serv(), clock)
-    _fast_publish(serv, clock, _voted(_released("red"), 2, 0.86), ts=2, v=0.0, **kw)
-    assert (serv.traffic_state, serv.traffic_state_src) == (1, 1), kw
-    _fast_publish(serv, clock, _voted(_released("red"), LEFT), **kw)
-    assert (serv.traffic_state, serv.traffic_state_src) == (0, 0), kw
-    assert serv.tlv_fast_go_count == 0, kw
+GREEN_LEFT = 4
+
+
+def _left_release(cls):
+  msg = _voted(_released("red"), cls)
+  msg.releaseMovement = "left"
+  return msg
+
+
+def _left_serv(clock, monkeypatch, dist=30):
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clock[0])
+  serv = _armed(_fast_serv(), clock)
+  serv.xDistToTurn = dist
+  return serv
+
+
+@pytest.mark.parametrize("kw", ({"left": True}, {"atc": "turn left"}, {"atc": "atc left"}))
+def test_fast_go_to_the_left_needs_a_green_with_an_arrow(monkeypatch, kw):
+  clock = [100.0]
+  serv = _left_serv(clock, monkeypatch)
+  _fast_publish(serv, clock, _left_release(2), **kw)
+  assert (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+  _fast_publish(serv, clock, _left_release(GREEN_LEFT), ts=0, **kw)   # the model does not ask to start
+  assert (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+  for _ in range(3):
+    _fast_publish(serv, clock, _left_release(GREEN_LEFT), **kw)
+    assert (serv.traffic_state, serv.traffic_state_src) == (3, 1)
+  assert serv.tlv_fast_go_count == 1
+  # The turn is called off: the early go for the left does not outlive it.
+  _fast_publish(serv, clock, _left_release(GREEN_LEFT))
+  assert (serv.traffic_state, serv.traffic_state_src) != (3, 1)
+
+
+@pytest.mark.parametrize(("cls", "dist", "kw"), (
+  (LEFT, 30, {}),                              # an arrow alone: straight on is still red
+  (GREEN_LEFT, 151, {}),                       # the turn is not here
+  (GREEN_LEFT, 30, {"right": True}),
+  (GREEN_LEFT, 30, {"v": 0.5}),
+))
+def test_without_a_fast_go_to_the_left_the_red_is_only_cleared(monkeypatch, cls, dist, kw):
+  clock = [100.0]
+  serv = _left_serv(clock, monkeypatch, dist)
+  _fast_publish(serv, clock, _left_release(cls), atc="turn left", **kw)
+  assert (serv.traffic_state, serv.traffic_state_src) == (0, 0)
+  assert serv.tlv_fast_go_count == 0
 
 
 def test_fast_go_needs_standstill(monkeypatch):

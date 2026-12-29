@@ -63,6 +63,17 @@ PAIR_MAX_DY = 1.5      # in lamp heights
 PAIR_MAX_DX = 10.0
 PAIR_MAX_SIZE = 1.4
 
+# The heads hang over the lanes going straight: 4.2 to 6.5 m to the right of a car waiting to turn left (12-14 13:38,
+# 12-21 12:25, 12-29 20:11), outside the 4 m either side of the path that count otherwise. The red that stopped the car
+# was lost there, and the arrow that ends it was never seen. Stopped by a red, such a car goes on with a red head on the
+# right. It never takes up a head that already shows something else: that can be the next crossing.
+LEFT_TURN_LATERAL_M = 8.0
+LEFT_TURN_MAX_M = 55.0      # 28 to 47 m when first in line
+LEFT_TURN_RED_S = 10.0      # since a red was last followed (12-21 12:24: 5.0 s)
+LEFT_TURN_FARTHER_M = 15.0  # than that red: the far heads of the same crossing (12-21 12:24: 32, then 42 m)
+LEFT_TURN_BAR_M = 10.0      # heads on one bar
+LEFT_TURN_MAX_KPH = 20.0    # from the stop until the car is under way
+
 # Warning lamp pairs (beacons.py) and message boards are only looked for on a straight approach. In a
 # turn the picture shows every lamp twice (seen at 0.23 rad/s). Below 20 km/h the
 # car may be stopping for this very light. While the state is red nothing may lift
@@ -273,6 +284,9 @@ class FramePipeline:
     self._standstill_since: float | None = None
     self._standstill_s = 0.0
     self._stopped_since: float | None = None
+    self._left_light_id = -1
+    self._left_red: tuple[float, float] | None = None  # the red last followed: (time, distance)
+    self._left_stood = self._left_under_way = False
     self.stopped_match_votes = 0
     self._look_for_twins = self._look_for_boards = False
     self.stopped_match: dict | None = None
@@ -312,6 +326,9 @@ class FramePipeline:
     self._standstill_since = None
     self._standstill_s = 0.0
     self._stopped_since = None
+    self._left_light_id = -1
+    self._left_red = None
+    self._left_stood = self._left_under_way = False
     self.stopped_match = None
 
   def capture_luma(self, y, width: int) -> None:
@@ -665,6 +682,51 @@ class FramePipeline:
       return int(tracker.LampClass.YELLOW)
     return None
 
+  def _left_lane_heads(self, lights, view_args: dict) -> list:
+    """(distance, metres to the right, track) of the heads over the lanes to the right.
+
+    Not measured from the path: it swings to the left when the model wants to go.
+    """
+    heads = []
+    for track, _, _ in lights:
+      distance = tracker.track_distance_m(track, view_args["odo"])
+      right = tracker.lateral_offset_m(track.cx, view_args["image_width"], track.focal_px, distance)
+      if 2.0 <= distance <= LEFT_TURN_MAX_M and 0.0 < right <= LEFT_TURN_LATERAL_M:
+        heads.append((distance, right, track))
+    return heads
+
+  def _update_left_light(self, confirmed, near, now: float, v_ego_kph: float | None, view_args: dict) -> None:
+    """Which head on the right a car waiting to turn left goes on with, see LEFT_TURN_LATERAL_M."""
+    track = self.tracker.track_by_id(self._left_light_id)
+    rolling = self._standstill_since is None
+    if self.last_released or (rolling and self._left_stood):
+      self._left_red = None  # The stop is over. Nothing is taken up again in the middle of the crossing.
+    self._left_stood = not rolling
+    self._left_under_way |= rolling
+    if not view_args["left_intent"] or v_ego_kph is None or v_ego_kph >= LEFT_TURN_MAX_KPH:
+      track = None
+    elif track is not None and self._left_under_way:
+      # Only for the arrow that started the car: a red must not stop a car that is already turning, slow or not.
+      lit = [cls for _, cls, _ in track.votes if cls != tracker.LampClass.OFF]
+      if not (lit and lit[-1] in tracker.LEFT_RELEASE_CLASSES
+              and (self.last_released or self.machine.state in (tracker.SignalState.greenLeft, tracker.SignalState.left))):
+        track = None
+    elif (track is None and not rolling and self._left_red is not None and now - self._left_red[0] <= LEFT_TURN_RED_S
+          and tracker.select_relevant([*confirmed, *near], self.frame_idx, **view_args) is None):
+      reds = self._left_lane_heads([light for light in confirmed if light[1] == tracker.LampClass.RED], view_args)
+      reds = [head for head in reds if head[0] <= self._left_red[1] + LEFT_TURN_FARTHER_M]
+      if reds:
+        nearest = min(head[0] for head in reds)
+        track = min((head for head in reds if head[0] <= nearest + LEFT_TURN_BAR_M), key=lambda head: head[1])[2]
+    self._left_light_id = track.track_id if track is not None else -1
+    self._left_under_way &= track is not None
+
+  def _select_relevant(self, lights, near_candidates, view_args: dict):
+    if (self._left_light_id != -1 and any(head[2].track_id == self._left_light_id for head in self._left_lane_heads(near_candidates, view_args))
+        and tracker.select_relevant([*lights, *near_candidates], self.frame_idx, **view_args) is None):
+      return next((light for light in lights if light[0].track_id == self._left_light_id), None)
+    return tracker.select_relevant_tiered(lights, self.frame_idx, near_candidates=near_candidates, **view_args)
+
   def infer(self, view: str, geom: crops.ViewGeometry, *, image_width: int, path_x=(), path_y=(),
             left_intent: bool = False, now: float | None = None, detect: bool = True,
             horizon_y: float | None = None, gate_enabled: bool = False,
@@ -770,14 +832,12 @@ class FramePipeline:
     onset_strict = tracker.onset_strict_active(self.machine.state, self._last_red_pub_s, now)
     self.red_vote_onset_strict = onset_strict
     confirmed = self._confirmed(now, onset_strict)
-    confirmed_relevant = tracker.select_relevant_tiered(
-      confirmed, self.frame_idx,
-      # A warning lamp pair (two looks at least) must not hide the signal behind it.
-      near_candidates=[c for c in live if not c[0].twin(now, 2)],
-      image_width=image_width,
-      path_x=path_x, path_y=path_y, left_intent=left_intent,
-      odo=self.ego.odo if self.ego is not None else None,
-    )
+    view_args = {"image_width": image_width, "path_x": path_x, "path_y": path_y, "left_intent": left_intent,
+                 "odo": self.ego.odo if self.ego is not None else None}
+    # A warning lamp pair (two looks at least) must not hide the signal behind it.
+    near = [c for c in live if not c[0].twin(now, 2)]
+    self._update_left_light(confirmed, near, now, v_ego_kph, view_args)
+    confirmed_relevant = self._select_relevant(confirmed, near, view_args)
     relevant = confirmed_relevant
     lamp_state = tracker.lamp_state_for(confirmed_relevant[1]) if confirmed_relevant is not None else None
     machine_conf = confirmed_relevant[2] if confirmed_relevant is not None else 0.0
@@ -789,11 +849,7 @@ class FramePipeline:
       else:
         # Candidate-only frame: relevant selection for crop ordering and the
         # graded redLikely state; the state machine stays on confirmed input.
-        candidate = tracker.select_relevant_tiered(
-          live, self.frame_idx, near_candidates=live, image_width=image_width,
-          path_x=path_x, path_y=path_y, left_intent=left_intent,
-          odo=self.ego.odo if self.ego is not None else None,
-        )
+        candidate = self._select_relevant(live, live, view_args)
         if candidate is not None:
           relevant = candidate
           red_likely = candidate[0].classifier_red_likely(now, onset_strict=onset_strict)
@@ -810,6 +866,7 @@ class FramePipeline:
     # W139c red continuity: remember when the relevant track last confirmed red.
     if confirmed_relevant is not None and int(confirmed_relevant[1]) in tracker.RED_FAMILY:
       self._last_red_confirm_s = now
+      self._left_red = (now, tracker.track_distance_m(confirmed_relevant[0], view_args["odo"]))
     # While the machine is red and the red was confirmed recently, a strong red
     # vote on the current relevant candidate refreshes the lamp so the 2 s off
     # timer does not expire during a relevance switch. This only refreshes an
@@ -846,6 +903,8 @@ class FramePipeline:
     release_track = relevant[0] if relevant is not None and machine_red and not green_confirmed else None
     self._update_release(release_track, now, left_intent)
     state, conf = self.machine.update(now, lamp_state, machine_conf)
+    if green_confirmed:
+      self._left_red = None
     # A held machine colour can outlive the lamp that supplied it. A new
     # candidate with red history still has to confirm its own green.
     self.confirmed_go_track_id = (confirmed_relevant[0].track_id
@@ -916,11 +975,15 @@ class FramePipeline:
   def release_votes(self, track: tracker.Track, now: float, left_intent: bool) -> tuple[float, tuple[float, int, float]] | None:
     """(start of the green run, newest vote that carries it) if the red of this track may end now, else None.
 
+    To the left the vote says GREEN_LEFT only if the whole run does, else LEFT.
     Straight on at a stop the vote can come from the other head of the pair. The followed track stays the same.
     """
     start = self.current_release_start(track, now, left_intent)
     if start is not None:
-      return start, track.votes[-1]
+      t, cls, p = track.votes[-1]
+      if left_intent and not self._all_green_left(track, start):
+        cls = tracker.LampClass.LEFT
+      return start, (t, cls, p)
     start = self.current_release_start(track, now, False, VOUCHED_GREEN_PROB)
     if left_intent or self._standstill_since is None or start is None or not self.tracker.go_after_red(track.track_id, now):
       return None
@@ -930,6 +993,20 @@ class FramePipeline:
           and self.current_release_start(head, now, False) is not None):
         return start, head.votes[-1]
     return None
+
+  @staticmethod
+  def _all_green_left(track: tracker.Track, start: float) -> bool:
+    """Every vote of the run shows green and the arrow, and it follows the red: a plain green before it belongs to a
+    head without an arrow that is misread (12-16 16:42: 23 looks green, then 4 with an arrow). One or two are noise."""
+    greens = 0
+    for t, cls, p in reversed(track.votes):
+      if t >= start:
+        if cls != tracker.LampClass.GREEN_LEFT:
+          return False
+      elif cls in tracker.ONSET_RED_CLASSES and p >= tracker.RED_LIKELY_MIN_PROB:
+        break
+      greens += cls == tracker.LampClass.GREEN
+    return greens < 3
 
   def _update_release(self, track: tracker.Track | None, now: float, left_intent: bool) -> None:
     allowed = tracker.LEFT_RELEASE_CLASSES if left_intent else tracker.GREEN_FAMILY

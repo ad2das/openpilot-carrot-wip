@@ -23,7 +23,7 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.tlv.tlvd import LEFT_INTENT_ATCTYPES
-from openpilot.selfdrive.carrot.tlv.tracker import GREEN_RELEASE_PROB, GREEN_VOTE_MAX_AGE_S, LEFT_RELEASE_CLASSES
+from openpilot.selfdrive.carrot.tlv.tracker import GREEN_RELEASE_PROB, GREEN_VOTE_MAX_AGE_S, LEFT_RELEASE_CLASSES, LampClass
 
 try:
   from openpilot.common.swaglog import cloudlog
@@ -135,9 +135,12 @@ TLV_HOLD_S = 0.8
 # W-FGO2 (CarrotTlvStopGo only): a cue-gated W150 release at standstill publishes a
 # TLV go at once instead of only clearing the red, so the planner's WTOP1 veto and
 # the committed stop end without waiting for the W143 green confirm (route 4ba
-# 08:50: the release came 1.13 s before it). Straight green only.
+# 08:50: the release came 1.13 s before it). To the left only on a green with an arrow, which lets
+# every lane go, for a turn that is near: in a lane for turning left the model asked to start
+# 1.4 s before the confirm (12-14 13:38, 12-29 20:11).
 TLV_FAST_GO_MAX_MPS = 0.3
 TLV_FAST_GO_VOTE_CLASSES = (2, 4)  # LampClass GREEN, GREEN_LEFT (tracker.py)
+TLV_FAST_GO_LEFT_M = 150           # TLV_ROUTE_LEFT_NEAR_M in carrot_functions.py
 # WHOLE1: the two holes where a confirmed TLV red vanished although the light was
 # still red. (a) tlvd suspends itself under CPU contention (status 2) and publishes
 # status=suspended (no detections) for 1.1-1.2 s while the red is still there;
@@ -720,7 +723,7 @@ class CarrotServ:
     # accepted exactly as before.
     if released_flag and self._tlv_release_ready(sm, msg, now) and self._tlv_model_start_cue(sm):
       keep_latch = self.tlv_release_latched and track_id == self.tlv_release_track_id
-      was_fast_go = keep_latch and (self.traffic_state, self.traffic_state_src) == (2, 1)
+      was_fast_go = keep_latch and self.traffic_state in (2, 3) and self.traffic_state_src == 1
       self._clear_tlv_red()
       self.tlv_release_latched = True
       self.tlv_release_left = self._tlv_left_intent(sm)
@@ -728,8 +731,9 @@ class CarrotServ:
       if not keep_latch:
         self.tlv_release_clears += 1
       # W-FGO2: publish the release as a TLV go (see TLV_FAST_GO_*).
-      if self._tlv_fast_go_ok(sm, msg):
-        self.traffic_state = 2
+      go = self._tlv_fast_go(sm, msg)
+      if go:
+        self.traffic_state = go
         self.traffic_state_src = 1
         self.tlv_hold_until = now + TLV_HOLD_S
         self.traffic_light_count = int(0.5 / 0.1)
@@ -940,19 +944,20 @@ class CarrotServ:
     self.tlv_det_support = 0
     self.tlv_range_m = 0.0
 
-  def _tlv_fast_go_ok(self, sm, msg) -> bool:
-    """W-FGO2: may a cue-gated W150 release publish a TLV go (not only clear the red)?"""
-    if int(getattr(self, "tlv_stop_go", 0)) != 1:
-      return False
-    if int(getattr(msg, "relevantVoteCls", -1)) not in TLV_FAST_GO_VOTE_CLASSES:
-      return False
-    if self._tlv_left_intent(sm):
-      return False
-    return abs(float(sm['carState'].vEgo)) < TLV_FAST_GO_MAX_MPS
+  def _tlv_fast_go(self, sm, msg) -> int:
+    """W-FGO2: the go a cue-gated W150 release publishes: 2 straight on, 3 left, 0 = it only clears the red."""
+    cs = sm['carState']
+    if int(getattr(self, "tlv_stop_go", 0)) != 1 or abs(float(cs.vEgo)) >= TLV_FAST_GO_MAX_MPS:
+      return 0
+    vote = int(getattr(msg, "relevantVoteCls", -1))
+    if not self._tlv_left_intent(sm):
+      return 2 if vote in TLV_FAST_GO_VOTE_CLASSES else 0
+    near = bool(cs.leftBlinker) or self.xDistToTurn <= TLV_FAST_GO_LEFT_M
+    return 3 if vote == LampClass.GREEN_LEFT and near and not cs.rightBlinker else 0
 
   def _release_unlatch(self) -> None:
     """W150: end a cue-gated release; the red is accepted again as today."""
-    if self.tlv_release_latched and (self.traffic_state, self.traffic_state_src) == (2, 1):
+    if self.tlv_release_latched and self.traffic_state in (2, 3) and self.traffic_state_src == 1:
       # Do not carry an early GO through a suspension, missing track or
       # movement change. A normal confirmation can take over on this tick.
       self.traffic_state = self.traffic_state_src = 0
