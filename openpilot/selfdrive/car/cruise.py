@@ -32,6 +32,10 @@ GAS_DECEL_CANCEL_TIME = 0.5    # s of continuous deceleration with the gas held
 RESUME_PENDING_AFTER_BLINKER_S = 10.0  # drop a blocked release resume 10 s (blinker-off time) after release
 RESUME_PENDING_MAX_S = 30.0            # hard cap from the release
 RESUME_STANDSTILL_MAX_STEER = 20.0     # the standstill engage gate on steering angle
+# Automatic engagement waits 20 s after shifting into D (parking moves), or until
+# this speed. In the logs parking moves stay below 18 km/h, and tight turns out of
+# a car park or side road still follow an engagement at 20-25 km/h.
+DRIVE_STARTED_KPH = 30
 CRUISE_NEAREST_FUNC = {
   ButtonType.accelCruise: math.ceil,
   ButtonType.decelCruise: math.floor,
@@ -332,6 +336,8 @@ class VCruiseCarrot:
     self.frame += 1
     if CS.gearShifter != GearShifter.drive:
       self.autoCruiseControl_cancel_timer = 20 * 100  # 20 sec
+    elif CS.vEgoCluster * CV.MS_TO_KPH >= DRIVE_STARTED_KPH:
+      self.autoCruiseControl_cancel_timer = 0
     else:
       self.autoCruiseControl_cancel_timer = max(0, self.autoCruiseControl_cancel_timer - 1)
 
