@@ -4,11 +4,15 @@ sign_face   a round speed-limit sign, dark or lit: a pale face with a thin red r
             A red lamp that is bright enough to look white glows red far beyond its edge.
 amber_lamp  a flashing warning light or a yellow lane arrow: its glow holds half as
             much green as red and almost no blue.
+text_board  a message board: a red and a green word side by side, and right under them
+            a second row of text. The lamp classifier reads the words as red + arrow.
 
-Both read the current model view, the same picture that the recorder saves.
+All read the current model view, the same picture that the recorder saves.
 
 Checked on 90,451 saved looks (10-13 to 12-23): 0 of 6,018 looks at 310 real reds
 matched sign_face. amber_lamp matched one there, which was a yellow lamp.
+text_board (10-15 to 12-29): 207 of 12,027 saved looks with a red + arrow or a
+red + yellow matched, all of them on message boards and none on a signal.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ MAX_OUTSIDE_RED = 35.   # red excess around the sign; the weakest of the bright 
 MAX_H_PX = 60           # bounds the work; such a light is passed within a second
 FULL_H_PX = 30          # larger lights are looked at with every second pixel
 MAX_SURROUND = 110      # amber glows in the dark. By day a yellow housing has the same colour
+MAX_WORD_GREEN = .6     # green against red in the red word; .75 and more in a yellow lamp
 
 
 def _in_view(view, box, geom):
@@ -71,10 +76,76 @@ def amber_lamp(view, box, geom) -> bool:
   return _surround(view, x, y, w, h) <= MAX_SURROUND
 
 
-def _surround(view, x, y, w, h) -> float:
-  """Median brightness between half and one and a half box heights around the box."""
+def text_board(view, box, geom) -> bool:
+  spot = _in_view(view, box, geom)
+  if spot is None:
+    return False
+  x, y, w, h = spot
+  if h < 6 or y + 2 * h > view.model_h:
+    return False
+  left, right = max(0, x - h // 2), x + w + h // 2
+  r, g, b = _planes(view, y, y + h, left, right)
+  redness = 2 * r - g - b
+  red, green = _word(redness, h), _word(g - r, h)
+  if red is None or green is None or green[2] < max(100., .35 * red[2]):
+    return False
+  # Two wide words next to each other, both of them in the box and not a sign beside a lamp.
+  if not all(x <= left + .5 * (start + end) <= x + w for start, end, _ in (red, green)):
+    return False
+  red_w, green_w = (red[1] - red[0]) / h, (green[1] - green[0]) / h
+  gap = (max(red[0], green[0]) - min(red[1], green[1])) / h
+  if red_w < .55 or green_w < .8 or not -.2 <= gap <= .35:
+    return False
+  word = slice(red[0], red[1])
+  strong = redness[:, word] >= .5 * red[2]
+  if np.median(g[:, word][strong] / np.maximum(r[:, word][strong], 1)) > MAX_WORD_GREEN:
+    return False
+  # The row below. White and yellow text hold red and green light, the glow of one lamp does not.
+  both = slice(min(red[0], green[0]), max(red[1], green[1]))
+  below = np.minimum(*_planes(view, y + h, y + 2 * h, left, right)[:2])[:, both]
+  text = below[:max(2, round(.8 * h))]
+  level = np.percentile(text, 90)
+  words = np.percentile(np.maximum(np.maximum(r, g), b)[:, both], 95)
+  # Letters: a bright line of pixels with dark gaps in it. The sky or a plate below a lamp has
+  # none, a pole in front of the sky makes one.
+  dark, bright = np.percentile(text, (20, 90), axis=1)
+  gaps = np.count_nonzero(np.diff((text < .5 * (dark + bright)[:, None]).astype(np.int8), axis=1) == 1, axis=1)
+  letters = (gaps >= 2) & (bright >= .9 * level) & (bright - dark >= .11 * level)
+  filled = np.mean(text > .6 * level, axis=1)
+  if _surround(view, x, y, w, h, green=True) > MAX_SURROUND:
+    # By day lamps do not glow and stay narrow.
+    return bool(h >= 8 and gap <= .25 and level >= .6 * words and np.any(letters & (filled >= .55)))
+  # At night a lamp and its arrow glow as wide as words. The text tells them apart: a full
+  # line as bright as the words. The nearest signals: .64 as bright, or .74 of a line. What is
+  # left is a lettered plate as wide and bright as both lamps, seen twice at 50 km/h (tracker.py).
+  if red_w < .75 or green_w < 1. or level < .85 * words or not np.any(letters & (filled >= .9)):
+    return False
+  # Under the text the panel is dark. White text at night shines onto it.
+  under = np.median(below[round(.6 * h):], axis=1).min()
+  return bool(under <= (.95 if level >= 200 else .85) * level)
+
+
+def _word(strength, h):
+  """First and last column and strength of the strongest colour patch. Gaps between letters are closed."""
+  if strength.shape[1] == 0:
+    return None
+  columns = np.sort(strength, axis=0)[-max(1, round(.35 * h)):].mean(axis=0)
+  peak = float(columns.max())
+  if peak <= 0.:
+    return None
+  lit = np.flatnonzero(columns >= .5 * peak)
+  breaks = np.flatnonzero(np.diff(lit) > max(1, round(.2 * h)) + 1)
+  starts, ends = np.r_[lit[0], lit[breaks + 1]], np.r_[lit[breaks], lit[-1]]
+  i = int(np.searchsorted(ends, int(columns.argmax())))
+  return int(starts[i]), int(ends[i]) + 1, peak
+
+
+def _surround(view, x, y, w, h, green=False) -> float:
+  """Median brightness between half and one and a half box heights around the box. In green
+  light the red glow of a lamp on a wet windscreen does not count as daylight."""
   top, left, near, far = max(0, y - 3 * h // 2), max(0, x - 3 * h // 2), h // 2, 3 * h // 2
-  high = view.rgb_rows(top, min(view.model_h, y + h + far))[:, left:x + w + far].max(axis=2)
+  rgb = view.rgb_rows(top, min(view.model_h, y + h + far))[:, left:x + w + far]
+  high = rgb[:, :, 1] if green else rgb.max(axis=2)
   ring = np.ones(high.shape, bool)
   ring[max(0, y - near - top):y + h + near - top, max(0, x - near - left):x + w + near - left] = False
   return float(np.median(high[ring])) if ring.any() else 255.

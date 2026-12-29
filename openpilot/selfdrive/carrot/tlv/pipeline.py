@@ -55,7 +55,7 @@ REFINE_TRACKS_2 = True
 # green/yellow/left transition (the machine still receives those).
 RED_SUSTAIN_MAX_S = 10.0
 
-# Warning lamp pairs (beacons.py) are only looked for on a straight approach. In a
+# Warning lamp pairs (beacons.py) and message boards are only looked for on a straight approach. In a
 # turn the picture shows every lamp twice (seen at 0.23 rad/s). Below 20 km/h the
 # car may be stopping for this very light. While the state is red nothing may lift
 # it: another light's green could take its place at once.
@@ -259,7 +259,7 @@ class FramePipeline:
     self._standstill_s = 0.0
     self._stopped_since: float | None = None
     self.stopped_match_votes = 0
-    self._look_for_twins = False
+    self._look_for_twins = self._look_for_boards = False
     self.stopped_match: dict | None = None
     self._stale_box_ids: set[int] = set()
     self.standstill_box_votes = 0
@@ -610,10 +610,13 @@ class FramePipeline:
         self.standstill_box_votes += 1
       if cls in tracker.RED_FAMILY:
         self.red_vote_boxes[track.track_id] = boxes[track_idx]
-      if self._look_for_twins and cls in tracker.TWIN_CLASSES and beacons.twin_lamps(self.luma, self.preprocess, boxes[track_idx], geom):
-        track.twin_times.append(float(now))
-        if self.probe is not None:
-          self.probe.twins.add(track.track_id)
+      if self._look_for_twins and cls in tracker.TWIN_CLASSES:
+        twin = beacons.twin_lamps(self.luma, self.preprocess, boxes[track_idx], geom)
+        board = not twin and self._look_for_boards and cls in tracker.BOARD_CLASSES and lookalikes.text_board(self.preprocess, boxes[track_idx], geom)
+        if twin or board:
+          (track.board_times if board else track.twin_times).append(float(now))
+          if self.probe is not None:
+            (self.probe.boards if board else self.probe.twins).add(track.track_id)
       votes.append((track.track_id, cls, prob))
     self.tracker.record_votes(now, votes)
     return corrected
@@ -711,9 +714,12 @@ class FramePipeline:
     self._look_for_twins = (self.luma is not None and self.ego is not None
                             and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
                             and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, TWIN_MAX_YAW_RPS))
-    if not self._look_for_twins:
-      for track in self.tracker.tracks:
+    self._look_for_boards = self._look_for_twins and self.ego.odo.straight_at(now, tracker.BOARD_MIN_V_MPS, TWIN_MAX_YAW_RPS)
+    for track in self.tracker.tracks:
+      if not self._look_for_twins:
         track.twin_times.clear()
+      if not self._look_for_boards:
+        track.board_times.clear()
     corrected = self._classify_tracks(now, geom, pending)
     if pending is not None:
       if corrected:

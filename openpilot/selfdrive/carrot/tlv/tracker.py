@@ -79,6 +79,13 @@ TWIN_CLASSES = RED_FAMILY + (LampClass.YELLOW,)
 TWIN_VETO_SHARE = 3
 TWIN_WINDOW_S = 0.6
 TWIN_EGO_MAX_AGE_S = 0.5
+# A message board with a red and a green word (lookalikes.py) keeps a new red from starting
+# in the same window. Only votes that claim more than one lamp are looked at, one look
+# alone does nothing, and the looks must be more than half of the red votes. All but a few
+# boards were met above 50 km/h. A car that slows for a real light gets its red below that.
+BOARD_CLASSES = (LampClass.RED_LEFT, LampClass.RED_YELLOW)
+BOARD_MIN_LOOKS = 2
+BOARD_MIN_V_MPS = 50. / 3.6
 # W150: release a held red when the newest votes are all green-family/left at
 # GREEN_RELEASE_PROB with no newer red vote. WREL4 (2026-10-23): N=4/P=0.75
 # replaces CP1's N=3/P=0.80. Route 477 dusk green voted 0.756-0.776 and never
@@ -345,6 +352,8 @@ class Track:
   inherit_pending_votes: int = 0
   # Times of the votes whose picture showed two equal red lamps (beacons.py).
   twin_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
+  # Times of the votes whose picture showed a message board (lookalikes.py).
+  board_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
   # Last look that showed a speed-limit sign (lookalikes.py).
   sign_s: float | None = None
 
@@ -380,6 +389,12 @@ class Track:
     looks = sum(1 for t in self.twin_times if t > start)
     return looks >= min_looks and TWIN_VETO_SHARE * looks >= sum(1 for t, c, _ in self.votes if t > start and c in TWIN_CLASSES)
 
+  def board(self, now: float) -> bool:
+    """The recent red votes of this track come from a message board."""
+    start = now - TWIN_WINDOW_S
+    looks = sum(1 for t in self.board_times if t > start)
+    return looks >= BOARD_MIN_LOOKS and 2 * looks > sum(1 for t, c, _ in self.votes if t > start and c in RED_FAMILY)
+
   def classifier_confirmed(self, now: float, onset_strict: bool = False) -> tuple[int, float] | None:
     """(cls, confidence) from classifier votes counted by TIME, else None.
 
@@ -389,7 +404,8 @@ class Track:
     yellow keeps the strict >= 6 votes in 1.2 s. Red is evaluated first so a
     stale green cannot delay a safety stop. W175: with onset_strict, only
     ONSET_RED_CLASSES at p >= ONSET_RED_MIN_PROB count as red, and RED_YELLOW is
-    not a green veto either. A pair of warning lamps (twin) is neither red nor yellow.
+    not a green veto either. A pair of warning lamps (twin) is neither red nor yellow,
+    a message board is nothing at all.
     """
     twin = self.twin(now)
     red_set = ONSET_RED_CLASSES if onset_strict else RED_FAMILY
@@ -398,6 +414,8 @@ class Track:
                  if t > now - CLASSIFIER_RED_CONFIRM_WINDOW_S and c in red_set and p >= min_p]
     green_votes = [c for t, c, _ in self.votes if t > now - CLASSIFIER_RED_CONFIRM_WINDOW_S and c in GREEN_FAMILY]
     if len(red_votes) >= CLASSIFIER_RED_VOTES and not green_votes and not twin:
+      if self.board(now):
+        return None    # older yellow votes must not take over
       return int(_most_common(red_votes)), min(1.0, len(red_votes) / CLASSIFIER_RED_VOTES)
     best: tuple[int, float] | None = None
     win = [(t, c) for (t, c, _p) in self.votes if t > now - GREEN_CONFIRM_WINDOW_S]
@@ -430,7 +448,7 @@ class Track:
     if t <= now - CLASSIFIER_RED_WINDOW_S:
       return False
     red_set = ONSET_RED_CLASSES if onset_strict else RED_FAMILY
-    return cls in red_set and prob >= RED_LIKELY_MIN_PROB and not self.twin(now)
+    return cls in red_set and prob >= RED_LIKELY_MIN_PROB and not self.twin(now) and not self.board(now)
 
   def det_support(self, now: float, window_s: float = DET_SUPPORT_WINDOW_S) -> int:
     """W139c: detector matches (and creation) within (now - window_s, now]."""

@@ -25,6 +25,12 @@ def _paint(shapes, night=22, glow=(), at=(CX, CY)):
   for cx, cy, radius, colour in shapes:
     a = (.5 - .5 * np.tanh(np.hypot(xx - cx, yy - cy) - radius))[..., None]
     rgb += a * (np.array(colour, np.float32) - rgb)
+  return _nv12(rgb, night)
+
+
+def _nv12(rgb, night):
+  """A 320 x 400 picture around the light, in a full frame."""
+  y0, x0 = CY - 160, CX - 200
   rgb = np.clip(rgb, 0, 255)
   r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
   planes = 16 + .257 * r + .504 * g + .098 * b, 128 - .148 * r - .291 * g + .439 * b, 128 + .439 * r - .368 * g - .071 * b

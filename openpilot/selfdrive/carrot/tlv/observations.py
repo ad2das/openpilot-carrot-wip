@@ -52,6 +52,7 @@ class Probe:
   refinements: dict = field(default_factory=dict)
   votes: list = field(default_factory=list)
   twins: set = field(default_factory=set)
+  boards: set = field(default_factory=set)
   lookalikes: dict = field(default_factory=dict)  # track id -> class before the picture check
   comparison: tuple | None = None
   confirmed_id: int = -1
@@ -191,6 +192,8 @@ class History:
               "source": source, "accepted": accepted}
       if tid in probe.twins:
         vote["twin"] = True
+      if tid in probe.boards:
+        vote["board"] = True
       if tid in probe.lookalikes:
         vote["read_as"] = int(probe.lookalikes[tid])
       if track.red_confirmed_s is not None:
