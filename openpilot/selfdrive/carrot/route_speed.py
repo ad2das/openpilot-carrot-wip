@@ -14,6 +14,8 @@ BEND_HALF_SPAN_M = 80.0
 BEND_MIN_HALF_SPAN_M = 40.0
 # The app keeps its position on the route line. Further away than this the car has left the route.
 ROUTE_LEFT_M = 30.0
+# The app drops its route for up to about a second at every refresh (every minute or two).
+ROUTE_REFRESH_SECONDS = 1.5
 V_CURVE_LOOKUP_BP = [0., 1./800., 1./670., 1./560., 1./440., 1./360., 1./265., 1./190., 1./135., 1./85., 1./55., 1./30., 1./25.]
 V_CRUVE_LOOKUP_VALS = [300, 150, 120, 110, 100, 90, 80, 70, 60, 50, 40, 15, 5]
 
@@ -206,17 +208,43 @@ def route_turn_speed_preview(speeds: Sequence[float], step_m: float, v_ego: floa
 
 
 def route_bend_speed(geometry: RouteGeometry, at: float, v_ego: float, deceleration: float, lateral_budget: float, *,
-                     factor: float = 1.0, lower_limit_kph: float = 30.0, next_turn_m: float = 0.0,
+                     lower_limit_kph: float = 30.0, next_turn_m: float | None = None,
                      speed_ratio: float = 1.0) -> float:
   """Displayed-speed ceiling for the bends of the route ahead, to the camera limit's side acceleration.
 
-  The camera limit often starts to slow the car only in the bend itself. Bends beyond the next
-  turn instruction are left to the route-turn speed, because the driver may not take that turn.
+  The camera limit often starts to slow the car only in the bend itself. The road beyond the next
+  turn instruction is left to the route-turn speed, because the driver may not take that turn.
   """
   ratio = speed_ratio if 0.5 < speed_ratio <= 1.2 else 1.0
   horizon = route_horizon(v_ego, deceleration)
-  if next_turn_m > 0:
-    horizon = min(horizon, next_turn_m)
+  if next_turn_m is not None:
+    # The curvature at a point is measured from the road up to one half span beyond it.
+    horizon = min(horizon, next_turn_m - BEND_HALF_SPAN_M)
+  if horizon < 0:
+    return 300.
   curvature = np.maximum(geometry.bends(at, horizon), 1e-6)
-  targets = np.clip(np.sqrt(lateral_budget / curvature) * 3.6 * factor, lower_limit_kph * ratio, 300.)
+  targets = np.clip(np.sqrt(lateral_budget / curvature) * 3.6, lower_limit_kph * ratio, 300.)
   return min(300., route_turn_speed_preview(targets, ROUTE_STEP_M, v_ego, deceleration) / ratio)
+
+
+class RouteBendLimit:
+  """The bend speed without sudden steps.
+
+  It is kept while the app refreshes its route, and it falls no faster than the planned braking,
+  also when a new route or a passed turn brings a bend into view at once or the driver lifts off the gas.
+  """
+  def __init__(self):
+    self.speed = 300.
+    self.seen = self.last = -math.inf
+
+  def update(self, limit: float | None, now: float, v_ego_kph: float, deceleration: float, *, gas: bool = False) -> float:
+    dt = min(max(0., now - self.last), .2)
+    self.last = now
+    if gas:
+      self.speed = max(self.speed, v_ego_kph)
+    if limit is not None:
+      self.seen = now
+      self.speed = max(limit, min(self.speed, v_ego_kph) - max(.1, deceleration) * 3.6 * dt)
+    elif now - self.seen > ROUTE_REFRESH_SECONDS:
+      self.speed = 300.
+    return self.speed

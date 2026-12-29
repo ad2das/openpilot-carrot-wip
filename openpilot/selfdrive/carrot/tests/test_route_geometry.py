@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from openpilot.selfdrive.carrot.route_speed import (
-  RouteGeometry, backward_route_speed, route_bend_speed, route_curvatures, route_horizon, route_turn_speed_preview,
+  RouteBendLimit, RouteGeometry, backward_route_speed, route_bend_speed, route_curvatures, route_horizon, route_turn_speed_preview,
 )
 
 
@@ -237,10 +237,69 @@ def test_bend_speed_slows_gently_before_the_bend(kph):
   assert limit(1500. + 250. * TURN + 90.) > kph
 
 
-def test_bend_speed_uses_floor_factor_and_displayed_speed():
+def test_bend_speed_uses_floor_and_displayed_speed():
   wide = bend_route(250.)
   assert route_bend_speed(wide, 1600., 20., 1.0, 2.0, lower_limit_kph=90.) == pytest.approx(90.)
   assert route_bend_speed(wide, 1600., 20., 1.0, 2.0, lower_limit_kph=90., speed_ratio=.95) == pytest.approx(90.)
   base = route_bend_speed(wide, 1600., 20., 1.0, 2.0)
-  assert route_bend_speed(wide, 1600., 20., 1.0, 2.0, factor=1.1) == pytest.approx(base * 1.1)
   assert route_bend_speed(wide, 1600., 20., 1.0, 2.0, speed_ratio=.95) == pytest.approx(base / .95)
+
+
+@pytest.mark.parametrize('to_turn', [-20., 0., 30., 100., 300., 550.])
+def test_exit_behind_the_next_turn_instruction_does_not_slow_the_car(to_turn):
+  # The exit turns off by 90 degrees; the driver may stay on the straight road.
+  exit_road = RouteGeometry(lonlat([(x, 0.) for x in np.arange(0., 1001., 50.)] + [(1000., y) for y in np.arange(50., 501., 50.)]))
+  assert route_bend_speed(exit_road, 1000. - to_turn, 33., 1.0, 2.0, next_turn_m=to_turn) >= 300.
+  assert route_bend_speed(exit_road, 1000. - to_turn, 33., 1.0, 2.0) < 119.
+
+
+def test_lifting_off_the_gas_starts_a_new_ramp():
+  smooth, out = RouteBendLimit(), []
+  for i in range(400):  # the driver goes from 80 to 115 km/h in the bend, then lifts off
+    out.append(smooth.update(80., 100. + i * .05, min(80. + i * .2, 115.), 1., gas=i < 300))
+  assert 114.5 < out[299] <= 115. and 114.5 < out[300] <= 115.
+  assert np.min(np.diff(out[299:])) >= -3.6 * .05 - 1e-9
+  assert out[-1] < 100.
+  # Also when the app refreshes its route at that moment.
+  smooth = RouteBendLimit()
+  smooth.update(80., 100., 80., 1.)
+  assert smooth.update(None, 100.05, 115., 1., gas=True) == 115.
+
+
+def drive_bend_limit(limits, kph=120., deceleration=1., dt=.05):
+  """The limit for one raw value per frame; None = the app has no route in that frame."""
+  smooth = RouteBendLimit()
+  return [smooth.update(limit, 100. + i * dt, kph, deceleration) for i, limit in enumerate(limits)]
+
+
+def test_bend_that_appears_at_once_starts_from_the_own_speed():
+  out = drive_bend_limit([300.] * 20 + [80.] * 400)
+  assert out[19] == 300.
+  assert 119. < out[20] <= 120.
+  assert np.min(np.diff(out[20:])) >= -3.6 * .05 - 1e-9  # 1 m/s2, not a step
+  assert out[-1] == 80.
+  # A limit above the own speed needs no ramp, and the end of a limit no delay.
+  assert drive_bend_limit([80.] * 5 + [300.])[-1] == 300.
+  assert drive_bend_limit([300.] * 5 + [130.])[-1] == 130.
+
+
+def test_route_refresh_does_not_release_the_limit():
+  # 1.2 s without a route, then the same bend again.
+  out = drive_bend_limit([100.] * 200 + [None] * 24 + [99.] * 5)
+  assert max(out[150:]) == 100.
+  # The route is gone for good: free after 1.5 s.
+  gone = drive_bend_limit([100.] * 200 + [None] * 40)
+  assert gone[200 + 28] == 100. and gone[-1] == 300.
+  assert drive_bend_limit([None] * 3) == [300.] * 3
+
+
+def test_ramp_does_not_delay_an_ordinary_approach():
+  geometry, v, at, smooth, now = bend_route(250.), 110. / 3.6, 700., RouteBendLimit(), 100.
+  while at < 1500.:
+    raw = route_bend_speed(geometry, at, v, 1.0, 2.0)
+    speed = smooth.update(raw, now, v * 3.6, 1.0)
+    assert speed < max(raw, v * 3.6 - 3.) + 3.
+    v = max(v - 1.2 * .05, speed / 3.6) if speed < v * 3.6 else v
+    at += v * .05
+    now += .05
+  assert v * 3.6 == pytest.approx(math.sqrt(500.) * 3.6, rel=.06)

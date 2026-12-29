@@ -107,7 +107,7 @@ def test_production_uses_physical_targets_once_and_reuses_geometry_cache(monkeyp
   man.carrot_serv = NS(active_carrot=2, vpPosPointLon=path[0][0], vpPosPointLat=path[0][1], bearing=0.,
                        nRoadLimitSpeed=0., autoNaviSpeedDecelRate=1.5,
                        mapTurnSpeedFactor=factor, autoCurveSpeedLowerLimit=floor,
-                       xDistToTurn=0, carrot_navi_off_route=False)
+                       xDistToTurn=0, xTurnInfo=-1, carrot_navi_off_route=False)
   man.autoCurveSpeedFactor = 1.
   man.sm = {'carState': NS(vEgo=20., vCluRatio=1.)}
   seen = []
@@ -128,15 +128,28 @@ def test_production_uses_physical_targets_once_and_reuses_geometry_cache(monkeyp
   man.carrot_navi_route()
   assert man._route_geometry is not cache
   # The corner 200 m ahead also limits the bend speed, but not once the car has left the route.
-  assert man.carrot_serv.route_bend_speed < 100.
+  assert man.route_bend < 100.
   man.carrot_serv.carrot_navi_off_route = True
   man.carrot_navi_route()
-  assert man.carrot_serv.route_bend_speed >= 250.
+  assert man.route_bend is None
   man.carrot_serv.carrot_navi_off_route = False
+  # The camera curve limit is switched off with sensitivity 0; so is this one.
+  man.autoCurveSpeedFactor = 0.
+  man.carrot_navi_route()
+  assert man.route_bend == 300.
+  man.autoCurveSpeedFactor = 1.
+  # Right at a turn instruction the road beyond it does not count, until the app names the next one.
+  man.carrot_serv.xTurnInfo, man.carrot_serv.xDistToTurn = 1, -20.
+  man.carrot_navi_route()
+  assert man.route_bend == 300.
+  man.carrot_serv.xTurnInfo = -1
+  man.carrot_navi_route()
+  assert man.route_bend < 100.
+  man.carrot_serv.xDistToTurn = 0
   man.carrot_serv.vpPosPointLat -= 60. * 360 / 40008000
   man.carrot_navi_route()
-  assert man.carrot_serv.route_bend_speed >= 250.
-  man.carrot_serv.route_bend_speed = 50.
+  assert man.route_bend == 300.
+  man.route_bend = 50.
   man.navi_points_active = False
   assert man.carrot_navi_route() == ([], [], 300)
-  assert man.carrot_serv.route_bend_speed >= 250.
+  assert man.route_bend is None

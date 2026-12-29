@@ -34,9 +34,9 @@ from openpilot.common.constants import CV
 
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
 from openpilot.selfdrive.carrot.route_speed import (
-  ROUTE_LEFT_M, RouteGeometry, route_bend_speed, route_horizon, route_turn_speed_preview,
+  ROUTE_LEFT_M, RouteBendLimit, RouteGeometry, route_bend_speed, route_horizon, route_turn_speed_preview,
 )
-from openpilot.selfdrive.carrot.curve_speed import NO_LIMIT_KPH, VisionCurveSpeed, curve_speed, lateral_budget
+from openpilot.selfdrive.carrot.curve_speed import VisionCurveSpeed, curve_speed, lateral_budget
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.server.services.web_settings import read_web_settings
 from openpilot.selfdrive.carrot.web_upload import (
@@ -283,6 +283,8 @@ class CarrotMan:
     self.remote_addr = None
 
     self.vision_curve_speed = VisionCurveSpeed()
+    self.route_bend = None
+    self.route_bend_limit = RouteBendLimit()
     self.carrot_curve_speed_params()
 
     self.is_running = True
@@ -373,6 +375,9 @@ class CarrotMan:
           remote_ip = remote_addr[0] if remote_addr is not None else ""
           vturn_speed = self.carrot_curve_speed(self.sm)
           coords, distances, route_speed = self.carrot_navi_route()
+          self.carrot_serv.route_bend_speed = self.route_bend_limit.update(
+            self.route_bend, time.monotonic(), self.sm['carState'].vEgoCluster * 3.6, self.carrot_serv.autoNaviSpeedDecelRate,
+            gas=self.sm['carState'].gasPressed)
 
           #print("coords=", coords)
           #print("curvatures=", curvatures)
@@ -512,7 +517,7 @@ class CarrotMan:
     return val
 
   def carrot_navi_route(self):
-    self.carrot_serv.route_bend_speed = NO_LIMIT_KPH
+    self.route_bend = None
 
     if self.carrot_serv.active_carrot > 1:
       if False and self.navd_active:  # mabox always active
@@ -548,11 +553,15 @@ class CarrotMan:
     at = geometry.position(new_start_index, start_point)
     v_ego = self.sm['carState'].vEgo
     deceleration = self.carrot_serv.autoNaviSpeedDecelRate
-    if not self.carrot_serv.carrot_navi_off_route and geometry.separation(start_point, current_position) <= ROUTE_LEFT_M:
-      self.carrot_serv.route_bend_speed = route_bend_speed(
+    to_turn = self.carrot_serv.xDistToTurn
+    if self.autoCurveSpeedFactor <= 0 or geometry.separation(start_point, current_position) > ROUTE_LEFT_M:
+      self.route_bend = 300.
+    elif not self.carrot_serv.carrot_navi_off_route:
+      self.route_bend = route_bend_speed(
         geometry, at, v_ego, deceleration, lateral_budget(self.autoCurveSpeedFactor),
-        factor=self.carrot_serv.mapTurnSpeedFactor, lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit,
-        next_turn_m=self.carrot_serv.xDistToTurn, speed_ratio=self.sm['carState'].vCluRatio)
+        lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit,
+        next_turn_m=to_turn if to_turn > 0 or self.carrot_serv.xTurnInfo > 0 else None,
+        speed_ratio=self.sm['carState'].vCluRatio)
     points, distances, speeds = geometry.speeds(at, route_horizon(v_ego, deceleration), self.carrot_serv.nRoadLimitSpeed)
     # Plan against the same physical targets that update_navi will select.
     # Apply the user's factor/floor before braking, not to the braking slope.
