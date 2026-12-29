@@ -170,6 +170,11 @@ TLV_HIGHWAY_EXIT_S = 5.0    # non-expressway (or stale) this long before TLV com
 # The car's map may match a street beneath a freeway to the freeway, so slower than this it does not count and the lights
 # are back. Costs 3 s of the 341 s of false red the K5 logs hold on that class.
 TLV_HIGHWAY_CAR_MIN_MPS = 60.0 / 3.6
+# The phone calls a ramp expressway for 9-11 s too long: past the red at its end (12-14 15:40:35, 12-29 22:08:36). A left or
+# right turn of the route (not a fork, an exit or a toll gate) this close, under this speed, is that end.
+TLV_RAMP_END_TURNS = (1, 2)
+TLV_RAMP_END_M = 150
+TLV_RAMP_END_MPS = 60.0 / 3.6
 
 
 def tlv_state_color(state_raw: int, left_intent: bool) -> str | None:
@@ -337,6 +342,7 @@ class CarrotServ:
     self.tlv_navi_road_category_t = -1e9
     self.tlv_highway_gate = False
     self.tlv_highway_clear_since = None
+    self.tlv_ramp_end = False
     # WHOLE1: start times of the current tlvd suspension / relevance loss.
     self.tlv_suspend_since = None
     self.tlv_rel_lost_since = None
@@ -546,26 +552,37 @@ class CarrotServ:
     self.traffic_light_q.append((x,y,color,cnf))
 
 
-  def _on_expressway(self, now, car_freeway) -> bool:
+  def _at_ramp_end(self, v_ego) -> bool:
+    """The phone says expressway, but the route turns at a junction right ahead and the car is slow.
+
+    Kept while it is slow, also when the turn point is reached or the phone names another road for a moment.
+    """
+    at_turn = self.xTurnInfo in TLV_RAMP_END_TURNS and 0 < self.xDistToTurn <= TLV_RAMP_END_M
+    slow = v_ego < TLV_RAMP_END_MPS
+    if slow == at_turn:
+      self.tlv_ramp_end = slow
+    return getattr(self, "tlv_ramp_end", False)
+
+  def _on_expressway(self, now, car_freeway, v_ego) -> bool:
     """A phone navigation that knows the road decides, otherwise the car's own one (LinkClass, carState.vehicleNaviFreeway).
 
     The car's own one never takes back a red that is already up.
     """
     category = getattr(self, "tlv_navi_road_category", None)
     if category is not None and now - getattr(self, "tlv_navi_road_category_t", -1e9) <= TLV_HIGHWAY_FRESH_S:
-      return category in TLV_HIGHWAY_CATEGORIES
+      return category in TLV_HIGHWAY_CATEGORIES and not self._at_ramp_end(v_ego)
     red_up = self.traffic_state_src == 1 and self.traffic_state in (1, TLV_GRADED_TRAFFIC_STATE)
     return bool(car_freeway) and not red_up
 
-  def _update_tlv_highway_gate(self, now, car_freeway=False) -> bool:
+  def _update_tlv_highway_gate(self, now, car_freeway=False, v_ego=float("inf")) -> bool:
     """W148: True while the navi says the ego is on an expressway.
 
     Expressways have no signals, so the TLV must not feed carrotMan at all.
     carrotNavi repeats at 2 Hz; a stale category is treated as unknown.
     Leaving takes TLV_HIGHWAY_EXIT_S so a single missing frame at an exit does
-    not immediately re-enable the TLV.
+    not immediately re-enable the TLV. The end of a ramp needs no such wait.
     """
-    if self._on_expressway(now, car_freeway):
+    if self._on_expressway(now, car_freeway, v_ego):
       if not getattr(self, "tlv_highway_gate", False):
         self.tlv_highway_gate = True
         self._log_tlv_highway_gate()
@@ -575,7 +592,7 @@ class CarrotServ:
       if clear_since is None:
         clear_since = now
         self.tlv_highway_clear_since = now
-      if now - clear_since >= TLV_HIGHWAY_EXIT_S:
+      if now - clear_since >= TLV_HIGHWAY_EXIT_S or getattr(self, "tlv_ramp_end", False):
         self.tlv_highway_gate = False
         self.tlv_highway_clear_since = None
         self._log_tlv_highway_gate()
@@ -599,10 +616,12 @@ class CarrotServ:
     # (6e1 0.33, 6e3 <= 1.74). At speed a held red would brake for a light the car
     # no longer sees, so gate all three on being slow and off the gas.
     car_freeway = False
+    v_ego = float("inf")
     try:
       car_state = sm['carState']
-      car_freeway = bool(getattr(car_state, "vehicleNaviFreeway", False)) and float(car_state.vEgo) >= TLV_HIGHWAY_CAR_MIN_MPS
-      self.tlv_hole_slow = float(car_state.vEgo) <= TLV_HOLE_HOLD_MAX_MPS and not bool(car_state.gasPressed)
+      v_ego = float(car_state.vEgo)
+      car_freeway = bool(getattr(car_state, "vehicleNaviFreeway", False)) and v_ego >= TLV_HIGHWAY_CAR_MIN_MPS
+      self.tlv_hole_slow = v_ego <= TLV_HOLE_HOLD_MAX_MPS and not bool(car_state.gasPressed)
     except Exception:
       self.tlv_hole_slow = False
     if now - self.tlv_detect_mode_poll >= 1.0:
@@ -622,7 +641,7 @@ class CarrotServ:
     # W148: on an expressway the TLV feeds nothing. Clear a held src-1 state so
     # the coast cap, red stop/hold, starts and the green chime all turn off
     # together; navi-sourced (src 0) states are not touched.
-    if self._update_tlv_highway_gate(now, car_freeway):
+    if self._update_tlv_highway_gate(now, car_freeway, v_ego):
       self._release_unlatch()
       self.tlv_top_exit = None
       self.tlv_det_support = 0

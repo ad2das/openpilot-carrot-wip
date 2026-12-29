@@ -20,6 +20,8 @@ from openpilot.selfdrive.carrot.carrot_serv import (
   TLV_HIGHWAY_CATEGORIES,
   TLV_HIGHWAY_EXIT_S,
   TLV_HIGHWAY_FRESH_S,
+  TLV_RAMP_END_M,
+  TLV_RAMP_END_MPS,
 )
 
 
@@ -29,6 +31,8 @@ def make_serv(detect_mode: int = 2) -> CarrotServ:
   serv.tlv_navi_road_category_t = -1e9
   serv.tlv_highway_gate = False
   serv.tlv_highway_clear_since = None
+  serv.xTurnInfo = -1
+  serv.xDistToTurn = 0
   return serv
 
 
@@ -330,3 +334,63 @@ def test_lights_are_back_when_slow_on_the_cars_freeway(monkeypatch):
   assert _drive(serv, "red", True, v_ego=slow) == (0, 0)
   clock[0] += TLV_HIGHWAY_EXIT_S
   assert _drive(serv, "red", True, v_ego=slow) == (1, 1)
+
+
+def _ramp(serv, v_ego: float, turn: int = 2, dist: float = TLV_RAMP_END_M, state: str = "red"):
+  serv.xTurnInfo, serv.xDistToTurn = turn, dist
+  return _drive(serv, state, None, v_ego=v_ego)
+
+
+def test_red_at_the_end_of_a_ramp_counts_while_the_phone_still_says_expressway(monkeypatch):
+  # 12-29 22:08:36: 51 km/h, the route turns right behind the light, the category changes 9 s later
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: 100.0)
+  events = capture_events(monkeypatch)
+  serv = make_serv(2)
+  record_category(serv, 0, 100.0)
+  assert _ramp(serv, 25.0, dist=400) == (0, 0)
+  assert _ramp(serv, 14.2, dist=TLV_RAMP_END_M + 1) == (0, 0)
+  assert _ramp(serv, 14.2) == (1, 1)   # at once, not after the exit time
+  assert _ramp(serv, 0.0, dist=0) == (1, 1)   # standing at the line, the turn point already behind by the count
+  assert [e[1]["on"] for e in events if e[0] == "tlv_highway_gate"] == [True, False]
+
+
+@pytest.mark.parametrize(("v_ego", "turn", "dist"), (
+  (TLV_RAMP_END_MPS + 0.1, 2, 100),   # not slow
+  (10.0, -1, 0),                # no route: a jam
+  (10.0, 3, 100),               # fork or exit
+  (10.0, 4, 100),
+  (10.0, 6, 100),               # toll gate
+  (10.0, 2, 0),                 # turn already taken
+  (10.0, 2, TLV_RAMP_END_M + 1),
+))
+def test_a_slow_expressway_is_not_the_end_of_a_ramp(monkeypatch, v_ego, turn, dist):
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: 100.0)
+  capture_events(monkeypatch)
+  serv = make_serv(2)
+  record_category(serv, 0, 100.0)
+  assert _ramp(serv, v_ego, turn, dist) == (0, 0)
+  assert serv.tlv_highway_gate is True
+
+
+def test_the_expressway_counts_again_once_the_car_is_faster_without_a_turn_ahead(monkeypatch):
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: 100.0)
+  capture_events(monkeypatch)
+  serv = make_serv(2)
+  record_category(serv, 0, 100.0)
+  fast, slow = TLV_RAMP_END_MPS + 0.1, TLV_RAMP_END_MPS - 0.1
+  assert _ramp(serv, slow, turn=1) == (1, 1)
+  assert _ramp(serv, fast, turn=1) == (1, 1)              # still in front of the turn
+  assert _ramp(serv, slow, turn=1, dist=2000) == (1, 1)   # turn taken, the next one is far
+  assert _ramp(serv, fast, turn=1, dist=2000) == (0, 0)   # drove past the exit
+  assert _ramp(serv, slow, turn=1, dist=2000) == (0, 0)
+
+
+def test_another_road_for_a_moment_does_not_take_the_red_at_the_line(monkeypatch):
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: 100.0)
+  capture_events(monkeypatch)
+  serv = make_serv(2)
+  record_category(serv, 0, 100.0)
+  assert _ramp(serv, 14.0) == (1, 1)
+  for category in (2, 0, None, 0):
+    record_category(serv, category, 100.0)
+    assert _ramp(serv, 0.0, dist=0) == (1, 1)
