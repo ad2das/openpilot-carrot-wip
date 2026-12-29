@@ -465,13 +465,14 @@ class Track:
     """
     return self.release_run_start(GREEN_RELEASE_CLASSES) is not None
 
-  def release_run_start(self, allowed: tuple[LampClass, ...]) -> float | None:
+  def release_run_start(self, allowed: tuple[LampClass, ...], min_prob: float | None = None) -> float | None:
     """First vote of a complete run for the requested movement, if present."""
+    min_prob = GREEN_RELEASE_PROB if min_prob is None else min_prob
     votes = list(self.votes)
     if len(votes) < GREEN_RELEASE_VOTES:
       return None
     run = votes[-GREEN_RELEASE_VOTES:]
-    if not all(math.isfinite(t) and cls in allowed and GREEN_RELEASE_PROB <= prob <= 1.0 for t, cls, prob in run):
+    if not all(math.isfinite(t) and cls in allowed and min_prob <= prob <= 1.0 for t, cls, prob in run):
       return None
     if any(a[0] >= b[0] for a, b in zip(run, run[1:], strict=False)):
       return None

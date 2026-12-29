@@ -174,3 +174,85 @@ def test_normal_green_must_come_from_the_current_track_and_after_resume():
   out = _step(pipe, 101.0)
   assert out.state == SignalState.green and out.track_id == 2
   assert pipe.confirmed_go_track_id == -1
+
+
+# A pair of heads (12-29 22:13): the followed one was only 60-79 % sure of its green, the other one 92-97 %.
+FAINT = [(99.55, GREEN, 0.65), (99.7, GREEN, 0.78), (99.85, GREEN, 0.79), (100.0, GREEN, 0.69)]
+BESIDE = (1060.0, 50.0, 1110.0, 90.0)
+
+
+def _pair(followed, other, *, other_red=99.4, box=BESIDE, left=False, kph=0.0):
+  pipe, _ = _release_pipe(99.4, [], red_time=99.4)
+  red = [(99.4, LampClass.RED, 0.9)]
+  tr, head = track_with_votes(red + followed), track_with_votes(red + other, track_id=2)
+  tr.red_confirmed_s, head.red_confirmed_s, head.box = 99.4, other_red, box
+  pipe.tracker.tracks = [tr, head]
+  return pipe, pipe.infer("far", GEOM, image_width=1928, now=100.0, detect=False, left_intent=left, v_ego_kph=kph)
+
+
+def test_the_sure_head_vouches_for_the_faint_one_that_stays_the_followed_one():
+  pipe, out = _pair(FAINT, green_run(100.0))
+  assert out.released and out.track_id == pipe.release_track_id == 1
+  assert out.state == SignalState.red  # only the hold ends, the colour still needs its own confirmation
+  # The vote that allows a start now is the one of the sure head.
+  assert pipe.release_votes(pipe.tracker.tracks[0], 100.0, False)[1] == (100.0, GREEN, 0.9)
+
+
+@pytest.mark.parametrize("followed", [
+  [(99.55, LampClass.RED, 0.9), *FAINT[1:]],     # still red within the run
+  [*FAINT[:3], (100.0, LampClass.RED, 0.5)],
+  [*FAINT[:3], (100.0, LampClass.OFF, 0.9)],
+  [*FAINT[:3], (100.0, LEFT, 0.9)],              # an arrow is red for straight on
+  [*FAINT[:3], (100.0, GREEN, 0.59)],            # hardly a green
+  FAINT[1:],                                     # too few looks
+  [(t - 0.35, c, p) for t, c, p in FAINT],       # no fresh look
+  [(t - 0.05, c, p) for t, c, p in FAINT],       # not the look of the other head
+])
+def test_the_followed_head_must_be_green_itself(followed):
+  _, out = _pair(followed, green_run(100.0))
+  assert not out.released and out.track_id == 1
+
+
+@pytest.mark.parametrize("kwargs", [
+  {"other_red": None}, {"other_red": 99.0}, {"other_red": 99.8}, {"other_red": -30.0},  # did not leave red together
+  {"box": (1060.0, 115.0, 1110.0, 155.0)},  # another bar
+  {"box": (1060.0, 58.0, 1085.0, 78.0)},    # half the size: the next junction
+  {"box": (1400.0, 50.0, 1450.0, 90.0)},    # too far to the side
+  {"left": True}, {"kph": 5.0}, {"kph": None},
+])
+def test_only_the_other_head_of_the_pair_at_a_stop_vouches(kwargs):
+  _, out = _pair(FAINT, green_run(100.0), **kwargs)
+  assert not out.released and out.track_id == 1
+
+
+def test_a_faint_head_does_not_vouch():
+  _, out = _pair(FAINT, FAINT)
+  assert not out.released
+
+
+def test_a_pause_asks_for_new_greens_of_both_heads():
+  pipe, out = _pair(FAINT, green_run(100.0))
+  assert out.released
+  pipe.interrupt_release(100.01)
+  tr, head = pipe.tracker.tracks
+  for k in range(1, 5):
+    now = 100.01 + 0.15 * k
+    tr.votes.append((now, GREEN, 0.65))
+    head.votes.append((now, GREEN, 0.9))
+    out = pipe.infer("far", GEOM, image_width=1928, now=now, detect=False, v_ego_kph=0.0)
+    assert out.released == (k == 4)
+
+
+@pytest.mark.parametrize("own", [FAINT, green_run(100.0)])  # vouched for, or released on its own (12-14 14:05)
+def test_the_followed_light_never_changes_during_the_start(own):
+  pipe, out = _pair(own, green_run(100.0))
+  tr, head = pipe.tracker.tracks
+  for k, (cls, p) in enumerate(((GREEN, 0.68), (LampClass.OFF, 0.9), (GREEN, 0.5)), 1):
+    tr.votes.append((100.0 + 0.15 * k, cls, p))
+    head.votes.append((100.0 + 0.15 * k, GREEN, 0.92))
+    out = pipe.infer("far", GEOM, image_width=1928, now=100.0 + 0.15 * k, detect=False, v_ego_kph=2.0 * k)
+    assert out.released and out.track_id == 1
+  pipe.tracker.tracks = [tr]                       # the other head leaves the picture
+  assert pipe.infer("far", GEOM, image_width=1928, now=100.5, detect=False, v_ego_kph=8.0).released
+  tr.votes.append((100.6, LampClass.RED, 0.6))     # its own red ends it at once
+  assert not pipe.infer("far", GEOM, image_width=1928, now=100.6, detect=False, v_ego_kph=8.0).released

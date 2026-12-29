@@ -55,6 +55,14 @@ REFINE_TRACKS_2 = True
 # green/yellow/left transition (the machine still receives those).
 RED_SUSTAIN_MAX_S = 10.0
 
+# Signals often hang in pairs on one bar and change together. At a stop the sure green of the other head may
+# vouch for a followed head that is green too, but not sure enough to end the red on its own.
+VOUCHED_GREEN_PROB = 0.6
+PAIR_SYNC_S = 0.35     # both red until the same look, two looks apart at most
+PAIR_MAX_DY = 1.5      # in lamp heights
+PAIR_MAX_DX = 10.0
+PAIR_MAX_SIZE = 1.4
+
 # Warning lamp pairs (beacons.py) and message boards are only looked for on a straight approach. In a
 # turn the picture shows every lamp twice (seen at 0.23 rad/s). Below 20 km/h the
 # car may be stopping for this very light. While the state is red nothing may lift
@@ -192,6 +200,12 @@ class FrameOutput:
   # Flat-road tail-light gate: detections dropped this frame (below the
   # horizon + margin while calibrated), full-frame boxes like dets.
   gated: list[tracker.Detection] = field(default_factory=list)
+
+
+def _same_bar(a: tracker.Track, b: tracker.Track) -> bool:
+  low, high = sorted((a.height, b.height))
+  return (0 < high <= PAIR_MAX_SIZE * low and abs(a.cx - b.cx) <= PAIR_MAX_DX * high
+          and abs(a.box[1] + a.box[3] - b.box[1] - b.box[3]) / 2 <= PAIR_MAX_DY * high)
 
 
 class FramePipeline:
@@ -889,13 +903,32 @@ class FramePipeline:
     return (0 <= now - t <= tracker.GREEN_VOTE_MAX_AGE_S and cls in allowed and 0 < p <= 1.
             and self._has_go_votes(track, allowed, now))
 
-  def current_release_start(self, track: tracker.Track, now: float, left_intent: bool) -> float | None:
+  def current_release_start(self, track: tracker.Track, now: float, left_intent: bool,
+                            min_prob: float | None = None) -> float | None:
     """A new release needs a complete, recent run even when the flag is held."""
     allowed = tracker.LEFT_RELEASE_CLASSES if left_intent else tracker.GREEN_FAMILY
-    start = track.release_run_start(allowed)
+    start = track.release_run_start(allowed, min_prob)
     if (start is not None and max(now - tracker.GREEN_CONFIRM_WINDOW_S, self._release_after) < start
         and 0 <= now - track.votes[-1][0] <= tracker.GREEN_VOTE_MAX_AGE_S):
       return start
+    return None
+
+  def release_votes(self, track: tracker.Track, now: float, left_intent: bool) -> tuple[float, tuple[float, int, float]] | None:
+    """(start of the green run, newest vote that carries it) if the red of this track may end now, else None.
+
+    Straight on at a stop the vote can come from the other head of the pair. The followed track stays the same.
+    """
+    start = self.current_release_start(track, now, left_intent)
+    if start is not None:
+      return start, track.votes[-1]
+    start = self.current_release_start(track, now, False, VOUCHED_GREEN_PROB)
+    if left_intent or self._standstill_since is None or start is None or not self.tracker.go_after_red(track.track_id, now):
+      return None
+    for head in self.tracker.tracks:
+      if (head is not track and head.votes and head.votes[-1][0] == track.votes[-1][0] and _same_bar(head, track)
+          and self.tracker.go_after_red(head.track_id, now) and abs(head.red_confirmed_s - track.red_confirmed_s) <= PAIR_SYNC_S
+          and self.current_release_start(head, now, False) is not None):
+        return start, head.votes[-1]
     return None
 
   def _update_release(self, track: tracker.Track | None, now: float, left_intent: bool) -> None:
@@ -904,11 +937,11 @@ class FramePipeline:
       if (self.last_released and self.release_track_id == track.track_id and self.release_left_intent == left_intent
           and not track.release_conflict_since(self.release_run_start, allowed)):
         return
-      start = self.current_release_start(track, now, left_intent)
-      if start is not None:
+      release = self.release_votes(track, now, left_intent)
+      if release is not None:
         self.last_released = True
         self.release_track_id = track.track_id
-        self.release_run_start = start
+        self.release_run_start = release[0]
         self.release_left_intent = left_intent
         return
     self.last_released = False

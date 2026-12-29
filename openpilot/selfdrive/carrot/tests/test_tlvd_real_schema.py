@@ -410,3 +410,23 @@ def test_recorder_does_not_change_published_lamp_or_release(monkeypatch, red_tim
       sent.pop()
   assert sent[0] == sent[1]
   assert sent[0]["relevantReleased"] == allow
+
+
+def test_the_vote_of_the_sure_head_goes_out_with_the_followed_light(monkeypatch):
+  from openpilot.selfdrive.carrot.tests import test_tlv_release_history as history
+  now = 100.
+  monkeypatch.setattr(tlvd.time, "monotonic", lambda: now)
+  sent = []
+  runner = build_runner()
+  runner._left_intent = lambda: False
+  runner.pub = SimpleNamespace(send=lambda service, msg: sent.append(msg.carrotTlv.to_dict()))
+  runner.pipeline = p = history._pair(history.FAINT, history.green_run(now))[0]
+  runner._publish("running", "")
+  assert sent[0]["relevantTrackId"] == 1 and sent[0]["relevantReleased"] and sent[0]["releaseMovement"] == "straight"
+  assert sent[0]["relevantVoteCls"] == 2 and sent[0]["relevantVoteProb"] == pytest.approx(.9) and sent[0]["state"] == "red"
+  # Without the other head the release stays, but it cannot start the car any more.
+  p.tracker.tracks = p.tracker.tracks[:1]
+  runner._publish("running", "")
+  assert sent[1]["relevantReleased"] and sent[1]["releaseMovement"] == "none"
+  assert sent[1]["relevantVoteProb"] == pytest.approx(.69)
+

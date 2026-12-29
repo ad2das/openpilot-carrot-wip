@@ -895,8 +895,11 @@ class TlvRunner:
       vote_age_ms = min(65535, math.ceil((now - captured) * 1000.0)) if math.isfinite(captured) and captured <= now else 65535
       if vote_age_ms > tracker.GREEN_VOTE_MAX_AGE_S * 1000:
         confirmed = False
-      elif out.relevantReleased and self.pipeline.current_release_start(track, now, left_intent) is not None:
-        out.releaseMovement = "left" if left_intent else "straight"
+      elif out.relevantReleased:
+        release = self.pipeline.release_votes(track, now, left_intent)
+        if release is not None:
+          out.releaseMovement = "left" if left_intent else "straight"
+          _, vote_cls, vote_prob = release[1]
     # A held state or the red history of a different lamp cannot initiate
     # a start. Detector-only configurations have no classifier telemetry.
     out.goAfterRed = bool(
