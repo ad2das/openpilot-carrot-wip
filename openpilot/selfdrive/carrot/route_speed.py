@@ -8,6 +8,12 @@ import numpy as np
 ROUTE_RESPONSE_SECONDS = 2.0
 ROUTE_EXTRA_LEAD_SECONDS = 2.0
 ROUTE_STEP_M = 10.0
+# Half of the span one bend is measured over. Map vertices are about 50 m apart, so a short span turns
+# their spacing into false tight bends; 160 m matched the driven road within 0.71-1.13 (p10-p90).
+BEND_HALF_SPAN_M = 80.0
+BEND_MIN_HALF_SPAN_M = 40.0
+# The app keeps its position on the route line. Further away than this the car has left the route.
+ROUTE_LEFT_M = 30.0
 V_CURVE_LOOKUP_BP = [0., 1./800., 1./670., 1./560., 1./440., 1./360., 1./265., 1./190., 1./135., 1./85., 1./55., 1./30., 1./25.]
 V_CRUVE_LOOKUP_VALS = [300, 150, 120, 110, 100, 90, 80, 70, 60, 50, 40, 15, 5]
 
@@ -99,6 +105,24 @@ class RouteGeometry:
     return float(np.clip(self.distance[index] + np.linalg.norm(xy - self.xy[index]),
                          self.distance[index], self.distance[index + 1]))
 
+  def separation(self, a, b) -> float:
+    return float(np.linalg.norm((np.asarray(a) - np.asarray(b)) * self.scale))
+
+  def bends(self, at: float, horizon: float) -> np.ndarray:
+    """Curvature of the road every 10 m ahead: the circle through three points 80 m apart."""
+    end = self.distance[-1]
+    count = int(max(0., min(horizon, end - at)) // ROUTE_STEP_M) + 1
+    centers = at + np.arange(count) * ROUTE_STEP_M
+    half = np.minimum(BEND_HALF_SPAN_M, np.minimum(centers, end - centers))
+    before, here, after = (
+      np.column_stack([np.interp(where, self.distance, self.xy[:, axis]) for axis in (0, 1)])
+      for where in (centers - half, centers, centers + half)
+    )
+    v1, v2 = here - before, after - here
+    cross = np.abs(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0])
+    sides = np.linalg.norm(v1, axis=1) * np.linalg.norm(v2, axis=1) * np.linalg.norm(v1 + v2, axis=1)
+    return np.divide(2 * cross, sides, out=np.zeros(count), where=(sides > 1e-6) & (half >= BEND_MIN_HALF_SPAN_M))
+
   def speeds(self, at: float, horizon: float, road_limit: float):
     count = int(min(horizon, self.distance[-1] - at) // ROUTE_STEP_M) + 1
     offsets = np.arange(count, dtype=float) * ROUTE_STEP_M
@@ -179,3 +203,20 @@ def route_turn_speed_preview(speeds: Sequence[float], step_m: float, v_ego: floa
   near = np.sqrt(targets ** 2 + (a * base) ** 2 + 2 * a * remaining) - a * base
   ceilings = np.maximum(targets, np.maximum(ceilings, near))
   return float(np.min(ceilings) * 3.6)
+
+
+def route_bend_speed(geometry: RouteGeometry, at: float, v_ego: float, deceleration: float, lateral_budget: float, *,
+                     factor: float = 1.0, lower_limit_kph: float = 30.0, next_turn_m: float = 0.0,
+                     speed_ratio: float = 1.0) -> float:
+  """Displayed-speed ceiling for the bends of the route ahead, to the camera limit's side acceleration.
+
+  The camera limit often starts to slow the car only in the bend itself. Bends beyond the next
+  turn instruction are left to the route-turn speed, because the driver may not take that turn.
+  """
+  ratio = speed_ratio if 0.5 < speed_ratio <= 1.2 else 1.0
+  horizon = route_horizon(v_ego, deceleration)
+  if next_turn_m > 0:
+    horizon = min(horizon, next_turn_m)
+  curvature = np.maximum(geometry.bends(at, horizon), 1e-6)
+  targets = np.clip(np.sqrt(lateral_budget / curvature) * 3.6 * factor, lower_limit_kph * ratio, 300.)
+  return min(300., route_turn_speed_preview(targets, ROUTE_STEP_M, v_ego, deceleration) / ratio)

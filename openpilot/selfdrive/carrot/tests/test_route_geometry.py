@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from openpilot.selfdrive.carrot.route_speed import (
-  RouteGeometry, backward_route_speed, route_curvatures, route_horizon, route_turn_speed_preview,
+  RouteGeometry, backward_route_speed, route_bend_speed, route_curvatures, route_horizon, route_turn_speed_preview,
 )
 
 
@@ -189,3 +189,58 @@ def test_short_window_does_not_amplify_small_map_kinks(angle):
   from openpilot.selfdrive.carrot.route_speed import V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS
   expected = np.interp(max(route_curvatures(context)), V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS)
   assert min(speeds) == pytest.approx(expected, abs=.01)
+
+
+TURN = math.radians(60)
+
+
+def bend_route(radius, straight=1500., spacing=50., noise=0.):
+  """Straight, one bend, straight; vertices as sparse as in the app's route."""
+  length = 2 * straight + radius * TURN
+  s = np.arange(0., length + spacing, spacing)
+  arc = np.clip(s - straight, 0., radius * TURN) / radius
+  x = np.minimum(s, straight) + radius * np.sin(arc) + np.maximum(s - straight - radius * TURN, 0.) * np.cos(TURN)
+  y = radius * (1 - np.cos(arc)) + np.maximum(s - straight - radius * TURN, 0.) * np.sin(TURN)
+  y = y + noise * np.where(np.arange(len(s)) % 2, 1., -1.)
+  return RouteGeometry(lonlat(np.column_stack((x, y))))
+
+
+@pytest.mark.parametrize('radius', [200., 300., 500.])
+def test_bend_radius_from_sparse_vertices(radius):
+  k = bend_route(radius).bends(1500., radius * TURN)
+  assert np.max(k) == pytest.approx(1 / radius, rel=.12)
+
+
+def test_vertex_noise_on_a_straight_is_not_a_bend():
+  # 1 m sideways error on vertices 50 m apart.
+  k = bend_route(1e9, noise=1.).bends(100., 800.)
+  assert np.max(k) < 1 / 1500
+
+
+@pytest.mark.parametrize('kph', [80., 100., 125.])
+def test_bend_speed_slows_gently_before_the_bend(kph):
+  v, budget, geometry = kph / 3.6, 2.0, bend_route(250.)
+  target = math.sqrt(budget * 250.) * 3.6
+
+  def limit(at, **kw):
+    return route_bend_speed(geometry, at, v, 1.0, budget, **kw)
+
+  assert limit(100.) > kph  # far away: no limit
+  if kph > target + 5.:
+    assert limit(1550.) == pytest.approx(target, rel=.06)
+    onset = next(at for at in np.arange(300., 1500., 10.) if limit(at) < kph)
+    needed = (v ** 2 - (target / 3.6) ** 2) / 2.0
+    assert needed < 1500. - onset < needed + 4 * v + 80.  # 1 m/s2 plus response time, not earlier
+  # Bends behind the next turn instruction belong to the route-turn speed.
+  assert limit(1100., next_turn_m=200.) > kph
+  # Once the bend is behind, the limit is gone.
+  assert limit(1500. + 250. * TURN + 90.) > kph
+
+
+def test_bend_speed_uses_floor_factor_and_displayed_speed():
+  wide = bend_route(250.)
+  assert route_bend_speed(wide, 1600., 20., 1.0, 2.0, lower_limit_kph=90.) == pytest.approx(90.)
+  assert route_bend_speed(wide, 1600., 20., 1.0, 2.0, lower_limit_kph=90., speed_ratio=.95) == pytest.approx(90.)
+  base = route_bend_speed(wide, 1600., 20., 1.0, 2.0)
+  assert route_bend_speed(wide, 1600., 20., 1.0, 2.0, factor=1.1) == pytest.approx(base * 1.1)
+  assert route_bend_speed(wide, 1600., 20., 1.0, 2.0, speed_ratio=.95) == pytest.approx(base / .95)

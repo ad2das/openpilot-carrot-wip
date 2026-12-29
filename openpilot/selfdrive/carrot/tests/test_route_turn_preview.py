@@ -106,8 +106,10 @@ def test_production_uses_physical_targets_once_and_reuses_geometry_cache(monkeyp
   man.navi_points_start_index, man.navi_points = 0, path
   man.carrot_serv = NS(active_carrot=2, vpPosPointLon=path[0][0], vpPosPointLat=path[0][1], bearing=0.,
                        nRoadLimitSpeed=0., autoNaviSpeedDecelRate=1.5,
-                       mapTurnSpeedFactor=factor, autoCurveSpeedLowerLimit=floor)
-  man.sm = {'carState': NS(vEgo=20.)}
+                       mapTurnSpeedFactor=factor, autoCurveSpeedLowerLimit=floor,
+                       xDistToTurn=0, carrot_navi_off_route=False)
+  man.autoCurveSpeedFactor = 1.
+  man.sm = {'carState': NS(vEgo=20., vCluRatio=1.)}
   seen = []
 
   def capture(targets, step, speed, deceleration):
@@ -125,5 +127,16 @@ def test_production_uses_physical_targets_once_and_reuses_geometry_cache(monkeyp
   man.navi_points = list(path)
   man.carrot_navi_route()
   assert man._route_geometry is not cache
+  # The corner 200 m ahead also limits the bend speed, but not once the car has left the route.
+  assert man.carrot_serv.route_bend_speed < 100.
+  man.carrot_serv.carrot_navi_off_route = True
+  man.carrot_navi_route()
+  assert man.carrot_serv.route_bend_speed >= 250.
+  man.carrot_serv.carrot_navi_off_route = False
+  man.carrot_serv.vpPosPointLat -= 60. * 360 / 40008000
+  man.carrot_navi_route()
+  assert man.carrot_serv.route_bend_speed >= 250.
+  man.carrot_serv.route_bend_speed = 50.
   man.navi_points_active = False
   assert man.carrot_navi_route() == ([], [], 300)
+  assert man.carrot_serv.route_bend_speed >= 250.

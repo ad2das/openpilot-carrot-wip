@@ -266,6 +266,7 @@ class CarrotServ:
     self.vpPosPointLonNavi = 0.0
     self.vpPosPointLat = 0.0
     self.vpPosPointLon = 0.0
+    self.route_bend_speed = 250.0
     self.roadcate = 8
 
     self.nPosSpeed = 0.0
@@ -2115,6 +2116,7 @@ class CarrotServ:
     if self.turnSpeedControlMode == 2:
       if -500 < self.xDistToTurn < 500:
         speed_n_sources.append((route_speed, "route"))
+      speed_n_sources.append((max(self.route_bend_speed, self.autoCurveSpeedLowerLimit), "route"))
     elif self.turnSpeedControlMode in [3, 4]:
       speed_n_sources.append((route_speed, "route"))
       #speed_n_sources.append((self.calculate_current_speed(dist, speed * self.mapTurnSpeedFactor, 0, 1.2), "route"))

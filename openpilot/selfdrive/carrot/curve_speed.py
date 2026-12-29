@@ -35,6 +35,10 @@ class CurveSpeed:
   direction: float = 1.0
 
 
+def lateral_budget(sensitivity):
+  return TARGET_LAT_ACCEL / float(np.clip(sensitivity, 0.5, 3.0))
+
+
 def curve_speed(model, v_ego, sensitivity=1.0, lower_limit_kph=30.0, *, speed_ratio=1.0, a_ego=0.0):
   """Find the tightest distance-adjusted speed constraint on a valid model path.
 
@@ -70,7 +74,7 @@ def curve_speed(model, v_ego, sensitivity=1.0, lower_limit_kph=30.0, *, speed_ra
   response_time = RESPONSE_TIME + (max(0.0, a_ego) + APPROACH_DECEL) / (2.0 * APPROACH_JERK)
   response_distance = v_ego * response_time
   floor_ms = max(5.0, lower_limit_kph) * ratio / 3.6
-  lateral_budget = TARGET_LAT_ACCEL / float(np.clip(sensitivity, 0.5, 3.0))
+  budget = lateral_budget(sensitivity)
   best = CurveSpeed()
   found_valid = False
   for i in range(len(distance)):
@@ -85,7 +89,7 @@ def curve_speed(model, v_ego, sensitivity=1.0, lower_limit_kph=30.0, *, speed_ra
     curve = float(np.median(curvature[neighbourhood]))
     if abs(curve) < 1e-6:
       continue
-    curve_ms = max(floor_ms, math.sqrt(lateral_budget / abs(curve)))
+    curve_ms = max(floor_ms, math.sqrt(budget / abs(curve)))
     braking_distance = max(0.0, distance[i] - response_distance)
     approach_ms = math.sqrt(curve_ms**2 + 2.0 * APPROACH_DECEL * braking_distance)
     approach_kph = min(NO_LIMIT_KPH, approach_ms * 3.6 / ratio)

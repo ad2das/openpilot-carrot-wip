@@ -415,3 +415,10 @@ def test_curve_selection_ignores_retired_model_speed(monkeypatch, mode, expected
   result = sent['carrotMan'].carrotMan
   assert result.desiredSource == expected_source
   assert result.desiredSpeed == (125 if mode == 1 else expected_speed)
+  # A bend of the route counts anywhere on it in mode 2, not only near a turn instruction.
+  serv.xDistToTurn = 5000
+  serv.route_bend_speed = 60.
+  serv.update_navi('', sm, pm, 110., [], [], 70., 'gpsLocationExternal')
+  result = sent['carrotMan'].carrotMan
+  assert (result.desiredSource, result.desiredSpeed) == {
+    0: ('road', 200), 1: ('vturn', 110), 2: ('route', 60), 3: ('route', 70)}[mode]
