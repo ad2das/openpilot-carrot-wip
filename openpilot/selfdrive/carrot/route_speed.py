@@ -16,6 +16,9 @@ BEND_MIN_HALF_SPAN_M = 40.0
 ROUTE_LEFT_M = 30.0
 # The app drops its route for up to about a second at every refresh (every minute or two).
 ROUTE_REFRESH_SECONDS = 1.5
+# The car's line has a tightest point that is tighter than the radius of the map: with this factor the side
+# acceleration in 49 freeway bends of the K5 came out at the set budget (2.19 for 2.24 m/s^2).
+NAVI_BEND_RADIUS_FACTOR = 0.87
 V_CURVE_LOOKUP_BP = [0., 1./800., 1./670., 1./560., 1./440., 1./360., 1./265., 1./190., 1./135., 1./85., 1./55., 1./30., 1./25.]
 V_CRUVE_LOOKUP_VALS = [300, 150, 120, 110, 100, 90, 80, 70, 60, 50, 40, 15, 5]
 
@@ -225,6 +228,38 @@ def route_bend_speed(geometry: RouteGeometry, at: float, v_ego: float, decelerat
   curvature = np.maximum(geometry.bends(at, horizon), 1e-6)
   targets = np.clip(np.sqrt(lateral_budget / curvature) * 3.6, lower_limit_kph * ratio, 300.)
   return min(300., route_turn_speed_preview(targets, ROUTE_STEP_M, v_ego, deceleration) / ratio)
+
+
+class NaviBends:
+  """Bends of the freeway ahead from the car's own navigation, by driven distance (carState.naviBend*)."""
+  def __init__(self):
+    self.count = 0
+    self.distance = 0.
+    self.bends: list[tuple[float, float, float]] = []  # start, end, radius
+
+  def update(self, CS) -> None:
+    self.distance = CS.naviDistance
+    if CS.naviBendCount == 0:
+      self.bends = []
+    elif CS.naviBendCount != self.count:
+      # After a change of road the messages start again near the car: the newest one replaces all from its place on.
+      start = CS.naviBendStart
+      self.bends = [bend for bend in self.bends if self.distance < bend[1] and bend[0] < start - 1.]
+      self.bends.append((start, start + CS.naviBendLength, CS.naviBendRadius))
+    self.count = CS.naviBendCount
+
+  def speed(self, v_ego: float, deceleration: float, lateral_budget: float, *,
+            lower_limit_kph: float = 30.0, speed_ratio: float = 1.0) -> float:
+    """Displayed-speed ceiling for these bends, to the camera limit's side acceleration."""
+    ratio = speed_ratio if 0.5 < speed_ratio <= 1.2 else 1.0
+    targets = np.full(int(route_horizon(v_ego, deceleration) // ROUTE_STEP_M) + 1, 300.)
+    for start, end, radius in self.bends:
+      first, last = (int((place - self.distance) // ROUTE_STEP_M) for place in (start, end))
+      if end > self.distance and first < len(targets):
+        here = slice(max(0, first), last + 1)
+        targets[here] = np.minimum(targets[here], math.sqrt(lateral_budget * radius * NAVI_BEND_RADIUS_FACTOR) * 3.6)
+    targets = np.clip(targets, lower_limit_kph * ratio, 300.)
+    return min(300., route_turn_speed_preview(targets, ROUTE_STEP_M, v_ego, deceleration) / ratio)
 
 
 class RouteBendLimit:

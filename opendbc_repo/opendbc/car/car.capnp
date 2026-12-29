@@ -281,6 +281,12 @@ struct CarState {
   clusterSpeedLimit @100 :Float32 = -1; # limit sign the car's own cluster shows, kph; 0 = no sign up, -1 = not received
   speedCameraDistance @101 :Float32; # meters to the camera the stock navigation warns about now; 0 = no warning or place unknown
   vehicleNaviFreeway @102 :Bool; # the car's own navigation puts us on the main line of a freeway, not on a ramp; false when unknown
+  # Bends of the freeway ahead from the car's own navigation (K5), one new bend at a time. Places are on the naviDistance scale.
+  naviDistance @103 :Float32; # distance driven, meters
+  naviBendCount @104 :UInt16; # counts up with every new bend; 0 = none known, forget the ones received before
+  naviBendStart @105 :Float32; # meters
+  naviBendLength @106 :Float32; # meters
+  naviBendRadius @107 :Float32; # meters
 
   # Optional original vehicle receive signal. Separate from torque/override.
   struct SteeringTouch {

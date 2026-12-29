@@ -422,3 +422,8 @@ def test_curve_selection_ignores_retired_model_speed(monkeypatch, mode, expected
   result = sent['carrotMan'].carrotMan
   assert (result.desiredSource, result.desiredSpeed) == {
     0: ('road', 200), 1: ('vturn', 110), 2: ('route', 60), 3: ('route', 70)}[mode]
+  # A bend from the car's own navigation needs no route: it counts whenever slowing for curves is on.
+  serv.navi_bend_speed = 50.
+  serv.update_navi('', sm, pm, 110., [], [], 70., 'gpsLocationExternal')
+  result = sent['carrotMan'].carrotMan
+  assert (result.desiredSource, result.desiredSpeed) == (('route', 50) if mode else ('road', 200))

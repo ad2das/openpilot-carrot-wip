@@ -34,7 +34,7 @@ from openpilot.common.constants import CV
 
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
 from openpilot.selfdrive.carrot.route_speed import (
-  ROUTE_LEFT_M, RouteBendLimit, RouteGeometry, route_bend_speed, route_horizon, route_turn_speed_preview,
+  ROUTE_LEFT_M, NaviBends, RouteBendLimit, RouteGeometry, route_bend_speed, route_horizon, route_turn_speed_preview,
 )
 from openpilot.selfdrive.carrot.curve_speed import VisionCurveSpeed, curve_speed, lateral_budget
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
@@ -285,6 +285,8 @@ class CarrotMan:
     self.vision_curve_speed = VisionCurveSpeed()
     self.route_bend = None
     self.route_bend_limit = RouteBendLimit()
+    self.navi_bends = NaviBends()
+    self.navi_bend_limit = RouteBendLimit()
     self.carrot_curve_speed_params()
 
     self.is_running = True
@@ -378,6 +380,7 @@ class CarrotMan:
           self.carrot_serv.route_bend_speed = self.route_bend_limit.update(
             self.route_bend, time.monotonic(), self.sm['carState'].vEgoCluster * 3.6, self.carrot_serv.autoNaviSpeedDecelRate,
             gas=self.sm['carState'].gasPressed)
+          self.carrot_serv.navi_bend_speed = self.carrot_navi_bend_speed(self.sm, time.monotonic())
 
           #print("coords=", coords)
           #print("curvatures=", curvatures)
@@ -515,6 +518,17 @@ class CarrotMan:
     self._is_onroad_cache_val = val
     self._is_onroad_cache_t = now
     return val
+
+  def carrot_navi_bend_speed(self, sm, now):
+    """Speed for the freeway bends that the car's own navigation (K5) sends, with or without a phone."""
+    CS, limit = sm['carState'], 300.
+    deceleration = self.carrot_serv.autoNaviSpeedDecelRate
+    self.navi_bends.update(CS)
+    if self.autoCurveSpeedFactor > 0 and sm.alive['carState']:
+      limit = self.navi_bends.speed(
+        CS.vEgo, deceleration, lateral_budget(self.autoCurveSpeedFactor),
+        lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit, speed_ratio=CS.vCluRatio)
+    return self.navi_bend_limit.update(limit, now, CS.vEgoCluster * 3.6, deceleration, gas=CS.gasPressed)
 
   def carrot_navi_route(self):
     self.route_bend = None

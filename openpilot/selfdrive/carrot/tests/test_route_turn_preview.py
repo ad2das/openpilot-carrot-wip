@@ -153,3 +153,28 @@ def test_production_uses_physical_targets_once_and_reuses_geometry_cache(monkeyp
   man.navi_points_active = False
   assert man.carrot_navi_route() == ([], [], 300)
   assert man.route_bend is None
+
+
+def test_navigation_bend_speed_follows_the_curve_settings():
+  from openpilot.selfdrive.carrot.carrot_man import CarrotMan
+  from openpilot.selfdrive.carrot.route_speed import NaviBends, RouteBendLimit
+
+  man = CarrotMan.__new__(CarrotMan)
+  man.navi_bends, man.navi_bend_limit = NaviBends(), RouteBendLimit()
+  man.carrot_serv = NS(autoNaviSpeedDecelRate=1.0, autoCurveSpeedLowerLimit=30.)
+  man.autoCurveSpeedFactor = 1.
+  car = NS(vEgo=20., vEgoCluster=20., vCluRatio=1., gasPressed=False,
+           naviDistance=1000., naviBendCount=1, naviBendStart=1000., naviBendLength=100., naviBendRadius=100.)
+  sm = type('SubMaster', (dict,), {'alive': {'carState': True}})(carState=car)
+  target = math.sqrt(1.9 * 100. * .87) * 3.6
+  speeds = [man.carrot_navi_bend_speed(sm, 10. + .05 * i) for i in range(160)]
+  assert speeds[0] > 71.    # no step
+  assert speeds[-1] == pytest.approx(target)
+  sm.alive['carState'] = False
+  assert man.carrot_navi_bend_speed(sm, 19.) == 300.
+  sm.alive['carState'] = True
+  assert man.carrot_navi_bend_speed(sm, 19.1) < 72.
+  man.autoCurveSpeedFactor = 0.    # switched off together with the camera curve limit
+  assert man.carrot_navi_bend_speed(sm, 19.2) == 300.
+  man.autoCurveSpeedFactor, car.naviBendCount = 1., 0
+  assert man.carrot_navi_bend_speed(sm, 19.3) == 300.

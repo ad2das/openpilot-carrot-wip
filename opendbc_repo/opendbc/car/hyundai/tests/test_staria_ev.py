@@ -103,6 +103,22 @@ def test_freeway_from_the_cars_own_navigation_reaches_car_state(staria_params, l
   assert state.update_canfd(parsers).vehicleNaviFreeway is expected
 
 
+def test_bends_from_the_cars_own_navigation_reach_car_state(staria_params):
+  make, _, _ = staria_params
+  state = carstate.CarState(make(CAR.KIA_K5_DL3_24))
+  parsers = state.get_can_parsers(state.CP)
+  parser = parsers[Bus.pt]
+  parser._add_message(state.gear_msg_canfd, ignore_counter=True)
+  gear = next(value for value, name in state.shifter_values.items() if name == "D")
+  drive = CANPacker("hyundai_canfd_generated").make_can_msg(state.gear_msg_canfd, 0, {"GEAR": gear})
+  parser.update([1_000_000_000, [drive, (0x4B4, bytes.fromhex("0c000d8010885095"), 0), (0x4BA, bytes.fromhex("a306794b76032064"), 0)]])
+  result = state.update_canfd(parsers)
+  assert str(result.gearShifter) == "drive"
+  assert result.naviBendCount == 1
+  assert result.naviBendStart == pytest.approx(1687 * .992)
+  assert result.naviBendRadius == pytest.approx(250.9, abs=.1)
+
+
 def test_original_staria_and_torque_fallback_unchanged(staria_params):
   make, fingerprint, _ = staria_params
   original = make(CAR.HYUNDAI_STARIA_4TH_GEN)

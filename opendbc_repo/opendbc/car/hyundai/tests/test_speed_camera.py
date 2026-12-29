@@ -4,11 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.can import CANParser
-from opendbc.car import Bus
+from opendbc.car import Bus, structs
 from opendbc.car.hyundai.carstate import (
   CANFD_HDA_INFO_MSG, CANFD_NAVI_PROFILE_MSG, CANFD_NAVI_STATUS_MSG, CarState,
   VEHICLE_NAVI_POSITION_TIMEOUT_NS, VEHICLE_NAVI_ROUTE_TIMEOUT_NS, VEHICLE_NAVI_SCHOOL_ZONE_MAX_DISTANCE,
-  VEHICLE_SPEED_CAMERA_PARAM_UPDATE_FRAMES, is_canfd_navi_camera_active,
+  VEHICLE_SPEED_CAMERA_PARAM_UPDATE_FRAMES, GearShifter, is_canfd_navi_camera_active,
 )
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
@@ -1282,3 +1282,80 @@ def test_freeway_needs_a_received_message():
   state.CP = SimpleNamespace(carFingerprint=CAR.KIA_K5_DL3_24)
   state.hda_info_4a3 = {"LinkClass": 1}
   assert state._vehicle_navi_on_freeway(SimpleNamespace(ts_nanos={}, _last_update_nanos=0)) is False
+
+
+# Frames of a K5 freeway drive: the car's place on the map, and bends 1.7-2 km ahead of it.
+K5_ON_DETAILED_MAP = bytes.fromhex("0c000d8010885095")
+K5_BEND_250M = bytes.fromhex("a306794b76032064")
+K5_BEND_328M = bytes.fromhex("af07f907b004206c")
+
+
+def _k5_bends():
+  state = _car_state()
+  state.CP = SimpleNamespace(carFingerprint=CAR.KIA_K5_DL3_24)
+  state.naviBendTimestamp, state.naviBendRaw, state.naviBendCount = 0, None, 0
+  state.naviBend, state.naviBendOtherFormat = None, False
+  parser = CANParser("hyundai_canfd_generated", [("NEW_MSG_4B4", math.nan), ("NEW_MSG_4BA", math.nan)], 0)
+
+  def step(t, *frames, gear=GearShifter.drive):
+    parser.update([int(t * 1e9), [(address, data, 0) for address, data in frames]])
+    ret = structs.CarState()
+    ret.gearShifter = gear
+    state._update_navi_bends(parser, ret)
+    return ret
+  return state, step
+
+
+def test_k5_navigation_bends_from_logged_frames():
+  state, step = _k5_bends()
+  assert step(1., (0x4BA, K5_BEND_250M)).naviBendCount == 0    # no place on the map yet
+  state.totalDistance = 5000.
+  assert step(2., (0x4B4, K5_ON_DETAILED_MAP)).naviBendCount == 0    # and none received since
+  ret = step(2.1, (0x4BA, K5_BEND_250M))
+  assert (ret.naviDistance, ret.naviBendCount, ret.naviBendLength) == (5000., 1, 300.)
+  assert ret.naviBendStart == pytest.approx(5000. + (1699 - 12) * .992)
+  assert ret.naviBendRadius == pytest.approx(68 * 3.69)
+  # Each bend comes three times; the place of a repeat must not move with the car.
+  state.totalDistance = 5002.
+  again = step(2.13, (0x4BA, K5_BEND_250M))
+  assert (again.naviDistance, again.naviBendCount, again.naviBendStart) == (5002., 1, ret.naviBendStart)
+  right = step(2.6, (0x4BA, K5_BEND_328M))
+  assert (right.naviBendCount, right.naviBendLength) == (2, 30.)
+  assert right.naviBendRadius == pytest.approx(89 * 3.69)
+  assert step(2.7).naviBendCount == 2
+  # The next bend can look the same except for its rolling counter.
+  following = bytes([*K5_BEND_328M[:7], K5_BEND_328M[7] ^ 0x04])
+  assert step(2.8, (0x4BA, following)).naviBendCount == 3
+
+
+def test_k5_navigation_bends_need_a_detailed_map_and_drive():
+  _, step = _k5_bends()
+  assert step(1., (0x4B4, K5_ON_DETAILED_MAP), (0x4BA, K5_BEND_250M)).naviBendCount == 1
+  assert step(2.0).naviBendCount == 1
+  assert step(2.1).naviBendCount == 0    # the car's place is more than a second old
+  assert step(2.12, (0x4B4, K5_ON_DETAILED_MAP)).naviBendCount == 0    # an old bend does not come back with it
+  assert step(2.13, (0x4BA, K5_BEND_250M)).naviBendCount == 2
+  assert step(2.14, gear=GearShifter.reverse).naviBendCount == 0
+  assert step(2.15).naviBendCount == 0
+  ordinary_road = bytes([*K5_ON_DETAILED_MAP[:6], K5_ON_DETAILED_MAP[6] & ~0x40, K5_ON_DETAILED_MAP[7]])
+  assert step(2.2, (0x4B4, ordinary_road)).naviBendCount == 0
+  assert step(2.3, (0x4BA, K5_BEND_328M)).naviBendCount == 0
+  assert step(2.4, (0x4B4, K5_ON_DETAILED_MAP)).naviBendCount == 0
+  assert step(2.5, (0x4BA, K5_BEND_328M)).naviBendCount == 3
+
+
+def test_navigation_bends_stay_off_where_the_value_is_not_a_radius():
+  def with_value(value):
+    raw = int.from_bytes(K5_BEND_250M, "little") & ~(1023 << 33) | value << 33
+    return raw.to_bytes(8, "little")
+
+  straight = with_value(511)
+  _, step = _k5_bends()
+  for no_radius in (0, 512, 1022, 1023):
+    assert step(.9, (0x4B4, K5_ON_DETAILED_MAP), (0x4BA, with_value(no_radius))).naviBendCount == 0
+  assert step(1., (0x4B4, K5_ON_DETAILED_MAP), (0x4BA, K5_BEND_250M)).naviBendCount == 1
+  assert step(1.1, (0x4BA, straight)).naviBendCount == 0    # 511 is a straight road in a curvature format
+  assert step(1.2, (0x4B4, K5_ON_DETAILED_MAP), (0x4BA, K5_BEND_328M)).naviBendCount == 0
+  state, step = _k5_bends()
+  state.CP.carFingerprint = CAR.HYUNDAI_IONIQ_5
+  assert step(1., (0x4B4, K5_ON_DETAILED_MAP), (0x4BA, K5_BEND_250M)).naviBendCount == 0

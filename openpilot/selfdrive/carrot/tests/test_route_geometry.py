@@ -1,10 +1,11 @@
 import math
+from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
 
 from openpilot.selfdrive.carrot.route_speed import (
-  RouteBendLimit, RouteGeometry, backward_route_speed, route_bend_speed, route_curvatures, route_horizon, route_turn_speed_preview,
+  NaviBends, RouteBendLimit, RouteGeometry, backward_route_speed, route_bend_speed, route_curvatures, route_horizon, route_turn_speed_preview,
 )
 
 
@@ -303,3 +304,50 @@ def test_ramp_does_not_delay_an_ordinary_approach():
     at += v * .05
     now += .05
   assert v * 3.6 == pytest.approx(math.sqrt(500.) * 3.6, rel=.06)
+
+
+def navi_bend(count, distance=0., start=0., length=0., radius=0.):
+  return NS(naviBendCount=count, naviDistance=distance, naviBendStart=start, naviBendLength=length, naviBendRadius=radius)
+
+
+def test_navigation_bend_slows_in_time_holds_through_the_bend_and_releases():
+  bends, v = NaviBends(), 110. / 3.6
+  bends.update(navi_bend(0))
+  assert bends.speed(v, 1.0, 2.0) == 300.
+  bend = {'start': 1000., 'length': 200., 'radius': 250.}
+  curve = math.sqrt(2.0 * 250. * .87) * 3.6
+  ceiling = []
+  for distance in range(0, 1400, 10):
+    bends.update(navi_bend(1, float(distance), **bend))
+    ceiling.append(bends.speed(v, 1.0, 2.0))
+  assert ceiling[20] > 130.    # 800 m before it
+  assert np.all(np.diff(ceiling[:100]) <= 1e-9)
+  assert ceiling[99:120] == pytest.approx([curve] * 21)
+  assert ceiling[121:] == [300.] * 19
+  assert bends.bends == [(1000., 1200., 250.)]
+
+
+def test_navigation_bend_uses_the_same_settings_as_the_camera_limit():
+  bends = NaviBends()
+  bends.update(navi_bend(1, 1000., 990., 100., 250.))
+  assert bends.speed(20., 1.0, 1.0) == pytest.approx(math.sqrt(250. * .87) * 3.6)
+  assert bends.speed(20., 1.0, 1.0, lower_limit_kph=60.) == pytest.approx(60.)
+  assert bends.speed(20., 1.0, 1.0, lower_limit_kph=60., speed_ratio=.95) == pytest.approx(60.)
+  assert bends.speed(20., 1.0, 1.0, speed_ratio=.95) == pytest.approx(math.sqrt(250. * .87) * 3.6 / .95)
+
+
+def test_navigation_messages_start_again_near_the_car():
+  bends = NaviBends()
+  for count, start in enumerate((300., 600., 900.), 1):
+    bends.update(navi_bend(count, 0., start, 50., 200.))
+    bends.update(navi_bend(count, 0., start, 50., 200.))    # published at 100 Hz until the next one
+  assert [bend[0] for bend in bends.bends] == [300., 600., 900.]
+  bends.update(navi_bend(4, 0., 500., 50., 900.))    # another road from 500 m on
+  assert [bend[0] for bend in bends.bends] == [300., 500.]
+  bends.update(navi_bend(5, 400., 700., 50., 900.))    # the first one is passed
+  assert [bend[0] for bend in bends.bends] == [500., 700.]
+  # Off the detailed map everything is forgotten, and the count may start again.
+  bends.update(navi_bend(0, 410.))
+  assert bends.bends == [] and bends.speed(30., 1.0, 2.0) == 300.
+  bends.update(navi_bend(5, 20., 800., 50., 900.))
+  assert [bend[0] for bend in bends.bends] == [800.]

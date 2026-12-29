@@ -39,6 +39,11 @@ VEHICLE_NAVI_CONTROLLED_ACCESS_ROAD_CLASSES = (1, 2)  # Freeway, arterial/city f
 VEHICLE_NAVI_SCHOOL_ZONE_MAX_DISTANCE = 1000.0
 VEHICLE_NAVI_POSITION_TIMEOUT_NS = 1_000_000_000
 VEHICLE_NAVI_ROUTE_TIMEOUT_NS = 2_000_000_000
+# K5 bend messages (0x4BA): |value - 511| * 3.69 m is the radius (1 % against its freeway drives); places lag 0.8 % of the distance.
+NAVI_BEND_PROFILE_TYPE = 1
+NAVI_BEND_CENTER = 511
+NAVI_BEND_RADIUS_M = 3.69
+NAVI_BEND_PLACE_FACTOR = 0.992
 CANFD_HDA_INFO_MSG = "CANFD_HDA_INFO_364"
 CANFD_NAVI_PROFILE_MSG = "CANFD_NAVI_PROFILE_093"
 CANFD_NAVI_STATUS_MSG = "CANFD_NAVI_STATUS_380"
@@ -253,6 +258,11 @@ class CarState(CarStateBase):
     self.vehicleNaviSegmentTimestamp = 0
     self.vehicleNaviProfileTimestamp = 0
     self.vehicleNaviAvailable = False
+    self.naviBendTimestamp = 0
+    self.naviBendRaw = None
+    self.naviBendCount = 0
+    self.naviBend = None  # start, length, radius
+    self.naviBendOtherFormat = False
     self.vehicleNaviRouteResetTimestamp = 0
     self.vehicleNaviRouteState = 0
     self.vehicleNaviRoutePathIndex = None
@@ -869,6 +879,41 @@ class CarState(CarStateBase):
     return (timestamp > 0 and 0 <= cp._last_update_nanos - timestamp <= VEHICLE_NAVI_LINK_CLASS_TIMEOUT_NS and
             int(self.hda_info_4a3["LinkClass"]) == VEHICLE_NAVI_FREEWAY_LINK_CLASS)
 
+  def _update_navi_bends(self, cp, ret):
+    """Bends of the freeway ahead, which the K5's own navigation sends up to 2 km early, also without a destination.
+
+    Only this car was checked, and only where its map is detailed (freeways and car-only roads): elsewhere the
+    radius is off by a third or more. Other cars may send a curvature here, where 511 is a straight road.
+    """
+    if self.CP.carFingerprint != CAR.KIA_K5_DL3_24:
+      return
+    ret.naviDistance = self.totalDistance
+    timestamp = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4BA")
+    new = timestamp > self.naviBendTimestamp
+    self.naviBendTimestamp = timestamp
+    bend = cp.vl["NEW_MSG_4BA"]
+    is_bend = new and int(bend["PROSHORT_PROFILE_TYPE"]) == NAVI_BEND_PROFILE_TYPE
+    value = int(bend["PROSHORT_VALUE_0"])
+    self.naviBendOtherFormat |= is_bend and value == NAVI_BEND_CENTER
+
+    position_timestamp = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4B4")
+    position = cp.vl["NEW_MSG_4B4"]
+    if (position_timestamp <= 0 or not 0 <= cp._last_update_nanos - position_timestamp <= VEHICLE_NAVI_POSITION_TIMEOUT_NS or
+        not position["POS_DETAILED_MAP"] or ret.gearShifter != GearShifter.drive or self.naviBendOtherFormat):
+      self.naviBend = self.naviBendRaw = None
+      return
+
+    # Every bend is sent three times. A radius of 4 m came once by mistake; the highest values mean no data.
+    raw = (bend["PROSHORT_OFFSET"], bend["PROSHORT_CYCLIC_COUNTER"], bend["PROSHORT_DISTANCE"], value)
+    if is_bend and raw != self.naviBendRaw and 1 < abs(value - NAVI_BEND_CENTER) < NAVI_BEND_CENTER and bend["PROSHORT_DISTANCE"] < 2046:
+      self.naviBendRaw = raw
+      ahead = (bend["PROSHORT_OFFSET"] - position["POS_OFFSET"]) * NAVI_BEND_PLACE_FACTOR
+      self.naviBend = (self.totalDistance + ahead, bend["PROSHORT_DISTANCE"], abs(value - NAVI_BEND_CENTER) * NAVI_BEND_RADIUS_M)
+      self.naviBendCount = self.naviBendCount % 0xffff + 1
+    if self.naviBend is not None:
+      ret.naviBendCount = self.naviBendCount
+      ret.naviBendStart, ret.naviBendLength, ret.naviBendRadius = self.naviBend
+
   @staticmethod
   def _decode_vehicle_navi_profile(values):
     return {
@@ -1462,6 +1507,7 @@ class CarState(CarStateBase):
     ret.speedCameraDistance = self._speed_camera_distance(cp, camera_warning_speed)
     ret.clusterSpeedLimit = self._cluster_speed_limit(cp_cam)
     ret.vehicleNaviFreeway = self._vehicle_navi_on_freeway(cp)
+    self._update_navi_bends(cp, ret)
     self.update_speed_limit(ret, speed_limit_cam, distance_time_changed)
 
     paddle_button = self.paddle_button_prev
@@ -1483,7 +1529,7 @@ class CarState(CarStateBase):
     # from startup so dynamic fingerprint timing cannot miss sparse profiles.
     wrapped_navi = CP.carFingerprint == CAR.KIA_PV5
     msgs = ([(CANFD_HDA_INFO_MSG, math.nan), (CANFD_NAVI_PROFILE_MSG, math.nan)] if wrapped_navi else
-            [("NEW_MSG_4B4", math.nan), ("NEW_MSG_4B9", math.nan), ("NEW_MSG_4BE", math.nan)])
+            [("NEW_MSG_4B4", math.nan), ("NEW_MSG_4B9", math.nan), ("NEW_MSG_4BA", math.nan), ("NEW_MSG_4BE", math.nan)])
     alt_msgs = [(CANFD_NAVI_STATUS_MSG, math.nan)] if wrapped_navi else []
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # TODO: this can be removed once we add dynamic support to vl_all
