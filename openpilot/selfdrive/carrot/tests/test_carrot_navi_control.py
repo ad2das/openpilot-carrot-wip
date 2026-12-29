@@ -1,3 +1,5 @@
+import openpilot.cereal.messaging as messaging
+from openpilot.selfdrive.carrot.carrot_navi_cereal import build_carrot_navi_payload
 from openpilot.selfdrive.carrot.carrot_navi_control import parse_carrot_navi_control
 
 
@@ -122,6 +124,26 @@ def test_control_rejects_encoded_or_invalid_road_limit():
 def test_disconnected_or_wrong_schema_is_rejected():
   assert parse_carrot_navi_control(_message(connected=False)) is None
   assert parse_carrot_navi_control(_message(schemaVersion=2)) is None
+
+
+def test_road_ahead_reaches_the_control_through_the_message():
+  points = [{"lat": 37.5, "lon": 127.1}, {"lat": None, "lon": 127.1}, {"lat": 37.6, "lon": 127.2}]
+  record = {"present": True, "sequence": 3, "source_timestamp_ms": 1, "received_mono_ns": 2}
+
+  def control(value):
+    snapshot = {"generation": 1, "session_id": "s", "connected": True, "items": {"vehicle": record | {"value": value}}}
+    message = messaging.new_message("carrotNavi", valid=True)
+    message.carrotNavi = build_carrot_navi_payload(snapshot)
+    return parse_carrot_navi_control(message.carrotNavi.as_reader())
+
+  with_road = control({"lat": 37.5, "lon": 127.1, "road_ahead": points})
+  assert with_road.vehicle.road_ahead == ((37.5, 127.1), (37.6, 127.2))
+  assert not with_road.route.present  # never a route: no turns, no navigation model, no route display
+  assert control({"lat": 37.5, "lon": 127.1}).vehicle.road_ahead == ()
+  assert control({"lat": 37.5, "lon": 127.1, "road_ahead": points * 100}).vehicle.road_ahead[1] == (37.6, 127.2)
+  assert parse_carrot_navi_control(_message(vehicle={
+    "meta": {"present": False}, "roadAhead": [{"latitude": 37.5, "longitude": 127.1}] * 2,
+  })).vehicle.road_ahead == ()
 
 
 def test_parses_vehicle_route_traffic_and_secondary_sdi():

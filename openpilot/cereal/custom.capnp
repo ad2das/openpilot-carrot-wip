@@ -92,6 +92,8 @@ struct CarrotNaviState @0xaedffd8f31e7b55d {
 		speedKph @4 :Float32;
 		roadName @5 :Text;
 		virtualGps @6 :Bool;
+		# Without a destination: the road that the app expects the car to follow.
+		roadAhead @7 :List(Coordinate);
 	}
 
 	struct Guidance {

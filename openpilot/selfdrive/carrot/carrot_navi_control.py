@@ -30,6 +30,7 @@ class NaviVehicleControl:
   heading_deg: float = 0.0
   speed_kph: float = 0.0
   road_name: str = ""
+  road_ahead: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,15 @@ def _guidance(item: Any, enabled: bool) -> NaviGuidanceControl:
   )
 
 
+def _coordinates(item: Any, name: str) -> tuple[tuple[float, float], ...]:
+  try:
+    values = tuple(_get(item, name, ()) or ())[:MAX_ROUTE_POINTS]
+  except Exception:
+    values = ()
+  points = ((_float(point, "latitude", math.nan), _float(point, "longitude", math.nan)) for point in values)
+  return tuple(point for point in points if -90.0 <= point[0] <= 90.0 and -180.0 <= point[1] <= 180.0)
+
+
 def _vehicle(data: Any) -> NaviVehicleControl:
   item = _get(data, "vehicle")
   present, sequence = _meta(item)
@@ -166,29 +176,19 @@ def _vehicle(data: Any) -> NaviVehicleControl:
     heading_deg=_float(item, "headingDeg") % 360.0 if present else 0.0,
     speed_kph=max(0.0, _float(item, "speedKph")) if present else 0.0,
     road_name=_text(item, "roadName") if present else "",
+    road_ahead=_coordinates(item, "roadAhead") if present else (),
   )
 
 
 def _route(data: Any) -> NaviRouteControl:
   item = _get(data, "route")
   present, sequence = _meta(item)
-  points: list[tuple[float, float]] = []
-  if present:
-    try:
-      values = tuple(_get(item, "polyline", ()) or ())[:MAX_ROUTE_POINTS]
-    except Exception:
-      values = ()
-    for point in values:
-      latitude = _float(point, "latitude", math.nan)
-      longitude = _float(point, "longitude", math.nan)
-      if -90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0:
-        points.append((latitude, longitude))
   return NaviRouteControl(
     present=present,
     sequence=sequence,
     remaining_distance_m=max(0, _int(item, "remainingDistanceM")) if present else 0,
     remaining_time_sec=max(0, _int(item, "remainingTimeSec")) if present else 0,
-    polyline=tuple(points),
+    polyline=_coordinates(item, "polyline") if present else (),
   )
 
 

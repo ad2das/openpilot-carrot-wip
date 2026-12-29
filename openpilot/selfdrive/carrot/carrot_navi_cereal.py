@@ -141,6 +141,17 @@ def _signal_light(value: Any) -> tuple[bool, bool, int]:
   return True, bool(light.get("on", False)), _integer(light.get("remain_sec"), minimum=0, maximum=999)
 
 
+def _coordinates(values: Any) -> list[dict[str, float]]:
+  return [
+    {
+      "latitude": _finite(point.get("lat"), minimum=-90.0, maximum=90.0),
+      "longitude": _finite(point.get("lon"), minimum=-180.0, maximum=180.0),
+    }
+    for point in map(_dict, _list(values)[:MAX_ROUTE_POINTS])
+    if point.get("lat") is not None and point.get("lon") is not None
+  ]
+
+
 def build_carrot_navi_payload(snapshot: dict[str, Any], publish_mono_ns: int | None = None) -> dict[str, Any]:
   vehicle_record = _record(snapshot, "vehicle")
   vehicle = _dict(vehicle_record.get("value")) if vehicle_record.get("present") else {}
@@ -173,15 +184,6 @@ def build_carrot_navi_payload(snapshot: dict[str, Any], publish_mono_ns: int | N
 
   route_record = _record(snapshot, "route")
   route = _dict(route_record.get("value")) if route_record.get("present") else {}
-  polyline = []
-  for point_value in _list(route.get("polyline"))[:MAX_ROUTE_POINTS]:
-    point = _dict(point_value)
-    if point.get("lat") is None or point.get("lon") is None:
-      continue
-    polyline.append({
-      "latitude": _finite(point.get("lat"), minimum=-90.0, maximum=90.0),
-      "longitude": _finite(point.get("lon"), minimum=-180.0, maximum=180.0),
-    })
 
   status_record = _record(snapshot, "navigation_status")
   status = _dict(status_record.get("value")) if status_record.get("present") else {}
@@ -200,6 +202,7 @@ def build_carrot_navi_payload(snapshot: dict[str, Any], publish_mono_ns: int | N
       "speedKph": _finite(vehicle.get("speed_kph"), minimum=0.0, maximum=300.0),
       "roadName": _text(vehicle.get("road_name"), 96),
       "virtualGps": bool(vehicle.get("virtual_gps", False)),
+      "roadAhead": _coordinates(vehicle.get("road_ahead")),
     },
     "guidanceCurrent": _guidance(snapshot, "guidance_current"),
     "guidanceNext": _guidance(snapshot, "guidance_next"),
@@ -277,7 +280,7 @@ def build_carrot_navi_payload(snapshot: dict[str, Any], publish_mono_ns: int | N
       "movedDistanceM": _integer(route.get("moved_distance_m"), minimum=0, maximum=2_000_000),
       "movedTimeSec": _integer(route.get("moved_time_sec"), minimum=0, maximum=604_800),
       "totalDistanceM": _integer(route.get("total_distance_m"), minimum=0, maximum=2_000_000),
-      "polyline": polyline,
+      "polyline": _coordinates(route.get("polyline")),
     },
     "navigationStatus": {
       "meta": _meta(status_record),

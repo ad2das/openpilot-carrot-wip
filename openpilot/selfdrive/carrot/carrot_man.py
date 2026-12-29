@@ -284,6 +284,7 @@ class CarrotMan:
 
     self.vision_curve_speed = VisionCurveSpeed()
     self.route_bend = None
+    self.road_ahead = ()
     self.route_bend_limit = RouteBendLimit()
     self.navi_bends = NaviBends()
     self.navi_bend_limit = RouteBendLimit()
@@ -373,6 +374,7 @@ class CarrotMan:
           ):
             carrot_navi = parse_carrot_navi_control(self.sm['carrotNavi']) if carrot_navi_service_active else None
             self._update_carrot_navi_route(carrot_navi, force=navd_route_updated)
+            self.road_ahead = carrot_navi.vehicle.road_ahead if carrot_navi is not None else ()
           remote_addr = self.remote_addr
           remote_ip = remote_addr[0] if remote_addr is not None else ""
           vturn_speed = self.carrot_curve_speed(self.sm)
@@ -530,6 +532,26 @@ class CarrotMan:
         lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit, speed_ratio=CS.vCluRatio)
     return self.navi_bend_limit.update(limit, now, CS.vEgoCluster * 3.6, deceleration, gas=CS.gasPressed)
 
+  def _bend_speed(self, geometry, at, next_turn_m=None):
+    CS = self.sm['carState']
+    return route_bend_speed(
+      geometry, at, CS.vEgo, self.carrot_serv.autoNaviSpeedDecelRate, lateral_budget(self.autoCurveSpeedFactor),
+      lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit, next_turn_m=next_turn_m, speed_ratio=CS.vCluRatio)
+
+  def road_ahead_bend(self):
+    """Speed for the bends of the road that the app expects the car to follow without a destination."""
+    if len(self.road_ahead) < 2:
+      return None
+    road = [(longitude, latitude) for latitude, longitude in self.road_ahead]
+    position = (self.carrot_serv.vpPosPointLon, self.carrot_serv.vpPosPointLat)
+    _, index, point = get_path_after_distance(0, road, position, 0.)
+    geometry = RouteGeometry(road)
+    if self.autoCurveSpeedFactor <= 0 or geometry.separation(point, position) > ROUTE_LEFT_M:
+      return 300.
+    at = geometry.position(index, point)
+    # Like the next turn of a route, the end of this road (a ramp) leaves the bend at it unknown.
+    return self._bend_speed(geometry, at, geometry.distance[-1] - at)
+
   def carrot_navi_route(self):
     self.route_bend = None
 
@@ -547,6 +569,8 @@ class CarrotMan:
           self.navi_points_start_index = 0
           self.navi_points_active = False
         self.active_carrot_last = self.carrot_serv.active_carrot
+        if is_onroad:
+          self.route_bend = self.road_ahead_bend()
         return [],[],300
       navi_points = self.navi_points
       start_index = self.navi_points_start_index
@@ -571,11 +595,7 @@ class CarrotMan:
     if self.autoCurveSpeedFactor <= 0 or geometry.separation(start_point, current_position) > ROUTE_LEFT_M:
       self.route_bend = 300.
     elif not self.carrot_serv.carrot_navi_off_route:
-      self.route_bend = route_bend_speed(
-        geometry, at, v_ego, deceleration, lateral_budget(self.autoCurveSpeedFactor),
-        lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit,
-        next_turn_m=to_turn if to_turn > 0 or self.carrot_serv.xTurnInfo > 0 else None,
-        speed_ratio=self.sm['carState'].vCluRatio)
+      self.route_bend = self._bend_speed(geometry, at, to_turn if to_turn > 0 or self.carrot_serv.xTurnInfo > 0 else None)
     points, distances, speeds = geometry.speeds(at, route_horizon(v_ego, deceleration), self.carrot_serv.nRoadLimitSpeed)
     # Plan against the same physical targets that update_navi will select.
     # Apply the user's factor/floor before braking, not to the braking slope.

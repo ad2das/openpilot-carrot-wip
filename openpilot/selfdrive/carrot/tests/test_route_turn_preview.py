@@ -103,7 +103,7 @@ def test_production_uses_physical_targets_once_and_reuses_geometry_cache(monkeyp
   man = CarrotMan.__new__(CarrotMan)
   man.params = NS(get_bool=lambda _: True)
   man.navi_points_active, man.navd_active = True, False
-  man.navi_points_start_index, man.navi_points = 0, path
+  man.navi_points_start_index, man.navi_points, man.road_ahead = 0, path, ()
   man.carrot_serv = NS(active_carrot=2, vpPosPointLon=path[0][0], vpPosPointLat=path[0][1], bearing=0.,
                        nRoadLimitSpeed=0., autoNaviSpeedDecelRate=1.5,
                        mapTurnSpeedFactor=factor, autoCurveSpeedLowerLimit=floor,
@@ -178,3 +178,50 @@ def test_navigation_bend_speed_follows_the_curve_settings():
   assert man.carrot_navi_bend_speed(sm, 19.2) == 300.
   man.autoCurveSpeedFactor, car.naviBendCount = 1., 0
   assert man.carrot_navi_bend_speed(sm, 19.3) == 300.
+
+
+def test_without_a_destination_the_expected_road_limits_the_bend_speed():
+  from openpilot.selfdrive.carrot.carrot_man import CarrotMan
+  from openpilot.selfdrive.carrot.tests.test_route_geometry import lonlat
+
+  bend = lonlat([(0., 0.), (100., 0.), (300., 0.), (300., 200.)])
+  man = CarrotMan.__new__(CarrotMan)
+  onroad = [True]
+  man.params = NS(get_bool=lambda _: onroad[0])
+  man.navi_points_active, man.navd_active = False, False
+  man.navi_points_start_index, man.navi_points = 0, []
+  man.carrot_serv = NS(active_carrot=2, vpPosPointLon=bend[1][0], vpPosPointLat=bend[1][1], bearing=0.,
+                       nRoadLimitSpeed=0., autoNaviSpeedDecelRate=1.5, mapTurnSpeedFactor=1.,
+                       autoCurveSpeedLowerLimit=30., xDistToTurn=0, xTurnInfo=-1, carrot_navi_off_route=False)
+  man.autoCurveSpeedFactor = 1.
+  man.sm = {'carState': NS(vEgo=20., vCluRatio=1.)}
+
+  def limit(road):
+    man._is_onroad_cache_t = None
+    man.road_ahead = tuple((latitude, longitude) for longitude, latitude in road)
+    # Only the bend limit: there is no route to draw or to turn on.
+    assert man.carrot_navi_route() == ([], [], 300)
+    return man.route_bend
+
+  assert 30. < limit(bend) < 100.
+  assert limit(lonlat([(0., 0.), (100., 0.), (900., 0.)])) == 300.
+  # The road ends at a ramp just behind a slight angle of the map: no sharper than with more road.
+  angle = [(0., 0.), (100., 0.), (400., 0.), (440., 7.)]
+  assert 100. < limit(lonlat([*angle, (900., 87.5)])) <= limit(lonlat(angle))
+  assert limit(()) is None
+  assert limit(bend[:1]) is None
+  # The car took another branch: the app sends the new road within a second.
+  man.carrot_serv.vpPosPointLat += 40. / 111120.
+  assert limit(bend) == 300.
+  man.carrot_serv.vpPosPointLat -= 40. / 111120.
+  man.autoCurveSpeedFactor = 0.
+  assert limit(bend) == 300.
+  man.autoCurveSpeedFactor = 1.
+  onroad[0] = False
+  assert limit(bend) is None
+  # With a destination only the route counts.
+  onroad[0], man._is_onroad_cache_t = True, None
+  man.navi_points, man.navi_points_active = lonlat([(0., 0.), (100., 0.), (900., 0.)]), True
+  man.road_ahead = tuple((latitude, longitude) for longitude, latitude in bend)
+  man.carrot_navi_route()
+  assert man.route_bend == 300.
