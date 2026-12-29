@@ -195,10 +195,11 @@ class FrameOutput:
 
 
 class FramePipeline:
-  def __init__(self, backend, decoder, classifier=None) -> None:
+  def __init__(self, backend, decoder, classifier=None, board_net=None) -> None:
     self.backend = backend
     self.decoder = decoder
     self.classifier = classifier
+    self.board_net = board_net
     self.preprocess = crops.FramePreprocessor()
     self.lamp_crops = crops.LampCropBuffer()
     self.tracker = tracker.TrafficLightTracker()
@@ -552,6 +553,7 @@ class FramePipeline:
       return False
     _softmax_rows_into(self._classifier_probs[:count], logits[:count])
     votes: list[tuple[int, int, float]] = []
+    reds: list[tuple[int, tuple]] = []
     # Never while the state is red: these checks keep a red from starting, they do not lift one.
     look_for_lookalikes = (self.ego is not None and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
                            and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, math.inf))
@@ -617,9 +619,25 @@ class FramePipeline:
           (track.board_times if board else track.twin_times).append(float(now))
           if self.probe is not None:
             (self.probe.boards if board else self.probe.twins).add(track.track_id)
+      if look_for_lookalikes and cls in tracker.RED_FAMILY:
+        reds.append((track.track_id, boxes[track_idx]))
       votes.append((track.track_id, cls, prob))
     self.tracker.record_votes(now, votes)
+    if reds and self.board_net is not None and self.probe is not None:
+      self._score_boards(reds, geom)
     return corrected
+
+  def _score_boards(self, reds, geom: crops.ViewGeometry) -> None:
+    """Write down what the board network says about each red vote. It decides nothing yet."""
+    started = time.perf_counter()
+    try:
+      scores = self.board_net.looks(self.preprocess, [box for _, box in reds], geom)
+    except Exception as exc:
+      print(f"tlvd: message board check off: {exc!r}", flush=True)
+      self.board_net = None
+      return
+    self.probe.board_ms = (time.perf_counter() - started) * 1000.
+    self.probe.board_scores.update((tid, score) for (tid, _), score in zip(reds, scores, strict=True) if score is not None)
 
   def _lookalike(self, track: tracker.Track, cls: int, box, geom: crops.ViewGeometry, now: float) -> int | None:
     """What a red vote really shows: OFF for a speed-limit sign, YELLOW for an amber light, None for red."""

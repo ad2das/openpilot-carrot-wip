@@ -20,6 +20,27 @@ mismatch. If runtime inference fails or returns invalid scores, it reloads
 the original graph once and retries the same frame at full size. Custom
 models retain their configured shapes.
 
+## Message board network
+
+`tl_board.onnx` (sha256 d3a0c8b06d37e21c02304ddc9aec4039224eb2abde3aede628acfd5bc8689534, 387 KB, float32)
+answers one question about a light that was read as red: is it part of a message board? Input `crop`:
+uint8 RGB `[n,3,80,176]`, made by `board_net.crop_into`. Output `score`: `[n]`, a board above
+about 1.5. The score is only recorded (`board_score` in the vote records), nothing acts on it. `board_ms` is its time in that frame.
+Five plain convolutions, trained with the answers of a larger network (MobileNetV3-small), then
+once more with the real signals it had doubts about, with copies of single lamps set in a row and
+with smeared pictures, as in a turn.
+
+- The file is trained on all road photos of the recorder, both cars, 2026-10-16 to 12-29: 1,286 photos
+  of 807 boards and 14,719 of real signals, truck lamps, signs and shop lights. It has no days left to
+  test on, so the numbers below are from the same recipe with days left out, at 1.5 and below 0.08 rad/s.
+- Trained up to 12-11, tested on 12-12 to 12-29: 82 % of the photos of boards found, 2 photos of real
+  reds taken for a board, no real red twice.
+- One day in four left out, four times: 74 to 80 % of the photos of boards. One of the four took a real red
+  with a left arrow for a board twice (day, 52 km/h, white plates beside it on the mast). Before the
+  smeared pictures another one did (night, 33 km/h, gentle bend). That is why the score decides nothing.
+- Boards of a kind that is not in the training are mostly missed (2 of 164 photos of the triangle board found,
+  56 of 249 of the winter boards, with those left out). Add photos and train again; do not lower the limit.
+
 ## DSP detector DLCs (for the SNPE DSP backend)
 
 Checked on the C3X by the one-shot probe snpe3 (2026-10-21, since removed): on the Hexagon DSP both

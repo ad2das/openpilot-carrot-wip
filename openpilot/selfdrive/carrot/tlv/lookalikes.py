@@ -32,7 +32,7 @@ MAX_SURROUND = 110      # amber glows in the dark. By day a yellow housing has t
 MAX_WORD_GREEN = .6     # green against red in the red word; .75 and more in a yellow lamp
 
 
-def _in_view(view, box, geom):
+def in_view(view, box, geom):
   """The box as x, y, w, h in view pixels, None when it is cut off or has no usable size."""
   if not all(math.isfinite(v) for v in box):
     return None
@@ -53,7 +53,7 @@ def _pale(r, g, b, peak):
 
 
 def amber_lamp(view, box, geom) -> bool:
-  spot = _in_view(view, box, geom)
+  spot = in_view(view, box, geom)
   if spot is None:
     return False
   x, y, w, h = spot
@@ -77,7 +77,7 @@ def amber_lamp(view, box, geom) -> bool:
 
 
 def text_board(view, box, geom) -> bool:
-  spot = _in_view(view, box, geom)
+  spot = in_view(view, box, geom)
   if spot is None:
     return False
   x, y, w, h = spot
@@ -155,7 +155,7 @@ def sign_face(view, box, geom) -> bool | None:
   """None when the picture is cut off too close above the box: a sign leaves the view there."""
   if cv2 is None:    # optional, as in refine.py
     return False
-  spot = _in_view(view, box, geom)
+  spot = in_view(view, box, geom)
   if spot is None:
     return None if box[1] - geom.y0 < box[3] - box[1] else False
   x, y, w, h = spot

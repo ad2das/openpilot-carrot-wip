@@ -38,7 +38,7 @@ from collections import deque
 # spawn child before importing this module; the module level must stay free of
 # os.environ writes so the manager's preimport (process.py:181-187) leaks
 # nothing. main() re-applies setdefaults for direct runs.
-from openpilot.selfdrive.carrot.tlv import backends, crops, observations, pipeline, range_est, recorder, resources, signs, tracker, widecam
+from openpilot.selfdrive.carrot.tlv import backends, board_net, crops, observations, pipeline, range_est, recorder, resources, signs, tracker, widecam
 from openpilot.selfdrive.carrot.tlv.watchdog import STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, SuspendWatchdog
 
 CONNECT_RETRY_S = 0.5
@@ -301,7 +301,7 @@ class TlvRunner:
           _fallback_to_tinygrad(onnx_exc)
       elif name == "onnx" and is_tici:
         _fallback_to_tinygrad(exc)
-    self.pipeline = pipeline.FramePipeline(self.backend, self.decoder, classifier=self.classifier)
+    self.pipeline = pipeline.FramePipeline(self.backend, self.decoder, classifier=self.classifier, board_net=self._make_board_net())
 
     # Training recorder: wanted whenever tlvd runs (W129: no mode gate).
     # The recorder is constructed lazily on the first poll (TICI or an injected
@@ -1091,6 +1091,14 @@ class TlvRunner:
     finally:
       if kind is not None:
         self.budget.end(now)
+
+  def _make_board_net(self):
+    """Optional: its scores are only recorded."""
+    try:
+      return board_net.BoardNet()
+    except Exception as exc:
+      print(f"tlvd: message board check off: {exc!r}", flush=True)
+      return None
 
   def run(self) -> None:
     from openpilot.cereal import messaging

@@ -37,9 +37,11 @@ _BUNDLED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"
 BUNDLED_DETECTOR = os.path.join(_BUNDLED_DIR, "tl_detector_r8s50a40.onnx")
 BUNDLED_LAMP = os.path.join(_BUNDLED_DIR, "tl_lamp_r9.onnx")
 BUNDLED_LAMP_BATCH = os.path.join(_BUNDLED_DIR, "tl_lamp_r9_batch.onnx")
+BUNDLED_BOARD = os.path.join(_BUNDLED_DIR, "tl_board.onnx")
 BUNDLED_DETECTOR_SHA256 = "fc895608b547b0224080e0ee9f183bbfa9a5b441ce5ba381e722f4cc28939162"
 BUNDLED_LAMP_SHA256 = "665d3649c0392a6d306a822dfe905070e1149cea68f3e6c5b0cddfbd3dc38be7"
 BUNDLED_LAMP_BATCH_SHA256 = "ab8e860a6b16de2bc3e51f990e9719aa4f486c95e87fe6de4feedf8cc7647ef1"
+BUNDLED_BOARD_SHA256 = "d3a0c8b06d37e21c02304ddc9aec4039224eb2abde3aede628acfd5bc8689534"
 
 
 class BackendError(RuntimeError):

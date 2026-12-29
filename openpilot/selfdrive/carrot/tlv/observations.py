@@ -53,6 +53,8 @@ class Probe:
   votes: list = field(default_factory=list)
   twins: set = field(default_factory=set)
   boards: set = field(default_factory=set)
+  board_scores: dict = field(default_factory=dict)  # track id -> score of the picture (board_net.py)
+  board_ms: float | None = None   # time that the board network took in this frame
   lookalikes: dict = field(default_factory=dict)  # track id -> class before the picture check
   comparison: tuple | None = None
   confirmed_id: int = -1
@@ -182,6 +184,8 @@ class History:
     else:
       self._pair = None
       self._pair_pending = False
+    if probe.board_ms is not None:
+      row["board_ms"] = round(probe.board_ms, 2)
     if probe.comparison:
       tid, box, cls, prob, other, alt, alt_prob = probe.comparison
       row["comparison"] = {"id": int(tid), "match": list(map(float, box)), "cls": int(cls), "p": round(float(prob), 5),
@@ -194,6 +198,8 @@ class History:
         vote["twin"] = True
       if tid in probe.boards:
         vote["board"] = True
+      if tid in probe.board_scores:
+        vote["board_score"] = round(probe.board_scores[tid], 3)
       if tid in probe.lookalikes:
         vote["read_as"] = int(probe.lookalikes[tid])
       if track.red_confirmed_s is not None:
