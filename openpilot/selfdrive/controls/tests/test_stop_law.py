@@ -429,12 +429,19 @@ def _c0_config(monkeypatch):
   for name, value in (("TAU_S", SL.DT), ("P_MAX", 1e9), ("GUARD", False), ("SLEW", False),
                       ("P0", (0.04, 0.09)), ("TH_LO", (-0.5, -1.0)), ("TH_HI", (0.8, 1.0))):
     monkeypatch.setattr(SL, name, value)
-  # The L7 constants, the lock latches and the pre-freeze ease change the command these
-  # fixtures recorded; the replays pin the deployed (c0) law, so they are pinned back to it.
+  # The L7 constants, the lock latches, the soft locked target, the pre-freeze ease and the RollCatch
+  # change the command these fixtures recorded; the replays pin the deployed (c0) law, so they are pinned back to it.
   for name, value in (("U_MAX", 0.0), ("DEN_LOCK", 0.05), ("Q_LATCH", 0.85), ("V_FLOOR", 1.0),
-                      ("X_CORR", 0.1429370435473798), ("EASE_A_GATE", -1e9)):
+                      ("X_CORR", 0.1429370435473798), ("EASE_A_GATE", -1e9), ("CATCH_A_ON", 1e9),
+                      ("A_SOFT", -1e9), ("M_EARLY", 2.0), ("M_LATE", 1.5), ("V_LOCK", 2.0)):
     monkeypatch.setattr(SL, name, value)
   monkeypatch.setitem(SL.CFG, "VL_IN", 1.0)
+
+
+@pytest.fixture
+def _hard_target(monkeypatch):
+  """The locked target without the soft end (A_SOFT): what the lock and the pre-freeze ease do on their own."""
+  monkeypatch.setattr(SL, "A_SOFT", -1e9)
 
 
 def test_t10_stoplaw_fixture(_c0_config):
@@ -1330,6 +1337,7 @@ def test_l7_a4a_release_guard_runs_on_locked_ticks():
   assert law.th1 == before                        # unlocked res < 0 keeps today's veto
 
 
+@pytest.mark.usefixtures("_hard_target")
 def test_l7_a3_locked_den_floor():
   # A3. The locked branch floored den_l at DEN_FLOOR 0.05, so a_kin blew up once d_stop went
   # negative (-0.4^2/(2*0.05) = -1.6, and -1.40 after the J_FIRM slew). It floors at DEN_LOCK 0.35
@@ -1469,6 +1477,7 @@ def _armed_ctl(monkeypatch):
   return c, rows
 
 
+@pytest.mark.usefixtures("_hard_target")
 def test_e1_ease_arms_and_ramps_to_the_flat_cap(monkeypatch):
   # Flat RLS forced by pinning SL.P0 = (0.0, 0.0): k0 = k1 = 0, th0 = th1 = 0 for the whole run.
   monkeypatch.setattr(SL, "P0", (0.0, 0.0))
@@ -1493,15 +1502,17 @@ def test_e1_ease_arms_and_ramps_to_the_flat_cap(monkeypatch):
 
 
 @pytest.mark.parametrize("th1, expected", [(0.20, -0.68)])
+@pytest.mark.usefixtures("_hard_target")
 def test_e2_rls_cap_at_arm(monkeypatch, th1, expected):
-  # The ease is armed only at v = 0.60 (a = -0.50 keeps it above EASE_A_GATE until then), so the cap
+  # The ease is armed only at v = 0.60 (a = -0.49 keeps it above EASE_A_GATE until then), so the cap
   # is inverted from dw(0.60) = 0.9032 and the pinned th1, then clamped to [U_EASE_MIN, U_EASE_MAX].
   # At A_EASE = -0.45 th1 +0.20 -> -0.7466 -> U_EASE_MIN -0.68.
   # (th1 = -0.30 clamps the other way and never arms: see test_e2b.)
   monkeypatch.setattr(SL, "P0", (0.0, 0.0))
   c = SL.StopCtl()
   _warm(c)
-  ticks = _kin_ticks(1.5, 7.49, -0.50, 181)        # v 1.5 -> 0.60, t_flag 0.38 at the last tick
+  # v 1.5 -> 0.60, t_flag 0.38 at the last tick
+  ticks = [dict(k, a=-0.49) for k in _kin_ticks(1.5, 7.49, -0.50, 181)]
   _law_run(c, ticks[:1])
   c.law.th1 = th1
   mid = _law_run(c, ticks[1:180])
@@ -1514,6 +1525,7 @@ def test_e2_rls_cap_at_arm(monkeypatch, th1, expected):
   assert rows[0]["u"] <= c.u_ease_cap + 1e-9
 
 
+@pytest.mark.usefixtures("_hard_target")
 def test_e2b_ease_needs_a_law_command_firmer_than_the_cap(monkeypatch):
   # th1 = -0.30 inverts the cap to u_rls -0.263, which clamps to U_EASE_MAX -0.55; the law command on the
   # arm tick is already softer (-0.365), so there is nothing to ease and the ease does not arm.
@@ -1547,6 +1559,7 @@ def test_e3_glide_does_not_latch_the_abort(monkeypatch):
   assert rows[0]["armed"] and not rows[0]["aborted"]
 
 
+@pytest.mark.usefixtures("_hard_target")
 def test_e4_aborts_after_arming(monkeypatch):
   # (a) the decel collapses while still rolling, (b) the lead closes, (c) the lead is inside the ease floor,
   # (d) the lead guard binds. Each aborts; the next tick is the ordinary law step, not the ease.
@@ -1585,6 +1598,7 @@ def test_e6_freeze_holds_the_eased_command(monkeypatch):
   assert c.n_ease == sum(r["eased"] for r in rows)
 
 
+@pytest.mark.usefixtures("_hard_target")
 def test_e7_small_raw_dip_no_veto_kin_abort(monkeypatch):
   # room_ease is filtered like d_stop; only the raw d_min_live dip vetoes. A 4.36 m trough (0.14 m below the
   # filtered 4.50 m position) must not close a window whose filtered room is 0.114 m.
@@ -1610,6 +1624,7 @@ def test_e7_small_raw_dip_no_veto_kin_abort(monkeypatch):
   assert r["aborted"] and not r["eased"]
 
 
+@pytest.mark.usefixtures("_hard_target")
 def test_e8_freeze_blocks_a_late_abort(monkeypatch):
   # The frozen ticks hold u_out, so a veto that arrives after the freeze only decides the roll-hold hand-off
   # flag; it must not latch the abort (which would clear that flag).
@@ -1676,12 +1691,14 @@ def _force_deep(c):
   ("S2 u_prev -0.383", 1.5, 8.8, -0.7, _force_rel),
   ("S5 deep+soft ref", 1.5, 8.8, -0.7, _force_deep),
 ])
+@pytest.mark.usefixtures("_hard_target")
 def test_ease_max_blend_never_deeper_than_base(monkeypatch, name, v0, d0, a, force):
   # BASE is the same module with EASE_A_GATE = -99.0, so the ease never arms and the step-only law
   # owns the command: the max-blend command must never be below that reference.
   monkeypatch.setattr(SL, "P0", (0.0, 0.0))
   base = _load_stop_law_module("stop_law_base_bfe2", gate=-99.0)
   monkeypatch.setattr(base, "P0", (0.0, 0.0))
+  monkeypatch.setattr(base, "A_SOFT", SL.A_SOFT)
   ticks = _kin_ticks(v0, d0, a, 600)
   _, ob = _mb_run(base, ticks, force)
   cm, om = _mb_run(SL, ticks, force)
@@ -1693,7 +1710,7 @@ def test_ease_max_blend_never_deeper_than_base(monkeypatch, name, v0, d0, a, for
   assert not deeper, (name, deeper)
   # Every eased tick steps up by at most DU_EASE * DT and never above the cap.
   ez = [i for i in range(1, n) if om[i]["eased"]]
-  bad_step = [i for i in ez if not (-1e-12 <= om[i]["u"] - om[i - 1]["u"] <= 0.0085 + 1e-12)]
+  bad_step = [i for i in ez if not (-1e-12 <= om[i]["u"] - om[i - 1]["u"] <= SL.DU_EASE * SL.DT + 1e-12)]
   assert not bad_step, (name, bad_step)
   over_cap = [i for i in ez if om[i]["u"] > om[i]["cap"] + 1e-9]
   assert not over_cap, (name, over_cap)
@@ -1702,6 +1719,7 @@ def test_ease_max_blend_never_deeper_than_base(monkeypatch, name, v0, d0, a, for
   assert cm.ease_acted, name
 
 
+@pytest.mark.usefixtures("_hard_target")
 def test_ease_same_tick_cap_abort_equals_law_step(monkeypatch):
   # spec_m.py S6: on the tick the cap abort latches, the max-blend command must equal a plain law step
   # from the same state, and the abort must not consume an ease tick.
@@ -1739,6 +1757,7 @@ def _bfe14_warm(law, n, u, a_m):
     law._adapt(a_m)
 
 
+@pytest.mark.usefixtures("_hard_target")
 def test_bfe14_t1_floor_latch_targets_a_floor():
   # Floor latch (v <= V_FLOOR, q < Q_LATCH): the locked target softens to A_FLOOR, not A_H.
   law = SL.StopLaw(-0.15, [-0.15] * (SL.ND + 1))
@@ -1827,3 +1846,235 @@ def test_bfe14_t6_constants():
   assert SL.A_EASE == -0.45
   assert SL.U_EASE_MAX == -0.55
   assert SL.U_EASE_MIN == -0.68
+
+
+# --- the soft end: the locked target eases on to A_SOFT, RollCatch looks after the held command ---
+def _settled_ref(v, d_stop, soft_ok=True):
+  law = SL.StopLaw(-0.6, [-0.6] * 64, SL.CFG["TOL_LOCK"])
+  law.locked, law.soft_ok = True, soft_ok
+  for _ in range(300):
+    r = law._ref(v, d_stop)
+  return r
+
+
+def _near_rest(v_end):
+  """A law that has brought the car from 1.5 m/s down to v_end, 6 m behind a lead at rest."""
+  c = SL.StopCtl()
+  _warm(c)
+  rows = _law_run(c, _kin_ticks(1.5, 7.49, -0.70, int(round((1.5 - v_end) / 0.70 / SL.DT))))
+  return c, rows[-1]["u"]
+
+
+@pytest.mark.parametrize("v", [0.9, 0.5, 0.25])
+def test_a_short_lead_drop_out_near_rest_keeps_the_brake(v):
+  c, u0 = _near_rest(v)
+  law, d_eff = c.law, c.d_eff
+  n = int(round(SL.T_LOST / SL.DT))
+  for _ in range(n):
+    u = c.update(True, v, -0.6, False, None, float("nan"), -0.7, INF)
+    assert u == pytest.approx(u0) and c.law is law
+    c.commit(u)
+  # Back again: the same stop goes on, and the next drop-out has its own time.
+  u = c.update(True, v, -0.6, True, d_eff, 0.0, -0.7, INF)
+  assert c.law is law and abs(u - u0) <= SL.DU_LIM * SL.DT + 1e-9
+  c.commit(u)
+  assert c.update(True, v, -0.6, False, None, float("nan"), -0.7, INF) is not None
+
+
+def test_a_longer_drop_out_or_a_faster_car_ends_the_law():
+  c, _ = _near_rest(0.5)
+  n = int(round(SL.T_LOST / SL.DT))
+  us = [c.update(True, 0.5, -0.6, False, None, float("nan"), -0.7, INF) for _ in range(n + 1)]
+  assert all(u is not None for u in us[:n]) and us[n] is None
+  assert c.law is None and c.why == "lead"
+  c, _ = _near_rest(1.1)
+  assert c.update(True, 1.1, -0.6, False, None, float("nan"), -0.7, INF) is None and c.why == "lead"
+
+
+@pytest.mark.parametrize("u0", [0.275, 0.0, -0.3])
+def test_a_drop_out_does_not_keep_a_command_that_does_not_brake(u0):
+  # Just started at 1.02 m/s the command still walks down from the plan's own: +0.275 was kept for 0.3 s.
+  c, _ = _near_rest(0.9)
+  c.commit(u0)
+  assert c.update(True, 0.9, -0.4, False, None, float("nan"), -0.7, INF) is None and c.law is None
+
+
+def test_a_drop_out_goes_on_to_a_harder_ordinary_command():
+  c, u0 = _near_rest(0.5)
+  for k in range(20):
+    u = c.update(True, 0.5, -0.6, False, None, float("nan"), -0.7, u0 - 0.3)
+    assert u == pytest.approx(max(u0 - 0.3, u0 - SL.DU_LIM * SL.DT * (k + 1)))
+    c.commit(u)
+  assert c.update(True, 0.5, -0.6, False, None, float("nan"), -0.7, 0.2) == pytest.approx(u0 - 0.3)
+
+
+def test_a_drop_out_of_the_held_command_still_adds_brake_for_a_car_that_rolls_on():
+  c, _ = _near_rest(0.2)
+  assert c.frozen
+  u0 = c.u_out
+  for _ in range(20):
+    u = c.update(True, 0.2, -0.05, False, None, float("nan"), -0.7, INF)
+    c.commit(u)
+  assert u0 - SL.CATCH_J * 0.2 - 1e-9 <= u < u0 - 0.02
+
+
+def test_locked_target_is_soft_only_while_there_is_room():
+  def need(v, d):
+    return -v * v / (2.0 * (d - SL.X_CORR))
+
+  assert _settled_ref(1.0, 2.5) == pytest.approx(SL.A_SOFT)                            # lots of room
+  assert need(1.0, 1.6) * SL.SOFT_M == pytest.approx(-0.549, abs=1e-3)
+  assert _settled_ref(1.0, 1.6) == pytest.approx(need(1.0, 1.6) * SL.SOFT_M)            # in between
+  assert _settled_ref(1.0, 1.0) == pytest.approx(SL.A_H)                                # no room: the old target
+  assert _settled_ref(1.5, 1.0) == pytest.approx(-1.5 ** 2 / (2.0 * (1.0 + SL.CFG["TOL_LOCK"] - SL.X_CORR)))
+  # Never softer than what the car needs to stop in time.
+  for v in (0.3, 0.6, 1.0, 1.5, 2.0):
+    for d in (0.2, 0.5, 1.0, 2.0, 4.0):
+      assert _settled_ref(v, d) <= -v * v / (2.0 * max(d + SL.CFG["TOL_LOCK"] - SL.X_CORR, SL.DEN_LOCK)) + 1e-9
+
+
+def test_locked_target_is_not_soft_past_the_stop_point_or_with_the_lead_coming_closer():
+  # The lead rolls back: v 0.44 m/s with d_stop -0.19 m released the brake from -0.83 to -0.55.
+  assert _settled_ref(0.2, 0.01) == pytest.approx(SL.A_SOFT)
+  for d_stop in (0.0, -0.1, -0.29, -1.0):
+    assert _settled_ref(0.2, d_stop) == pytest.approx(SL.A_H)
+  assert _settled_ref(1.0, 2.5, soft_ok=False) == pytest.approx(SL.A_H)
+
+
+def test_a_lead_that_comes_closer_ends_the_soft_target_at_once():
+  c = SL.StopCtl()
+  _warm(c)
+  for v_lead, ok in ((0.0, True), (SL.EASE_VL_CLOSE + 0.01, True), (SL.EASE_VL_CLOSE - 0.01, False), (0.0, True)):
+    _law_run(c, [dict(k, v_lead=v_lead) for k in _kin_ticks(1.5, 7.49, -0.50, 1)])
+    assert c.law.soft_ok is ok
+
+
+@pytest.mark.parametrize("step", ["step", "ease_blend"])
+def test_locked_command_keeps_a_firmer_floor(monkeypatch, step):
+  # A car that already brakes much harder than its target asks for a release. Locked, it stops at U_LOCK_MAX.
+  monkeypatch.setattr(SL, "P0", (0.0, 0.0))
+  law = SL.StopLaw(-0.6, [-0.6] * 64, SL.CFG["TOL_LOCK"])
+  law.locked = True
+  for _ in range(100):
+    u = law.step(0.3, -3.0, 4.0) if step == "step" else law.ease_blend(0.3, -3.0, 4.0, SL.U_EASE_MAX, SL.DU_EASE)[0]
+  assert u == pytest.approx(SL.U_LOCK_MAX) and u < SL.U_MAX
+  # Before the lock the glide may still go down to U_MAX.
+  law = SL.StopLaw(-0.6, [-0.6] * 64, SL.CFG["TOL_LOCK"])
+  for _ in range(100):
+    u = law.step(1.5, -3.0, 40.0)
+  assert not law.locked and u == pytest.approx(SL.U_MAX)
+
+
+def _catch(rows, u=-0.55, gap=4.8):
+  """rows: (v, a, d_rel, n) held for n ticks each. Returns the commands."""
+  c, out = SL.RollCatch(gap), []
+  for v, a, d_rel, n in rows:
+    for _ in range(n):
+      c.observe(a)
+      u = c.step(v, a, d_rel, u)
+      out.append(u)
+  return out
+
+
+def test_catch_waits_until_the_brake_has_eased():
+  assert _catch([(0.6, -0.8, 6.0, 50)], u=-0.8) == [-0.8] * 50
+  # Just easing on to a soft decel is no reason to brake more, letting go is.
+  assert _catch([(0.6, -0.8, 6.0, 5), (0.5, -0.45, 6.0, 1), (0.4, -0.1, 6.0, 200)], u=-0.8)[-1] == SL.CATCH_U
+
+
+def test_catch_holds_a_car_that_slows_down_softly():
+  assert _catch([(0.6, -0.3, 6.0, 100)]) == [-0.55] * 100
+  assert _catch([(0.6, -0.49, 6.0, 100)], u=-0.8) == [-0.8] * 100       # never less brake
+
+
+def test_catch_looks_ahead_at_the_decel():
+  # Same decel now, but the brake is letting go: more brake before the decel is gone.
+  rows = [(0.6 - 0.003 * k, -0.45 + 0.004 * k, 6.0, 1) for k in range(40)]       # -0.45 -> -0.29, +0.4 m/s^3
+  out = _catch(rows)
+  assert out[-1] < -0.55 and rows[-1][1] < SL.CATCH_A
+  # ... and it is building up: nothing more is needed, although the decel now is small.
+  out = _catch([(0.6 - 0.003 * k, -0.1 - 0.006 * k, 6.0, 1) for k in range(40)])
+  assert out[-1] == out[20] and rows[20][1] < SL.CATCH_A
+
+
+def test_catch_range_check_works_before_the_brake_has_eased():
+  # The larger of the two limits counts, also while the car still brakes firmly.
+  assert _catch([(0.8, -0.8, 4.45, 5)], u=-0.8) == pytest.approx([-0.8 - SL.CATCH_J_HARD * SL.DT * (k + 1) for k in range(5)])
+  assert _catch([(0.8, -0.8, 4.55, 5)], u=-0.8) == [-0.8] * 5
+  assert _catch([(0.8, -0.8, 3.95, 5)], u=-0.8, gap=3.3)[-1] < -0.8
+  assert _catch([(0.8, -0.8, 4.05, 5)], u=-0.8, gap=3.3) == [-0.8] * 5
+
+
+def test_catch_only_adds_brake_and_limits_every_step():
+  rng = np.random.default_rng(1)
+  for _ in range(50):
+    rows = [(float(rng.uniform(0, 1)), float(rng.uniform(-1.5, 0.5)), float(rng.uniform(3, 7)), 1) for _ in range(200)]
+    u0 = float(rng.uniform(-2.0, -0.1))
+    out = [u0] + _catch(rows, u=u0)
+    assert float(np.max(np.diff(out))) <= 0.0
+    assert float(np.min(np.diff(out))) >= -SL.CATCH_J_HARD * SL.DT - 1e-12
+    assert min(out) >= min(u0, SL.CATCH_U_HARD)
+
+
+def test_catch_runs_on_through_the_hand_off(monkeypatch):
+  """The object that watched the brake in the pid state is the one that keeps the command in the stopping state."""
+  silence_cloudlog(monkeypatch)
+  control, _ = make_control(monkeypatch)
+  seen = []
+
+  def script(k, c, trace):
+    seen.append((c.long_control_state, c._roll_catch, c._butter_ease_handoff, c._butter_standstill_confirmed))
+    return None
+
+  trace, plant = run_stop(control, script=script)
+  pid = [s for s in seen if s[0] == LongCtrlState.pid and s[1] is not None]
+  stopping = [s for s in seen if s[0] == LongCtrlState.stopping]
+  assert pid and stopping and all(s[1] is pid[-1][1] for s in stopping)
+  assert all(s[2] for s in stopping) and pid[-1][1].on
+  # No step in the command where the state changes, and a soft end.
+  k = next(i for i, r in enumerate(trace) if r["lcs"] == LongCtrlState.stopping)
+  assert abs(trace[k]["out"] - trace[k - 1]["out"]) <= SL.CATCH_J_HARD * DT_CTRL + 1e-12
+  assert plant.v == 0.0 and trace[-1]["gap"] >= 4.3
+
+
+def test_catch_remembers_a_near_lead_while_it_is_lost():
+  c = SL.RollCatch(4.8)
+  u = c.step(0.8, -0.8, 4.3, -0.8)
+  assert c.step(0.8, -0.8, None, u) == pytest.approx(u - SL.CATCH_J_HARD * SL.DT)
+  c = SL.RollCatch(4.8)
+  assert c.step(0.8, -0.8, None, -0.8) == -0.8 and c.step(0.8, -0.8, 6.0, -0.8) == -0.8
+
+
+@pytest.mark.parametrize("before", [0, 10, 25])
+def test_a_drop_out_across_the_hand_over_has_one_time(monkeypatch, before):
+  """The lead is lost `before` ticks ahead of the hand-over and stays lost: RollCatch ends T_LOST after the loss."""
+  silence_cloudlog(monkeypatch)
+  control, _ = make_control(monkeypatch)
+  trace, _ = run_stop(control)
+  k_stop = next(r["k"] for r in trace if r["lcs"] == LongCtrlState.stopping)
+
+  k0, held = k_stop - before, []
+  control, _ = make_control(monkeypatch)
+
+  def script(k, c, trace):
+    if k > k0:
+      held.append((c.stop_law_last or c._butter_ease_handoff, c._butter_ease_exit))
+    return {"lead_status": k < k0}
+
+  run_stop(control, script=script, n=k0 + 60)
+  n = int(round(SL.T_LOST / DT_CTRL))
+  assert [h for h, _ in held[:n]] == [True] * n and held[n] == (False, True)
+
+
+def test_a_second_stop_gets_a_fresh_catch():
+  c = K.StopCtl()
+  _warm(c)
+  first = c.catch
+  _tick(c)
+  assert c.catch is not first
+  second = c.catch
+  c.idle()
+  assert c.catch is second            # LongControl may still be using it
+  _warm(c)
+  _tick(c)
+  assert c.catch is not second and not c.catch.on

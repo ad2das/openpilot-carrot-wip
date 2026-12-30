@@ -3,16 +3,22 @@
 StopLaw is the decel law. From the speed, the measured accel and the metres left to the stop
 point it steers the car to a steady A_H at the moment the ESC standstill timer fires: a soft
 glide while the stop point is far (q < 1), then a latched hold that is never softer than the
-kinematic need. The command is a model inverse of the fitted brake response (gain G, offset C,
-lag TAU_B, delay ND) with a two-parameter RLS correction and a small feedback on (r - a).
+kinematic need. A hold with room left eases on to A_SOFT, because the decel at rest follows the
+commands of the last second and that decel is the jolt. The command is a model inverse of the
+fitted brake response (gain G, offset C, lag TAU_B, delay ND) with a two-parameter RLS correction
+and a small feedback on (r - a).
 
 StopCtl decides when StopLaw owns the command, from signals LongControl has: it tracks the lead
 position (the same filter as butter_stop.LeadPosFilter), corrects the radar range lag, starts
 the law behind a lead that is stopped or nearly stopped, holds the command once the standstill
 timer has fired, and keeps a lead guard and a plan floor that only ever add braking.
 
-Both classes are pure Python with no openpilot imports. They are a line-for-line copy of the
-reference validated on the Palisade stop twin; test_stop_law.py replays its recorded fixtures.
+RollCatch looks after the held command until the car is at rest: a car that rolls on, speeds up or
+comes too close gets more brake, never less. LongControl keeps using it after the hand-off to its
+stopping state.
+
+All classes are pure Python with no openpilot imports. test_stop_law.py replays recorded fixtures
+of the reference validated on the Palisade stop twin.
 
 Per 100 Hz tick, in this order:
   u = ctl.update(allow, v, a, lead_status, d_rel, v_lead, a_target, u_plan)   # None = the law is not in charge
@@ -24,9 +30,9 @@ import math
 
 DT = 0.01             # s, one controls tick (test_stop_law.py checks it equals DT_CTRL)
 A_H = -0.70          # hand-off decel the law steers to (m/s^2)
-M_EARLY = 2.0        # glide exponent while q < 1
-M_LATE = 1.5         # glide exponent while q >= 1
-V_LOCK = 2.0         # m/s, the lock may latch at or below this speed
+M_EARLY = 1.0        # glide exponent while q < 1
+M_LATE = 1.75        # glide exponent while q >= 1
+V_LOCK = 2.5         # m/s, the lock may latch at or below this speed
 Q_LATCH = 0.85       # ... once q has reached this
 V_FLOOR = 1.0        # m/s, the lock latches here whatever q is
 A_MIN = 0.15         # softest glide decel (m/s^2)
@@ -52,6 +58,10 @@ SLEW = True          # slew-limit the parameter step per tick
 U_DB = 0.40          # m/s^2, |command| below which the deadband guard may veto
 FU_BUILD = 0.12      # m/s^2, band below u_f the build/refill-lag RLS guard keys on (mirror of FU_REL)
 A_FLOOR = -0.55      # locked target when latched by V_FLOOR with q < Q_LATCH; never softer than a_kin
+A_SOFT = -0.50       # m/s^2, the locked target eases on to this while the room allows ...
+SOFT_M = 1.6         # ... which is while this times the decel needed to the stop point is softer still
+D_SOFT_MIN = 0.0     # m, ... the stop point is still ahead and the lead does not come closer
+U_LOCK_MAX = -0.35   # m/s^2, no softer command once the target is locked
 FU_REL = 0.12        # m/s^2, band above u_f the release-lag guard keys on
 TH0_SLEW = 0.6       # 1/s, th0 slew limit (applied when SLEW)
 TH1_SLEW = 1.2       # 1/s, th1 slew limit (applied when SLEW)
@@ -63,13 +73,28 @@ W_V_LO = 0.45
 A_EASE = -0.45          # m/s^2, decel the pre-freeze ease aims to hold at the freeze (RLS-compensated)
 U_EASE_MAX = -0.55      # ease ceiling: stays outside the Palisade (-0.40, 0) deadband (U_DB)
 U_EASE_MIN = -0.68      # floor on the RLS-inverted ceiling (noisy / saturated th1 cannot disable the ease)
-DU_EASE = 0.85          # m/s^3, one-way upward ease rate inside T_FLAG
-EASE_A_GATE = -0.58     # m/s^2, the ease arms only once the measured decel reached this
+DU_EASE = 1.8           # m/s^3, one-way upward ease rate inside T_FLAG
+EASE_A_GATE = -0.50     # m/s^2, the ease arms only once the measured decel reached this
 EASE_A_ABORT = -0.25    # m/s^2, an armed ease aborts if the decel collapses above this ...
 EASE_V_ABORT = 0.12     # m/s, ... while still rolling faster than this
 EASE_GAP_MARGIN = 0.50  # m, the ease needs the lead farther than max(D_MIN + 0.5, GAP - this)
 EASE_VL_CLOSE = -0.20   # m/s, a lead closing faster than this vetoes / aborts the ease
+T_LOST = 0.3            # s, near rest a lead lost for no longer than this does not end the hold of the command
 EPS_KIN = 0.05          # an armed ease aborts once u_kin drops this far below the law command (NEON_BFC8 Q2: 1.4x the 0.036 noise floor)
+
+# RollCatch, from the freeze of the command to rest
+CATCH_A_ON = -0.5       # m/s^2, it starts once the car brakes softer than this
+CATCH_T = 0.5           # s, it judges the decel this far ahead, about the lag of the brake
+CATCH_K = 0.1           # per tick, smoothing of the decel rate it uses for that
+CATCH_A = -0.18         # m/s^2, a car heading for less decel than this gets more brake ...
+CATCH_J = 0.3           # m/s^3, ... this slowly ...
+CATCH_U = -1.10         # m/s^2, ... down to this command
+CATCH_U_LO = -0.50      # m/s^2, in the stopping state only a command this firm is held
+CATCH_D_MIN = 4.0       # m, a lead closer than this or than the rest gap less CATCH_D_PASS ...
+CATCH_D_PASS = 0.3      # m
+CATCH_DV = 0.05         # m/s, ... or a car this much faster than its slowest gets brake at once ...
+CATCH_J_HARD = 0.8      # m/s^3, ... at this rate ...
+CATCH_U_HARD = -1.30    # m/s^2, ... down to this command
 
 
 def dw(v):
@@ -90,6 +115,7 @@ class StopLaw:
     self.r_prev = float(a0)
     self.locked = False
     self.floor_latched = False
+    self.soft_ok = True       # StopCtl clears it while the lead comes closer
     self.q = float("nan")
     self.r = float("nan")
     self.fb = float(a0)
@@ -173,6 +199,8 @@ class StopLaw:
           den_l = DEN_LOCK
         a_kin = -v * v / (2.0 * den_l)
       a_tgt = A_FLOOR if self.floor_latched else A_H
+      if self.soft_ok and d_stop > D_SOFT_MIN:
+        a_tgt = max(a_tgt, min(A_SOFT, -SOFT_M * v * v / (2.0 * max(d_stop - X_CORR, DEN_LOCK))))
       r_t = a_kin if a_kin < a_tgt else a_tgt      # never softer than a_kin once a_kin is firmer than a_tgt
     dr = r_t - self.r_prev
     if dr < 0.0:
@@ -194,10 +222,11 @@ class StopLaw:
       v_pred = 0.0
     u_ff = (r - C - self.th1 * dw(v_pred)) / (G * (1.0 + self.th0))
     u_cmd = u_ff + KP * (r - a_m)
+    u_max = U_LOCK_MAX if self.locked else U_MAX
     if u_cmd < U_MIN:
       u_cmd = U_MIN
-    elif u_cmd > U_MAX:
-      u_cmd = U_MAX
+    elif u_cmd > u_max:
+      u_cmd = u_max
     lim = DU_LIM * DT
     du = u_cmd - self.u_prev
     u = self.u_prev + (lim if du > lim else (-lim if du < -lim else du))
@@ -235,10 +264,11 @@ class StopLaw:
       v_pred = 0.0
     u_ff = (r - C - self.th1 * dw(v_pred)) / (G * (1.0 + self.th0))
     u_cmd = u_ff + KP * (r - a_m)
+    u_max = U_LOCK_MAX if self.locked else U_MAX
     if u_cmd < U_MIN:
       u_cmd = U_MIN
-    elif u_cmd > U_MAX:
-      u_cmd = U_MAX
+    elif u_cmd > u_max:
+      u_cmd = u_max
     lim = DU_LIM * DT
     du_l = u_cmd - self.u_prev
     u_law = self.u_prev + (lim if du_l > lim else (-lim if du_l < -lim else du_l))
@@ -353,6 +383,39 @@ class LeadPos:
     return min(self.x_f - s_ego, d_rel + self.raw_allow)
 
 
+class RollCatch:
+  """The held command from the freeze to rest. observe() runs on every tick, step() while it owns the command.
+  It only ever adds brake."""
+
+  def __init__(self, gap):
+    self.d_min = max(CATCH_D_MIN, gap - CATCH_D_PASS)
+    self.d_last = math.inf    # last range seen, stands in while the lead is lost
+    self.on = False
+    self.v_min = 0.0
+    self.a_prev = None
+    self.a_rate = 0.0
+
+  def observe(self, a):
+    if self.a_prev is not None:
+      self.a_rate += ((a - self.a_prev) / DT - self.a_rate) * CATCH_K
+    self.a_prev = a
+
+  def step(self, v, a, d_rel, u):
+    """The next command after u. d_rel: None while the lead is lost."""
+    if d_rel is None:
+      d_rel = self.d_last
+    self.d_last = d_rel
+    if not self.on and a > CATCH_A_ON:
+      self.on = True
+      self.v_min = v
+    self.v_min = min(self.v_min, v)
+    if d_rel < self.d_min or (self.on and v > self.v_min + CATCH_DV):
+      return max(CATCH_U_HARD, u - CATCH_J_HARD * DT) if u > CATCH_U_HARD else u
+    if self.on and a + self.a_rate * CATCH_T > CATCH_A:
+      return max(CATCH_U, u - CATCH_J * DT) if u > CATCH_U else u
+    return u
+
+
 class StopCtl:
   def __init__(self, **over):
     for k in over:
@@ -365,7 +428,9 @@ class StopCtl:
     self.uh = []            # applied commands, oldest first
     self.s_ego = 0.0
     self.law = None
+    self.catch = RollCatch(c["GAP"])
     self.t_flag = 0.0
+    self.t_lost = 0.0        # time the lead has been lost while the command was kept
     self.frozen = False
     self.u_out = 0.0
     self.ease_armed = False
@@ -395,6 +460,7 @@ class StopCtl:
       self.why = why
     self.law = None
     self.t_flag = 0.0
+    self.t_lost = 0.0
     self.frozen = False
     self.ease_armed = False
     self.ease_aborted = False
@@ -424,10 +490,26 @@ class StopCtl:
       return None
     self.s_ego += v * DT
     if not (lead_status and d_rel is not None and fin(d_rel) and fin(v_lead)):
+      # Below V_ENTER_MIN the law could not start again when the lead is back a moment later: the brake would let go
+      # just before rest. Keep a command that does brake for T_LOST, and go on to a harder one of the ordinary path.
+      if (self.law is not None and v <= c["V_ENTER_MIN"] and self.u_out <= U_LOCK_MAX + 1e-9
+          and self.t_lost < T_LOST - 1e-9):
+        self.t_lost += DT
+        if v < c["V_FLAG"]:
+          self.t_flag += DT
+        self.catch.observe(a)
+        if self.frozen:
+          self.u_out = self.catch.step(v, a, None, self.u_out)
+        self.u_out = max(min(self.u_out, u_plan), self.u_out - DU_LIM * DT)
+        self.law.uh.append(self.u_out)
+        return self.u_out
       self._drop("lead")
       self.filt.reset()
       self.d_eff = None
       return None
+    self.t_lost = 0.0
+    self.catch.observe(a)
+    self.catch.d_last = d_rel
     d_eff = self.filt.update(d_rel, self.s_ego)
     self.d_eff = d_eff
     gap = c["GAP"] + (c["GAP_LATE"] if self.late else 0.0)
@@ -452,6 +534,7 @@ class StopCtl:
               and len(self.uh) >= ND + 1 and not self.creep_lock):
         return None
       self.law = StopLaw(a, self.uh[-UH_KEEP:], c["TOL_LOCK"])
+      self.catch = RollCatch(c["GAP"])
       self.t_flag = 0.0
       self.frozen = False
       self.ease_armed = False
@@ -499,6 +582,7 @@ class StopCtl:
     elif v > c["V_FLAG_RESET"]:
       self.t_flag = 0.0
       self.frozen = False
+      self.catch.on = False
       self.ease_armed = False
       self.ease_aborted = False
       self.u_ease_cap = U_EASE_MAX
@@ -519,6 +603,7 @@ class StopCtl:
     d_ease_min = max(c["D_MIN"] + 0.5, gap - EASE_GAP_MARGIN)
     room_ease = d_eff - v * c["T_RADAR"] - d_ease_min   # filtered like d_stop (:377); a raw dip is the hard veto below
     ease_veto = d_min_live < d_ease_min or room_ease <= 0.05 or v_lead < EASE_VL_CLOSE
+    self.law.soft_ok = v_lead >= EASE_VL_CLOSE
     u_kin = None
     if not self.frozen and not ease_veto and v < c["V_FLAG"]:
       a_req_ease = -v * v / (2.0 * room_ease)
@@ -537,7 +622,7 @@ class StopCtl:
         self.ease_armed = True
         self.u_ease_cap = u_cap
     if self.frozen:
-      u = self.u_out
+      u = self.catch.step(v, a, d_rel, self.u_out)
     elif self.ease_armed and not self.ease_aborted and v < c["V_FLAG"]:
       u, u_law, eased = self.law.ease_blend(v, a, d_stop, min(self.u_ease_cap, u_kin), DU_EASE)
       if u_law > self.u_ease_cap + 1e-9:

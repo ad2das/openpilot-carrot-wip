@@ -24,7 +24,7 @@ from openpilot.selfdrive.controls.lib.butter_stop import (
   final_profile_travel, final_roll_limit, plan_stop_distance, probe_accel, probe_firm_scale, probe_weak,
   rest_ramp_floor, rest_speed,
 )
-from openpilot.selfdrive.controls.lib.stop_law import StopCtl, stop_law_gap, U_EASE_MAX, EASE_VL_CLOSE
+from openpilot.selfdrive.controls.lib.stop_law import StopCtl, stop_law_gap, CATCH_U_LO, EASE_VL_CLOSE, T_LOST
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
@@ -222,13 +222,9 @@ STOPPING_ACCEL_DEFAULT = -50  # Params use hundredths of m/s^2
 STOPPING_ACCEL_MIN = -100
 STOPPING_ACCEL_MAX = -50
 
-# Bounded eased roll hold (W-BFE3, NEON_BFC11): the eased law hand-off is held while rolling only this long, only
-# while the lead is present and outside the pass margin below the law gap snapshot, and only while the car is not
-# speeding up. The one-way ramp then continues to EASE_EXIT_ACCEL, so a weak-brake or downhill roll still stops.
-EASE_HOLD_N = int(round(1.5 / DT_CTRL))   # ticks after the hand-off
-EASE_HOLD_PASS_M = 0.3     # m, exit once the lead is closer than the law gap snapshot minus this
-EASE_HOLD_FCW_M = 4.0      # m, ... and never inside the fcw_stop distance
-EASE_HOLD_ACCEL_V = 0.05   # m/s, ... and only while the car is not speeding up above its rolling minimum
+# Between the hand-off of the stop law and rest its RollCatch (stop_law.py) keeps or firms the command, only while the
+# lead is there and not closing. After that, or after this long, the one-way ramp continues to EASE_EXIT_ACCEL.
+EASE_HOLD_N = int(round(6.0 / DT_CTRL))   # ticks after the hand-off
 EASE_EXIT_ACCEL = -1.00    # m/s^2, after an early hold exit the one-way ramp continues down to this
 
 LongCtrlState = car.CarControl.Actuators.LongControlState
@@ -371,8 +367,9 @@ class LongControl:
     self._butter_rest_floor = None
     self._butter_no_taper_stop = False
     self._butter_ease_handoff = False
+    self._roll_catch = None
     self._butter_ease_n = 0
-    self._butter_ease_gap = float("nan")
+    self._butter_lost_n = 0
     self._butter_ease_exit = False
     self._butter_v_min = float("inf")
     self._depart_t = None
@@ -434,6 +431,8 @@ class LongControl:
     self.stop_law = False
     if not self.butter_stop:
       self._stop_ctl = None
+      self._roll_catch = None
+      self._butter_ease_handoff = False
       return
     self.final_stop = FINAL_STOP_ENABLED
     # One switch, two behaviours. Classic-CAN Hyundai/Kia get the firm finish:
@@ -878,7 +877,7 @@ class LongControl:
         self._butter_no_taper_stop = False
         self._butter_ease_handoff = False
         self._butter_ease_n = 0
-        self._butter_ease_gap = float("nan")
+        self._butter_lost_n = 0
         self._butter_ease_exit = False
         self._butter_v_min = float("inf")
         if self._probe_arm is not None:
@@ -912,13 +911,10 @@ class LongControl:
         # background-slewed taper floor must not re-limit that command.
         if self.stop_law_last or self._stop_release is not None or self._firm_cap is not None:
           self._butter_no_taper_stop = True
-        if self.stop_law_last and self._stop_law_eased:
+        if self.stop_law_last and self._roll_catch is not None and not soft_hold_active:
           self._butter_ease_handoff = True
           self._butter_ease_n = 0
           self._butter_ease_exit = False
-          # Snapshot the law gap: a StopDistanceCarrot refresh may rewrite c["GAP"] once the law idles (:349-350).
-          self._butter_ease_gap = (float(self._stop_ctl.c["GAP"]) if self._stop_ctl is not None
-                                   else stop_law_gap(self.stop_distance_orig))
         if (self.stop_law_last and self.stop_law and not soft_hold_active
             and prev_long_control_state == LongCtrlState.pid and not self._probe_direct_handoff):
           self._probe_direct_handoff = True
@@ -1045,36 +1041,44 @@ class LongControl:
       ramp_rate = self.CP.stoppingDecelRate
       if self.butter_stop and self._butter_standstill_confirmed and not soft_hold_active:
         ramp_rate = HOLD_RAMP
-      # An eased law hand-off at or below U_EASE_MAX (-0.55) is held while still rolling, for at most EASE_HOLD_N
-      # ticks and only while the lead is present, outside max(EASE_HOLD_FCW_M, gap snapshot - EASE_HOLD_PASS_M),
-      # not closing, no fcw, and the car is not speeding up. The first exit is final (one-way) and the one-way
-      # ramp then continues to EASE_EXIT_ACCEL instead of stopping_accel. Confirmed standstill is not an exit.
+      # After a law hand-off the RollCatch keeps or firms the command while the car still rolls, for at most EASE_HOLD_N
+      # ticks and only while the lead is present (a drop-out of at most T_LOST does not count) and not closing, the plan is
+      # fresh, no pedal is pressed and there is no fcw. The first exit is final (one-way) and the one-way ramp then
+      # continues to EASE_EXIT_ACCEL instead of stopping_accel. Confirmed standstill is not an exit. A command softer than
+      # CATCH_U_LO takes the ordinary ramp first.
       ease_roll_hold = False
-      if (self.butter_stop and self._butter_ease_handoff and not self._butter_standstill_confirmed
-          and not soft_hold_active):
+      if self._butter_ease_handoff and soft_hold_active:
+        self._butter_ease_handoff = False
+      if self.butter_stop and self._butter_ease_handoff and not self._butter_standstill_confirmed:
         self._butter_ease_n += 1
         try:
-          v_now = float(CS.vEgo)
-        except (TypeError, ValueError):
-          v_now = float("nan")
-        v_lead = float(getattr(_lead, "vLead", float("nan"))) if _lead_on else float("nan")
-        gap = self._butter_ease_gap
-        need = EASE_HOLD_FCW_M if not math.isfinite(gap) else max(EASE_HOLD_FCW_M, gap - EASE_HOLD_PASS_M)
+          v_now, a_now = float(CS.vEgo), float(CS.aEgo)
+          v_lead = float(_lead.vLead) if _lead_on else float("nan")
+          plan_age = float(t_since_plan)
+        except (TypeError, ValueError, AttributeError):
+          v_now = a_now = v_lead = plan_age = float("nan")
+        lead_ok = bool(_lead_on and math.isfinite(_d_rel))
+        self._butter_lost_n = 0 if lead_ok else self._butter_lost_n + 1
         why = None
         if self._butter_ease_n > EASE_HOLD_N:
           why = "time"
-        elif not _lead_on:
+        elif self._butter_lost_n > round(T_LOST / DT_CTRL):
           why = "lead_lost"
-        elif not (_d_rel >= need):
-          why = "gap"
         elif bool(getattr(long_plan, "fcw", False)):
           why = "fcw"
-        elif not (v_now <= self._butter_v_min + EASE_HOLD_ACCEL_V):
-          why = "speeding_up"
-        elif not (v_lead >= EASE_VL_CLOSE):
+        elif not (math.isfinite(v_now) and math.isfinite(a_now) and (math.isfinite(v_lead) or not lead_ok)):
+          why = "sensor"
+        elif bool(CS.brakePressed) or bool(CS.gasPressed):
+          why = "driver"
+        elif not 0.0 <= plan_age <= MAX_PLAN_AGE:
+          why = "plan_old"
+        elif lead_ok and not (v_lead >= EASE_VL_CLOSE):
           why = "lead_closing"
         if why is None:
-          ease_roll_hold = output_accel <= U_EASE_MAX + 1e-6
+          self._roll_catch.observe(a_now)
+          if output_accel <= CATCH_U_LO + 1e-6:
+            ease_roll_hold = True
+            output_accel = self._roll_catch.step(v_now, a_now, _d_rel if lead_ok else None, float(output_accel))
         else:
           self._butter_ease_handoff = False
           self._butter_ease_exit = True
@@ -1192,6 +1196,8 @@ class LongControl:
       if self._stop_ctl is not None:
         stop_u = self._stop_law_accel(active, CS, long_plan, t_since_plan, radarState, output_accel)
       self.stop_law_last = stop_u is not None
+      self._roll_catch = self._stop_ctl.catch if stop_u is not None else None
+      self._butter_lost_n = int(round(self._stop_ctl.t_lost / DT_CTRL)) if stop_u is not None else 0   # goes on in stopping
       self._stop_law_eased = (stop_u is not None and self._stop_ctl.ease_armed
                               and self._stop_ctl.ease_acted and not self._stop_ctl.ease_aborted)
       if stop_u is not None:
