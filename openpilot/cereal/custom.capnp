@@ -58,6 +58,8 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	# Road limit for the C3X sign while no phone navigation is connected, kph: the last sign on the car's own cluster.
 	# 0 = none known (no sign), -1 = this car sends none or a phone is connected (show nRoadLimitSpeed). Display only.
 	vehicleRoadLimit @39 :Int32 = -1;
+	# carrotTlv.beforeTurn that trafficState goes with: a plain green at this light is a go although the route turns left.
+	tlvBeforeTurn @40 :Bool;
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {
@@ -327,6 +329,9 @@ struct CarrotTlv @0xa4f1eb3323f5f582 {
 	# Only a current run of four matching votes at >= 0.75 can supply a
 	# movement. A held indication or an older producer defaults to none.
 	releaseMovement @27 :ReleaseMovement;
+	# The followed light stands at a crossing before the route's left turn: the turn does not count for state,
+	# goAfterRed and releaseMovement of this message. Never together with relevantReleased.
+	beforeTurn @28 :Bool;
 
 	enum ReleaseMovement {
 		none @0;

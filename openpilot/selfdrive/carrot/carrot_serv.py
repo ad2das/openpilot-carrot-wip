@@ -204,6 +204,7 @@ class CarrotServ:
   tlv_release_left = False
   tlv_release_track_id = -1
   tlv_release_clears = 0
+  tlv_before_turn = False   # carrotTlv.beforeTurn of a live detector
   tlv_stop_go = 0
   tlv_fast_go_count = 0
   tlv_last_red_top = None
@@ -616,6 +617,7 @@ class CarrotServ:
     `dets[0]`, which can be an unrelated light on frames where the relevant track
     has no detector match. Coordinates are full-frame pixels."""
     now = time.monotonic()
+    self._update_tlv_before_turn(sm)
     # WHOLE1: H1/H2/H3 exist for the stop line, where the car creeps at 0.3-1.7 m/s
     # (6e1 0.33, 6e3 <= 1.74). At speed a held red would brake for a light the car
     # no longer sees, so gate all three on being slow and off the gas.
@@ -647,6 +649,7 @@ class CarrotServ:
     # together; navi-sourced (src 0) states are not touched.
     if self._update_tlv_highway_gate(now, car_freeway, v_ego):
       self._release_unlatch()
+      self.tlv_before_turn = False
       self.tlv_top_exit = None
       self.tlv_det_support = 0
       if self.traffic_state_src == 1:
@@ -778,7 +781,8 @@ class CarrotServ:
     # would erase a confirmed red and kill the later red->green/left edge,
     # while holding the previous value can never create a start edge.
     if color in (TLV_COLOR_GREEN, TLV_COLOR_LEFT) and (
-        not bool(msg.goAfterRed) or not self._tlv_fresh_source(sm, 'carrotTlv', now, msg.relevantVoteAgeMs * 0.001)):
+        not bool(msg.goAfterRed) or not self._tlv_fresh_source(sm, 'carrotTlv', now, msg.relevantVoteAgeMs * 0.001)
+        or (msg.beforeTurn and self._tlv_left_intent(sm))):   # that go was for going straight on
       if self.traffic_state_src != 1:
         self.tlv_det_support = 0
       return
@@ -857,14 +861,27 @@ class CarrotServ:
     self.tlv_last_yellow = (now, x, y) if ok else None
     return ok
 
+  def _update_tlv_before_turn(self, sm) -> None:
+    """carrotTlv.beforeTurn of a live detector. The route and the blinker here can be newer than the message."""
+    was = self.tlv_before_turn
+    self.tlv_before_turn = bool(
+      self.tlv_detect_mode >= 1 and sm.seen['carrotTlv'] and sm.alive['carrotTlv'] and sm.valid['carrotTlv']
+      and sm['carrotTlv'].beforeTurn and str(getattr(self, "atcType", "")) == "atc left" and not sm['carState'].leftBlinker)
+    # A plain green is no go once the turn counts again: it ends here, not TLV_HOLD_S later.
+    if was and not self.tlv_before_turn and self.traffic_state == 2 and self.traffic_state_src == 1 and self._tlv_left_intent(sm):
+      self._clear_tlv_red()
+
   def _tlv_left_intent(self, sm) -> bool:
     """Left-turn intent, same definition tlvd uses (LEFT_INTENT_ATCTYPES):
-    carState.leftBlinker or carrotMan.atcType in ("turn left", "atc left")."""
+    carState.leftBlinker, or carrotMan.atcType in ("turn left", "atc left")
+    unless the followed light stands before the turn (tlv/before_turn.py)."""
     try:
       if bool(sm['carState'].leftBlinker):
         return True
     except Exception:
       pass
+    if self.tlv_before_turn:
+      return False
     if str(getattr(self, "atcType", "")) in LEFT_INTENT_ATCTYPES:
       return True
     try:
@@ -2224,6 +2241,7 @@ class CarrotServ:
     msg.carrotMan.tlvTopExit = bool(self.tlv_top_exit is not None and self.traffic_state == 1
                                     and self.traffic_state_src == 1)
     msg.carrotMan.tlvRangeM = float(self.tlv_range_m) if self.traffic_state_src == 1 else 0.0
+    msg.carrotMan.tlvBeforeTurn = bool(self.tlv_before_turn)
 
     msg.carrotMan.xPosSpeed = float(v_ego_kph) #float(self.nPosSpeed)
     msg.carrotMan.xPosAngle = float(self.bearing)

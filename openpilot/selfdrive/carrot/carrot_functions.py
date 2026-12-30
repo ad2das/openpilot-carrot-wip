@@ -122,6 +122,7 @@ TLV_KNOWN_RED_S = 5.0  # gas on a suspected red this soon after a confirmed one 
 # non-terminal model-clear runs at standstill during real reds on 44c/44d/44e/
 # 450: 3 runs, max 0.26 s. V1b: a 1.0 s guard removes all simulated false starts.
 # W-GREENFIX1: 1.0 -> 0.6 (still 2.3x the 0.26 s max real-red flicker); 1.0 s added 0.4 s to every start.
+TLV_BEFORE_TURN_START_S = 2.0    # no stop for a light this long after a start before the route's left turn (else 10 s)
 TLV_START_MODEL_CLEAR_S = 0.6
 TLV_RED_VETO_GRACE_S = 3.0  # a TLV red keeps vetoing the model green start through 0/redLikely gaps this long (6e1 169.77)
 TLV_RED_VETO_SLOW_MPS = 3.0  # held/grace veto only while this slow (6e1 0.33, 6e3 1.0-1.4 m/s)
@@ -797,7 +798,9 @@ class CarrotPlanner:
       state_in = int(carrot_man.trafficState)
       src_in = int(getattr(carrot_man, 'trafficStateSrc', 0))
       tlv_src = src_in == 1
-      atc_turn_left = carrot_man.atcType in ["turn left", "atc left"]
+      # A light before the crossing of the route's left turn is passed straight on (tlv/before_turn.py).
+      before_turn = bool(getattr(carrot_man, 'tlvBeforeTurn', False))
+      atc_turn_left = carrot_man.atcType in ["turn left", "atc left"] and not before_turn
       gas = bool(carstate.gasPressed)
       engaged = self._engaged(sm)
       v_stopped = v_ego_kph < TLV_STANDSTILL_MPS * CV.MS_TO_KPH
@@ -825,7 +828,8 @@ class CarrotPlanner:
       if tlv_src and state_in in (1, 4):
         self.tlv_red_seen_t = now_t
       tlv_go = tlv_src and state_in in (2, 3)
-      if tlv_go:
+      # The go before the left turn ends when the turn counts again: the red before it must then hold the car.
+      if tlv_go and not before_turn:
         self.tlv_red_seen_t = -1e9
       red_stamp = getattr(self, 'tlv_red_seen_t', -1e9)
       red_held = (self.trafficState_carrot == 1 and self.trafficState_carrot_src == 1
@@ -847,7 +851,7 @@ class CarrotPlanner:
       green_since = hold.update(now_t, tlv_src and state_in in (2, 3))
       green_override = False
       lead_prob = 1.0
-      if tlv_src and state_in in (2, 3) and self.trafficState_carrot == 1:
+      if tlv_src and state_in in (2, 3) and self.trafficState_carrot == 1 and not before_turn:
         try:
           rs = sm['radarState']
           md = sm['modelV2']
@@ -975,7 +979,8 @@ class CarrotPlanner:
           self.add_event(EventName.trafficSignChanged)
         elif tlv_start_xstate_ok(self.xState, self.trafficLightDetectMode):
           self.xState = XState.e2eCruise
-          self.traffic_starting_count = 10.0 / DT_MDL
+          # The next light is 35 to 110 m ahead there and may be red.
+          self.traffic_starting_count = (TLV_BEFORE_TURN_START_S if before_turn else 10.0) / DT_MDL
 
       self.activeCarrot = carrot_man.activeCarrot
       self.xDistToTurn = carrot_man.xDistToTurn

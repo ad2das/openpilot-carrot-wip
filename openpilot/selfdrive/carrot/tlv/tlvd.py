@@ -38,7 +38,7 @@ from collections import deque
 # spawn child before importing this module; the module level must stay free of
 # os.environ writes so the manager's preimport (process.py:181-187) leaks
 # nothing. main() re-applies setdefaults for direct runs.
-from openpilot.selfdrive.carrot.tlv import backends, board_net, crops, observations, pipeline, range_est, recorder, resources, signs, tracker, widecam
+from openpilot.selfdrive.carrot.tlv import backends, before_turn, board_net, crops, observations, pipeline, range_est, recorder, resources, signs, tracker, widecam
 from openpilot.selfdrive.carrot.tlv.watchdog import STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, SuspendWatchdog
 
 CONNECT_RETRY_S = 0.5
@@ -322,6 +322,8 @@ class TlvRunner:
     # the process total (a missing hook costs 0.0, never a crash).
     self.budget = resources.CpuCreditBudget(cpu_clock=lambda: resources.os_cpu_seconds() + _child_cpu(self.backend))
     self.odo = tracker.EgoOdometry()
+    self.before_turn = before_turn.BeforeTurn()
+    self._range_m = 0.0
     self.last_detect = -float("inf")
     self.last_classify = -float("inf")
     self.skipped_budget = 0
@@ -528,6 +530,7 @@ class TlvRunner:
         observe = self.recorder.begin_frame()
       except Exception:
         observe = False
+    self._update_before_turn(now, focal, width)
     out = self.pipeline.infer(
       view, geom, image_width=width, path_x=path_x, path_y=path_y,
       left_intent=self._left_intent(), now=now, detect=detect, stopped=self._stopped(now),
@@ -649,8 +652,36 @@ class TlvRunner:
     if self.sm.seen["carState"] and bool(self.sm["carState"].leftBlinker):
       return True
     if self.sm.seen["carrotMan"] and str(self.sm["carrotMan"].atcType) in LEFT_INTENT_ATCTYPES:
-      return True
+      return not self._is_before_turn()
     return False
+
+  def _left_turn_ahead_m(self) -> float | None:
+    """Metres to an announced left turn; None once it has begun or with the left blinker on."""
+    sm = self.sm
+    if (sm is None or not sm.seen["carrotMan"] or not sm.seen["carState"] or sm["carState"].leftBlinker
+        or str(sm["carrotMan"].atcType) != "atc left"):
+      return None
+    return float(sm["carrotMan"].xDistToTurn)
+
+  def _last_vote(self) -> int:
+    track = self.pipeline.tracker.track_by_id(self.pipeline.last_track_id) if self.pipeline.last_track_id >= 0 else None
+    return track.votes[-1][1] if track is not None and track.votes else -1
+
+  def _is_before_turn(self) -> bool:
+    """Asked before each inference and for each message, also for one without a new picture."""
+    rule = getattr(self, "before_turn", None)
+    return (rule is not None and rule.on and self._left_turn_ahead_m() is not None
+            and rule.holds(v_ego=self._v_ego_kph() / 3.6, track_id=self.pipeline.last_track_id,
+                           box=self.pipeline.last_relevant_box, vote=self._last_vote()))
+
+  def _update_before_turn(self, now: float, focal_px: float, image_width: float) -> None:
+    pipe = self.pipeline
+    others = [t.box for t in pipe.tracker.tracks
+              if t.track_id != pipe.last_track_id and sum(cls != tracker.LampClass.OFF for _, cls, _ in t.votes) >= 2]
+    self.before_turn.update(
+      now, route_m=self._left_turn_ahead_m(), v_ego=self._v_ego_kph() / 3.6, track_id=pipe.last_track_id,
+      box=pipe.last_relevant_box, range_m=self._range_m, vote=self._last_vote(),
+      others=others, focal_px=focal_px, image_width=image_width)
 
   def _stopped(self, now: float) -> bool:
     # The scheduling speed defaults to zero without carState. A missing
@@ -867,7 +898,8 @@ class TlvRunner:
         h_cam_m=getattr(self, "_calib_height_m", None),
         road_x=road_x, road_z=road_z,
       )
-    out.relevantRangeM = float(rel_range_m)
+    out.relevantRangeM = self._range_m = float(rel_range_m)
+    out.beforeTurn = status == STATUS_RUNNING and self.pipeline.last_track_id >= 0 and self._is_before_turn()
     # W139c: relevant track detector support (last 2.5 s) and cumulative red
     # sustain frames, for the fast-road phantom gate downstream.
     out.relevantDetSupport = int(min(255, max(0, self.pipeline.last_relevant_det_support)))
@@ -878,8 +910,10 @@ class TlvRunner:
     confirmed = (status == STATUS_RUNNING and self.pipeline.last_track_id >= 0
                  and self.pipeline.last_track_id == getattr(self.pipeline, "confirmed_go_track_id", -1))
     left_intent = self._left_intent() if released or confirmed else False
+    # Before the route's left turn only a confirmed green counts: an early release would leave the state red, and that
+    # red would come back when the car has started and the turn counts again.
     out.relevantReleased = bool(
-      released and self.pipeline.last_track_id == self.pipeline.release_track_id
+      released and not out.beforeTurn and self.pipeline.last_track_id == self.pipeline.release_track_id
       and self.pipeline.release_left_intent == left_intent
       and self.pipeline.tracker.go_after_red(self.pipeline.last_track_id, now)
     )
@@ -1080,6 +1114,8 @@ class TlvRunner:
         self.budget.tick(now)
       status, reason = self._status()
       reset = self._update_pipeline_for_status(status, now)
+      if reset:
+        self.before_turn = before_turn.BeforeTurn()
       self._publish(status, reason)
       if self.recorder is not None:
         try:
