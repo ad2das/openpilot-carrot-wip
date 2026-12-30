@@ -1,4 +1,5 @@
 from openpilot.cereal import log
+from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
 from openpilot.selfdrive.carrot.bluetooth.model import CommandReader
@@ -11,6 +12,8 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
+
+ATC_ALONE_SPEED_MIN = 55 * CV.KPH_TO_MS   # below this the driver starts the lane change of a route himself
 
 
 class DesireHelper:
@@ -46,6 +49,7 @@ class DesireHelper:
     self.carrot_cmd_index_last = 0
     self.atc_type = ""
     self.atc_active = 0  # 0: 없음, 1: ATC 동작, 2: 충돌
+    self.atc_alone_side = BLINKER_NONE  # side of a running lane change that ATC started without the driver
 
     # auto lane change
     self.auto_lane_change_enable = False
@@ -269,6 +273,10 @@ class DesireHelper:
       side.lane_line_info_mod not in (0, 5)
     )
 
+    # Without the driver (no blinker, no remote command, no wheel push) ATC starts a lane change only while an exit lane
+    # opens. A free width of one lane is not enough: a road shoulder has it too.
+    atc_alone = atc_enabled and not driver_enabled and self.carrot_lane_change_count <= 0
+
     # auto lane change trigger (기존 로직 유지하되 side 기반)
     auto_lane_change_trigger = False
     if desire_enabled and side is not None and not trailer_maneuver_blocked:
@@ -406,7 +414,7 @@ class DesireHelper:
                            side.lane_line_info_edge_detect or solid_line_blocked or block_released_auto or atc_line_release
               if start_gate:
                 if solid_line_blocked:
-                  if atc_line_release or (torque_applied and not (bsd_active and block_lanechange_bsd)):
+                  if (atc_line_release and not atc_alone) or (torque_applied and not (bsd_active and block_lanechange_bsd)):
                     self.lane_change_state = LaneChangeState.laneChangeStarting
                 elif bsd_active:
                   if torque_applied and (not block_lanechange_bsd):
@@ -419,6 +427,13 @@ class DesireHelper:
                   # 단, object/bzd 막힘은 side.lane_change_available에서 걸림
                   if side.lane_change_available or atc_line_release:
                     self.lane_change_state = LaneChangeState.laneChangeStarting
+                elif atc_alone and not torque_applied:
+                  line_open = side.lane_line_info_mod in (0, 5) and side.lane_line_info_raw // 10 != 2   # not solid, not yellow
+                  if self.atc_type not in ("fork left", "atc left", "turn left") and self.auto_lane_change_enable and \
+                     side.lane_opening and line_open and \
+                     side.edge_available and side.lane_change_available and v_ego >= ATC_ALONE_SPEED_MIN:
+                    self.lane_change_state = LaneChangeState.laneChangeStarting
+                    self.atc_alone_side = blinker_state
                 else:
                   if torque_applied or ((not atc_lane_change_manual_only) and (
                     auto_lane_change_trigger or side.lane_line_info_edge_detect or block_released_auto
@@ -445,8 +460,12 @@ class DesireHelper:
     # timer
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
       self.lane_change_timer = 0.0
+      self.atc_alone_side = BLINKER_NONE
     else:
       self.lane_change_timer += DT_MDL
+      # The lines beside the car change with the lane.
+      self.left.reset_lane_opening()
+      self.right.reset_lane_opening()
 
     # commit last per-side
     self.left.commit_last()
@@ -455,9 +474,12 @@ class DesireHelper:
     self.prev_desire_enabled = desire_enabled
 
     # 반대 방향 토크로 cancel (기존 유지)
+    # The same torque ends the ATC request, and with it the blinker state, so a lane change that ATC started alone keeps
+    # its own side for this.
+    cancel_side = self.atc_alone_side if self.atc_alone_side != BLINKER_NONE else blinker_state
     steering_pressed_cancel = carstate.steeringPressed and (
-      (carstate.steeringTorque < 0 and blinker_state == BLINKER_LEFT) or
-      (carstate.steeringTorque > 0 and blinker_state == BLINKER_RIGHT)
+      (carstate.steeringTorque < 0 and cancel_side == BLINKER_LEFT) or
+      (carstate.steeringTorque > 0 and cancel_side == BLINKER_RIGHT)
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
       self.lane_change_direction = LaneChangeDirection.none

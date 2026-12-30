@@ -27,6 +27,16 @@ SIDE_BSD_RECEDING_MIN_DREL_GAIN = 1.0
 SIDE_BSD_RECEDING_CONFIRM_SEC = 0.25
 SIDE_BSD_RECEDING_MAX_DREL_STEP_BACK = 0.25
 
+# An exit lane opens: the room from the own line to the road edge grows from clearly less than a lane to a lane. A road
+# shoulder keeps its width, and its solid line is seen without a doubt all the time.
+LANE_OPENING_SEC = 3.0          # s, the growth happens within this time
+LANE_OPENING_FROM = 2.1         # m ...
+LANE_OPENING_FROM_FRAMES = 10   # ... for this many frames, not only in a dip
+LANE_OPENING_TO = 2.8           # m ...
+LANE_OPENING_TO_FRAMES = 3      # ... this many frames in a row
+LANE_OPENING_MEDIAN = 5         # frames, against single wrong edges
+LANE_OPENING_LINE_PROB = 0.95   # mean of the own line over the last second
+
 
 @dataclass
 class SideState:
@@ -59,6 +69,13 @@ class SideState:
   lane_line_info_mod: int = 0
   last_lane_line_mod: int = 0
   lane_line_info_edge_detect: bool = False
+
+  # an exit lane opens beside the car
+  edge_queue: deque = field(default_factory=lambda: deque(maxlen=LANE_OPENING_MEDIAN))
+  edge_median_queue: deque = field(default_factory=lambda: deque(maxlen=int(LANE_OPENING_SEC / DT_MDL)))
+  cur_prob_queue: deque = field(default_factory=lambda: deque(maxlen=int(1.0 / DT_MDL)))
+  lane_opening_count: int = 0
+  lane_opening: bool = False
 
   # transitions
   lane_available_last: bool = False
@@ -118,6 +135,27 @@ class SideState:
 
     self.cur_prob = float(cur_prob)
     self.current_lane_missing = self.cur_prob < 0.3
+
+    self._update_lane_opening()
+
+  def _update_lane_opening(self):
+    self.edge_queue.append(self.dist_to_edge)
+    self.cur_prob_queue.append(self.cur_prob)
+    if len(self.edge_queue) == LANE_OPENING_MEDIAN:
+      self.edge_median_queue.append(float(np.median(self.edge_queue)))
+    opening = (len(self.edge_median_queue) > 0 and
+               self.edge_median_queue[-1] >= LANE_OPENING_TO and
+               sum(w <= LANE_OPENING_FROM for w in self.edge_median_queue) >= LANE_OPENING_FROM_FRAMES and
+               sum(self.cur_prob_queue) / len(self.cur_prob_queue) < LANE_OPENING_LINE_PROB)
+    self.lane_opening_count = self.lane_opening_count + 1 if opening else 0
+    self.lane_opening = self.lane_opening_count >= LANE_OPENING_TO_FRAMES
+
+  def reset_lane_opening(self):
+    self.edge_queue.clear()
+    self.edge_median_queue.clear()
+    self.cur_prob_queue.clear()
+    self.lane_opening_count = 0
+    self.lane_opening = False
 
   def update_lane_line_info(self, lane_line_info_raw: int):
     self.lane_line_info_raw = int(lane_line_info_raw)
