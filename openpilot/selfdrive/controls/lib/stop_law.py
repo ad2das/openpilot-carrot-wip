@@ -1,6 +1,8 @@
 """ButterStop stop law for classic-CAN Hyundai/Kia: one continuous decel to the stop point behind a stopped lead.
 
-StopLaw is the decel law. From the speed, the measured accel and the metres left to the stop
+TableLaw is the decel law in use: it reads the decel to aim at from a table over the speed and the needed decel.
+
+StopLaw is the law before it, kept for its tests. From the speed, the measured accel and the metres left to the stop
 point it steers the car to a steady A_H at the moment the ESC standstill timer fires: a soft
 glide while the stop point is far (q < 1), then a latched hold that is never softer than the
 kinematic need. A hold with room left eases on to A_SOFT, because the decel at rest follows the
@@ -61,7 +63,7 @@ A_FLOOR = -0.55      # locked target when latched by V_FLOOR with q < Q_LATCH; n
 A_SOFT = -0.50       # m/s^2, the locked target eases on to this while the room allows ...
 SOFT_M = 1.6         # ... which is while this times the decel needed to the stop point is softer still
 D_SOFT_MIN = 0.0     # m, ... the stop point is still ahead and the lead does not come closer
-U_LOCK_MAX = -0.35   # m/s^2, no softer command once the target is locked
+U_LOCK_MAX = -0.35   # m/s^2, no softer command once the target is locked, and none at all from TableLaw
 FU_REL = 0.12        # m/s^2, band above u_f the release-lag guard keys on
 TH0_SLEW = 0.6       # 1/s, th0 slew limit (applied when SLEW)
 TH1_SLEW = 1.2       # 1/s, th1 slew limit (applied when SLEW)
@@ -84,17 +86,35 @@ EPS_KIN = 0.05          # an armed ease aborts once u_kin drops this far below t
 
 # RollCatch, from the freeze of the command to rest
 CATCH_A_ON = -0.5       # m/s^2, it starts once the car brakes softer than this
-CATCH_T = 0.5           # s, it judges the decel this far ahead, about the lag of the brake
+CATCH_T = 0.4           # s, it judges the decel this far ahead, about the lag of the brake
 CATCH_K = 0.1           # per tick, smoothing of the decel rate it uses for that
-CATCH_A = -0.18         # m/s^2, a car heading for less decel than this gets more brake ...
-CATCH_J = 0.3           # m/s^3, ... this slowly ...
+CATCH_A = -0.16         # m/s^2, a car heading for less decel than this gets more brake ...
+CATCH_J = 0.45          # m/s^3, ... this slowly ...
 CATCH_U = -1.10         # m/s^2, ... down to this command
-CATCH_U_LO = -0.50      # m/s^2, in the stopping state only a command this firm is held
+CATCH_U_LO = -0.35      # m/s^2, in the stopping state only a command this firm is held
 CATCH_D_MIN = 4.0       # m, a lead closer than this or than the rest gap less CATCH_D_PASS ...
 CATCH_D_PASS = 0.3      # m
 CATCH_DV = 0.05         # m/s, ... or a car this much faster than its slowest gets brake at once ...
 CATCH_J_HARD = 0.8      # m/s^3, ... at this rate ...
 CATCH_U_HARD = -1.30    # m/s^2, ... down to this command
+
+# TableLaw, the law in use. T_DECEL[speed][need]: the decel to aim at (m/s^2). Every row may only rise with the need.
+TABLE_LAW = True                              # tests patch this to get StopLaw, the law before it
+T_V = (0.35, 0.6, 0.9, 1.3, 1.8, 2.5)         # m/s
+T_NEED = (0.0, 0.25, 0.5, 0.8, 1.3)           # m/s^2, decel needed to stop T_ROOM past the stop point
+T_DECEL = ((0.25, 0.85, 0.90, 0.90, 1.00),
+           (0.15, 0.70, 0.75, 0.75, 0.80),
+           (0.25, 0.75, 1.00, 1.10, 1.15),
+           (0.25, 0.55, 1.05, 1.20, 1.25),
+           (0.05, 0.15, 1.00, 1.45, 1.95),
+           (0.25, 0.30, 0.40, 1.20, 2.10))
+T_K = (2.3, 1.0, 2.2, 1.6, 1.2, 0.3)          # feedback on the miss of the measured decel, by speed
+T_FB = 0.45                                   # m/s^2, most brake the feedback adds; the brakes answer half a second late
+T_FIRM = 3.0                                  # 1/s, the aim gets firmer by at most this much times the needed decel: gently with room, fast without
+T_ROOM = 0.7                                  # m
+T_DEN_MIN = 0.30                              # m
+T_J_HELD = 1.0                                # m/s^3, how fast the law may still firm the command after the standstill timer
+T_JERK = 1.0                                  # m/s^3, jerk LongControl reports while the law is not firming; the brakes ease in time
 
 
 def dw(v):
@@ -292,6 +312,51 @@ class StopLaw:
     self.u_prev = u
 
 
+def table_decel(v, need):
+  """(decel to aim at, feedback gain) at speed v for the needed decel; bilinear, held at the edges."""
+  i = 0
+  while i < len(T_V) - 2 and v > T_V[i + 1]:
+    i += 1
+  g = min(1.0, max(0.0, (v - T_V[i]) / (T_V[i + 1] - T_V[i])))
+  j = 0
+  while j < len(T_NEED) - 2 and need > T_NEED[j + 1]:
+    j += 1
+  h = min(1.0, max(0.0, (need - T_NEED[j]) / (T_NEED[j + 1] - T_NEED[j])))
+  lo = T_DECEL[i][j] + (T_DECEL[i][j + 1] - T_DECEL[i][j]) * h
+  hi = T_DECEL[i + 1][j] + (T_DECEL[i + 1][j + 1] - T_DECEL[i + 1][j]) * h
+  return lo + (hi - lo) * g, T_K[i] + (T_K[i + 1] - T_K[i]) * g
+
+
+class TableLaw:
+  """Brakes early for about twice the needed decel, so the need shrinks and the brake can ease before rest. Near rest the
+  measured decel leads: too firm a car gets less brake, too soft a car gets more. Same interface as StopLaw; it never locks,
+  so StopCtl's ease stays off."""
+  locked = False
+  th0 = th1 = 0.0
+
+  def __init__(self, a0, u_hist, tol_lock=0.0):
+    self.uh = [float(x) for x in u_hist]
+    if len(self.uh) < ND + 1:
+      raise ValueError("u_hist needs at least ND + 1 samples")
+    self.u_prev = self.uh[-1]
+    self.r = min(0.0, float(a0))
+    self.soft_ok = True
+
+  def step(self, v, a_m, d_stop):
+    need = v * v / (2.0 * max(d_stop - X_CORR + T_ROOM, T_DEN_MIN))
+    decel, k = table_decel(v, need)
+    self.r = max(-decel, self.r - T_FIRM * max(need, 0.2) * DT)
+    u_cmd = min(U_LOCK_MAX, max(U_MIN, (self.r - C) / G + max(-T_FB, k * (self.r - a_m))))
+    lim = DU_LIM * DT
+    self.u_prev += min(lim, max(-lim, u_cmd - self.u_prev))
+    self.uh.append(self.u_prev)
+    if len(self.uh) > 256:
+      del self.uh[:-64]
+    return self.u_prev
+
+  commit = StopLaw.commit
+
+
 CFG = dict(
   GAP=4.8,             # m, final radar gap the law aims at
   T_RADAR=0.135,       # s, radar range lag against wheel odometry
@@ -445,6 +510,7 @@ class StopCtl:
     self.t_late = 0.0        # time the late-approach gate has held
     self.late = False        # this stop started above V_ENTER ...
     self.late_fast = False   # ... and is still above it: the command is never softer than u_plan
+    self.plan_won = False    # u_plan was the firmer one on the last tick
     # telemetry
     self.d_eff = None
     self.d_stop = float("nan")
@@ -533,7 +599,7 @@ class StopCtl:
               and q >= c["Q_ENTER"] and (a_target < 0.0 or not c["NEED_PLAN_BRAKE"])
               and len(self.uh) >= ND + 1 and not self.creep_lock):
         return None
-      self.law = StopLaw(a, self.uh[-UH_KEEP:], c["TOL_LOCK"])
+      self.law = (TableLaw if TABLE_LAW else StopLaw)(a, self.uh[-UH_KEEP:], c["TOL_LOCK"])
       self.catch = RollCatch(c["GAP"])
       self.t_flag = 0.0
       self.frozen = False
@@ -623,6 +689,8 @@ class StopCtl:
         self.u_ease_cap = u_cap
     if self.frozen:
       u = self.catch.step(v, a, d_rel, self.u_out)
+      if TABLE_LAW:      # the brakes follow a firmer command after the timer, a softer one hardly: a bump must not add much
+        u = min(u, max(self.law.step(v, a, d_stop), self.u_out - T_J_HELD * DT))
     elif self.ease_armed and not self.ease_aborted and v < c["V_FLAG"]:
       u, u_law, eased = self.law.ease_blend(v, a, d_stop, min(self.u_ease_cap, u_kin), DU_EASE)
       if u_law > self.u_ease_cap + 1e-9:
@@ -642,11 +710,19 @@ class StopCtl:
       self.n_guard += 1
     # Plan floor: in a late approach (q above Q_PLAN, or started early and still above V_ENTER) the command is never
     # softer than the ordinary path.
-    if (q > c["Q_PLAN"] or self.late_fast) and u_plan < u:
+    self.plan_won = (q > c["Q_PLAN"] or self.late_fast) and u_plan < u
+    if self.plan_won:
       u = u_plan
       self.n_plan += 1
     self.u_out = u
     return u
+
+  def jerk(self, j_plan):
+    """Jerk to report to the car: with the plan's own small one the brakes take twice as long to ease."""
+    if (TABLE_LAW and self.law is not None and self.t_lost == 0.0 and not self.plan_won
+        and self.uh[-1] >= max(self.uh[-11:]) - 0.01):
+      return max(j_plan, T_JERK)
+    return j_plan
 
   def commit(self, u_applied):
     u = float(u_applied)

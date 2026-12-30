@@ -1115,7 +1115,7 @@ def test_law_handoff_is_held_until_standstill(monkeypatch):
 def test_law_handoff_rolling_on_gets_more_brake(monkeypatch):
   s = _law_stopping(monkeypatch, a_ego=-0.1)
   out = s.step(200)
-  assert out[:150] == _ramp(-0.55, -SL.CATCH_J, 150)
+  assert out[:120] == _ramp(-0.55, -SL.CATCH_J, 120)
   assert out[-1] == SL.CATCH_U
   # Slowing again: the command stays where it is.
   s.cs.aEgo = -0.3

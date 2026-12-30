@@ -1361,4 +1361,6 @@ class LongControl:
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     if self._stop_ctl is not None:
       self._stop_ctl.commit(float(self.last_output_accel))
+      if self.stop_law_last:
+        j_target_now = self._stop_ctl.jerk(j_target_now)
     return self.last_output_accel, a_target_ff, j_target_now

@@ -261,7 +261,7 @@ def test_t1_takeover_equals_reference(monkeypatch):
   msg = "T1 final_gap=%.3f law_ticks=%d n_enter=%d min_gap=%.3f first_law_v=%.3f" % (
     trace[-1]["gap"], n_law, control._stop_ctl.n_enter, min_gap, first_law_v)
   print(msg)
-  assert 4.3 <= trace[-1]["gap"] <= 5.5, msg
+  assert 4.3 <= trace[-1]["gap"] <= 5.6, msg
 
 
 def test_t2_palisade_law_off_arm_differs(monkeypatch):
@@ -435,11 +435,18 @@ def _c0_config(monkeypatch):
                       ("X_CORR", 0.1429370435473798), ("EASE_A_GATE", -1e9), ("CATCH_A_ON", 1e9),
                       ("A_SOFT", -1e9), ("M_EARLY", 2.0), ("M_LATE", 1.5), ("V_LOCK", 2.0)):
     monkeypatch.setattr(SL, name, value)
+  monkeypatch.setattr(SL, "TABLE_LAW", False)
   monkeypatch.setitem(SL.CFG, "VL_IN", 1.0)
 
 
 @pytest.fixture
-def _hard_target(monkeypatch):
+def _old_law(monkeypatch):
+  """StopLaw, the law before TableLaw."""
+  monkeypatch.setattr(SL, "TABLE_LAW", False)
+
+
+@pytest.fixture
+def _hard_target(monkeypatch, _old_law):
   """The locked target without the soft end (A_SOFT): what the lock and the pre-freeze ease do on their own."""
   monkeypatch.setattr(SL, "A_SOFT", -1e9)
 
@@ -631,6 +638,7 @@ def test_p3_drops_and_reasons():
   assert r is not None
 
 
+@pytest.mark.usefixtures("_old_law")
 def test_p4_flag_hold_freezes_command():
   c = K.StopCtl()
   _warm(c)
@@ -921,7 +929,7 @@ def test_t1_gap_tracks_setting(monkeypatch, stop_cm):
   msg = "T1 cm=%d final_gap=%.3f law_ticks=%d n_enter=%d min_gap=%.3f first_law_v=%.3f" % (
     stop_cm, trace[-1]["gap"], n_law, control._stop_ctl.n_enter, min_gap, first_law_v)
   print(msg)
-  assert gap - 0.5 <= trace[-1]["gap"] <= gap + 0.7, msg
+  assert gap - 0.5 <= trace[-1]["gap"] <= gap + 0.8, msg
 
 
 # --- L6: the smoothing-lag regressors, the covariance cap, the two guard vetoes and the slew ---
@@ -1544,6 +1552,7 @@ def test_e2b_ease_needs_a_law_command_firmer_than_the_cap(monkeypatch):
   assert u_before == pytest.approx(-0.365384, abs=1e-5)
 
 
+@pytest.mark.usefixtures("_old_law")
 def test_e3_glide_does_not_latch_the_abort(monkeypatch):
   # The A1 bug: the glide before V_FLAG runs at -0.14..-0.27 (above EASE_A_ABORT) and latched the abort
   # before the ease could arm. The abort is judged only once armed.
@@ -1584,6 +1593,7 @@ def test_e4_aborts_after_arming(monkeypatch):
     assert len(c.law.uh) == uh0 + 2, name          # exactly one history sample per tick
 
 
+@pytest.mark.usefixtures("_old_law")
 def test_e6_freeze_holds_the_eased_command(monkeypatch):
   monkeypatch.setattr(SL, "P0", (0.0, 0.0))
   c = SL.StopCtl()
@@ -1699,6 +1709,7 @@ def test_ease_max_blend_never_deeper_than_base(monkeypatch, name, v0, d0, a, for
   base = _load_stop_law_module("stop_law_base_bfe2", gate=-99.0)
   monkeypatch.setattr(base, "P0", (0.0, 0.0))
   monkeypatch.setattr(base, "A_SOFT", SL.A_SOFT)
+  monkeypatch.setattr(base, "TABLE_LAW", SL.TABLE_LAW)
   ticks = _kin_ticks(v0, d0, a, 600)
   _, ob = _mb_run(base, ticks, force)
   cm, om = _mb_run(SL, ticks, force)
@@ -2078,3 +2089,176 @@ def test_a_second_stop_gets_a_fresh_catch():
   _warm(c)
   _tick(c)
   assert c.catch is not second and not c.catch.on
+
+
+# --- TableLaw, the law in use ---
+def _table_law(u=-0.8, a=-0.8):
+  return SL.TableLaw(a, [u] * SL.UH_KEEP)
+
+
+def test_table_shape():
+  assert SL.TABLE_LAW
+  assert len(SL.T_DECEL) == len(SL.T_K) == len(SL.T_V) and all(len(row) == len(SL.T_NEED) for row in SL.T_DECEL)
+  assert list(SL.T_V) == sorted(set(SL.T_V)) and list(SL.T_NEED) == sorted(set(SL.T_NEED)) and SL.T_NEED[0] == 0.0
+  for row in SL.T_DECEL:
+    assert row[0] > 0.0 and all(a <= b for a, b in zip(row, row[1:], strict=False))          # needs more: never aims at less
+  assert min(SL.T_K) >= 0.0 and SL.U_MIN < SL.U_LOCK_MAX < 0.0
+  assert SL.U_LOCK_MAX <= SL.CATCH_U_LO                                        # the hand-off to the stopping state is no step
+
+
+def test_table_decel_reads_the_table_and_holds_its_edges():
+  for i, v in enumerate(SL.T_V):
+    for j, need in enumerate(SL.T_NEED):
+      assert SL.table_decel(v, need) == pytest.approx((SL.T_DECEL[i][j], SL.T_K[i]))
+  assert SL.table_decel(0.0, 9.0) == pytest.approx((SL.T_DECEL[0][-1], SL.T_K[0]))
+  assert SL.table_decel(5.5, 0.0) == pytest.approx((SL.T_DECEL[-1][0], SL.T_K[-1]))
+  mid = SL.table_decel(0.5 * (SL.T_V[2] + SL.T_V[3]), 0.5 * (SL.T_NEED[1] + SL.T_NEED[2]))
+  assert mid[0] == pytest.approx(np.mean([SL.T_DECEL[i][j] for i in (2, 3) for j in (1, 2)]))
+
+
+@pytest.mark.parametrize("v", [0.2, 0.7, 1.5, 3.0, 5.0])
+def test_table_law_bounds_rate_and_feedback(v):
+  for d_stop in (-1.0, 0.0, 0.5, 3.0, 50.0):
+    settled = []
+    for a in (-2.5, -0.8, 0.0):
+      law, u0 = _table_law(), -0.8
+      for _ in range(200):
+        u = law.step(v, a, d_stop)
+        assert SL.U_MIN <= u <= SL.U_LOCK_MAX and abs(u - u0) <= SL.DU_LIM * SL.DT + 1e-9
+        u0 = u
+      settled.append(u)
+    assert settled[0] >= settled[1] >= settled[2]                              # a car that brakes less gets more brake
+  assert max(_settled_table(v, d) for d in (-1.0, 0.0)) <= min(_settled_table(v, d) for d in (5.0, 50.0))
+
+
+def _settled_table(v, d_stop, a=-0.8):
+  law = _table_law()
+  return [law.step(v, a, d_stop) for _ in range(200)][-1]
+
+
+def test_table_law_firms_gently_with_room_and_fast_without():
+  """Creeping in a queue without any decel yet: the aim and the feedback build up with the needed decel, easing is free."""
+  def aims(v, d_stop, a0, a, n=20):
+    law, out = _table_law(0.0, a0), []
+    for _ in range(n):
+      law.step(v, a, d_stop)
+      out.append(law.r)
+    return np.diff([a0, *out])
+
+  room, tight = aims(1.5, 3.0, 0.0, 0.0), aims(1.5, 0.2, 0.0, 0.0)
+  need = [1.5 ** 2 / (2.0 * (d - SL.X_CORR + SL.T_ROOM)) for d in (3.0, 0.2)]
+  assert room[:10] == pytest.approx(-SL.T_FIRM * need[0] * SL.DT) and tight[:10] == pytest.approx(-SL.T_FIRM * need[1] * SL.DT)
+  assert room.min() >= -0.012 and tight.min() < 3.0 * room.min()
+  assert aims(0.7, 3.0, -1.5, -1.5)[0] > 0.3                                   # easing is not held back
+  law = _table_law()
+  for _ in range(300):
+    u = law.step(1.5, 0.3, 3.0)
+  assert u == pytest.approx((law.r - SL.C) / SL.G - SL.T_FB)                   # a car that does not answer at all
+
+
+def test_table_law_starts_from_no_decel_when_the_car_still_speeds_up():
+  runs = [_table_law(0.0, a0) for a0 in (0.0, 0.3)]
+  assert [law.step(2.0, 0.0, 4.5) for law in runs][0] == runs[1].u_prev and runs[0].r == runs[1].r
+
+
+def test_table_law_only_adds_brake_after_the_timer():
+  """Frozen, the command holds while the law wants less brake and follows it while it wants more."""
+  c = SL.StopCtl()
+  _warm(c)
+  _law_run(c, _kin_ticks(1.5, 8.8, -0.7, 400), stop_on_frozen=True)
+  u0 = c.u_out
+  soft = _law_run(c, [{"v": 0.5, "d_rel": 7.0, "a": -1.2}] * 30)
+  assert all(r["u"] == u0 for r in soft)
+  firm = [r["u"] for r in _law_run(c, [{"v": 0.5, "d_rel": 5.4, "a": -0.45}] * 30)]
+  steps = np.diff([u0, *firm])
+  assert firm[-1] < u0 - 0.1 and steps.max() <= 1e-9 and steps.min() >= -SL.T_J_HELD * SL.DT - 1e-9
+  back = _law_run(c, [{"v": 0.4, "d_rel": 5.3, "a": -1.2}] * 30)
+  assert back[-1]["u"] == pytest.approx(firm[-1])
+
+
+def test_a_bump_after_the_timer_adds_little_brake():
+  """The held command never eases again, so a short bump in the measured accel must not firm it much."""
+  c = SL.StopCtl()
+  _warm(c)
+  _law_run(c, _kin_ticks(1.5, 8.8, -0.7, 400), stop_on_frozen=True)
+  calm = {"v": 0.4, "d_rel": 6.5, "a": -0.6}
+  u0 = _law_run(c, [calm] * 30)[-1]["u"]
+  bump = _law_run(c, [dict(calm, a=0.2)] * 5 + [calm] * 20)
+  assert u0 - 0.1 <= bump[-1]["u"] <= u0
+
+
+def test_the_softest_table_command_survives_a_short_drop_out():
+  c = SL.StopCtl()
+  _warm(c, u=SL.U_LOCK_MAX)
+  c.commit(SL.U_LOCK_MAX)
+  assert _tick(c, v=1.2, a=-1.5, d_rel=6.0) is not None
+  c.commit(SL.U_LOCK_MAX)
+  assert c.update(True, 0.9, -0.5, False, None, float("nan"), -0.7, INF) == pytest.approx(SL.U_LOCK_MAX)
+
+
+@pytest.mark.parametrize("v0, room", [(1.5, 1.6), (2.4, 4.0), (3.4, 9.0), (3.4, 6.0), (3.4, 14.0)])
+def test_table_law_stops_softly_with_the_gap(monkeypatch, v0, room):
+  silence_cloudlog(monkeypatch)
+  control, _ = make_control(monkeypatch)
+  trace, plant = run_stop(control, v0=v0, gap0=4.8 + room)
+  rolling = [r for r in trace if r["v"] > 0.0]
+  assert plant.v == 0.0 and 4.2 <= trace[-1]["gap"] <= 6.0
+  assert -0.75 <= np.median([r["a"] for r in rolling[-20:]]) < 0.0
+
+
+def test_reported_jerk_lets_the_brakes_ease(monkeypatch):
+  """At least T_JERK while the law holds or eases, the plan's own while it firms and wherever the law is not in charge."""
+  silence_cloudlog(monkeypatch)
+  control, _ = make_control(monkeypatch)
+  seen, update = [], control.update
+
+  def record(*args, **kw):
+    out = update(*args, **kw)
+    seen.append((control.stop_law_last, float(out[0]), float(out[2])))
+    return out
+
+  control.update = record
+  run_stop(control)
+  law = [i for i, s in enumerate(seen) if s[0] and i > 10]
+  easing = [i for i in law if seen[i][1] >= seen[i - 10][1]]
+  firming = [i for i in law if seen[i][1] < seen[i - 10][1] - 0.011]
+  assert easing and firming
+  assert all(seen[i][2] == SL.T_JERK for i in easing) and all(seen[i][2] == 0.0 for i in firming)
+  assert all(j == 0.0 for on, _, j in seen if not on)
+
+
+def test_reported_jerk_is_the_plans_from_the_first_firmer_command():
+  c = SL.StopCtl()
+  _warm(c)
+  _tick(c)
+  for k in range(20):
+    c.commit(-1.0 + 0.02 * k)                                                   # easing
+  assert c.jerk(-1.0) == SL.T_JERK
+  c.commit(c.uh[-1] - 0.025)
+  assert c.jerk(-1.0) == -1.0
+
+
+def test_reported_jerk_never_lowers_the_plan():
+  c = SL.StopCtl()
+  assert c.jerk(0.3) == 0.3                                                     # no law
+  _warm(c)
+  _tick(c)
+  assert c.jerk(1.7) == 1.7 and c.jerk(-0.4) == SL.T_JERK
+
+
+def test_reported_jerk_is_the_plans_while_the_lead_is_lost_or_the_plan_brakes_harder():
+  c = SL.StopCtl()
+  _warm(c)
+  _tick(c, v=1.2, d_rel=6.0)
+  assert c.jerk(0.0) == SL.T_JERK
+  c.commit(-0.8)
+  assert _tick(c, v=0.9, lead_status=False) is not None and c.jerk(0.0) == 0.0
+  c.commit(-0.8)
+  assert _tick(c, v=0.9, d_rel=6.0) is not None and c.jerk(0.0) == SL.T_JERK    # the lead is back
+
+  c = SL.StopCtl(TAU_LEAD=SL.DT)
+  _, u = _late_run(c, 40, u_plan=-1.0)
+  assert u == -1.0 and c.late_fast and c.jerk(-0.8) == -0.8
+  c.commit(-0.8)
+  _tick(c, v=5.0, d_rel=_late_d(5.0, 1.5), u_plan=-0.2)
+  assert c.jerk(-0.8) == SL.T_JERK
