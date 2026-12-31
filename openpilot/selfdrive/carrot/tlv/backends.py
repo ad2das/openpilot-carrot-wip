@@ -521,7 +521,7 @@ def _remove_stale_dsp_shm(shm_dir: str, own_pid: int) -> list[str]:
     return removed
   for name in names:
     parts = name.split("_")
-    if len(parts) != 4 or parts[:2] != ["tlv", "snpe"] or parts[3] not in ("in", "out"):
+    if len(parts) != 4 or parts[0] != "tlv" or parts[1] not in ("snpe", "cars") or parts[3] not in ("in", "out"):
       continue
     try:
       pid = int(parts[2])
@@ -558,6 +558,12 @@ class DspBackend:
 
   name = "dsp"
   output_names: tuple[str, ...] = DSP_HEAD_ORDER
+  # What another network on the same server changes (cars.CarBackend)
+  dlc = DSP_DLC
+  shm_name = "snpe"
+  ready_timeout_s = DSP_READY_TIMEOUT_S
+  frame_timeout_s: float | None = None   # DSP_FRAME_TIMEOUT_S
+  after_failure = "using the onnx CPU detector"
 
   def __init__(self, model_path: str, *, runtime: str = "dsp", server_cmd: str | None = None,
                command_prefix=(), fallback_factory=None) -> None:
@@ -590,8 +596,8 @@ class DspBackend:
       raise BackendError(f"heads spec mismatch: {DSP_HEADS}")
     shm_dir = _dsp_shm_dir()
     _remove_stale_dsp_shm(shm_dir, os.getpid())
-    self._in_path = os.path.join(shm_dir, f"tlv_snpe_{os.getpid()}_in")
-    self._out_path = os.path.join(shm_dir, f"tlv_snpe_{os.getpid()}_out")
+    self._in_path = os.path.join(shm_dir, f"tlv_{self.shm_name}_{os.getpid()}_in")
+    self._out_path = os.path.join(shm_dir, f"tlv_{self.shm_name}_{os.getpid()}_out")
     self._create_shm(self._in_path, DSP_IN_BYTES)
     self._create_shm(self._out_path, DSP_OUT_BYTES)
     self._in_map = np.memmap(self._in_path, dtype=np.uint8, mode="r+", shape=(DSP_IN_BYTES,))
@@ -620,7 +626,7 @@ class DspBackend:
 
   def _start_server(self) -> None:
     server = self.server_cmd or ensure_dsp_server()
-    cmd = [*self.command_prefix, server, "--dlc", DSP_DLC, "--runtime", self.runtime,
+    cmd = [*self.command_prefix, server, "--dlc", self.dlc, "--runtime", self.runtime,
            "--in", self._in_path, "--out", self._out_path]
     log_path = self._log_path()
     _cap_server_log(log_path)
@@ -724,8 +730,9 @@ class DspBackend:
 
   def child_cpu_seconds(self) -> float:
     """Total CPU of the live server plus every server already reaped."""
+    reaped = self._reaped_cpu   # first: the cars end their server in a thread, and its seconds must not count twice
     live = self._proc_cpu(self._proc.pid) if self._proc is not None else 0.0
-    return self._reaped_cpu + live
+    return reaped + live
 
   def _close_shm(self) -> None:
     for attr in ("_in_map", "_out_map"):
@@ -769,7 +776,7 @@ class DspBackend:
   def warmup(self) -> None:
     try:
       self._start_server()
-      line = self._readline(DSP_READY_TIMEOUT_S)
+      line = self._readline(self.ready_timeout_s)
       if line is None:
         raise BackendError("no READY line")
       parts = line.split()
@@ -781,7 +788,7 @@ class DspBackend:
       # switched to the warm fallback, so it is not raised again.
       self.infer(np.zeros(DSP_IN_SHAPE, dtype=np.uint8))
     except Exception as exc:  # noqa: BLE001 - every DSP failure falls back
-      print(f"tlvd: dsp backend unavailable ({exc}); using the onnx CPU detector", flush=True)
+      print(f"tlvd: dsp backend unavailable ({exc}); {self.after_failure}", flush=True)
       try:
         self._switch_to_fallback(exc)
       except Exception as fallback_exc:  # noqa: BLE001
@@ -804,14 +811,14 @@ class DspBackend:
     try:
       self._proc.stdin.write(f"RUN {seq}\n".encode())
       self._proc.stdin.flush()
-      line = self._readline(DSP_FRAME_TIMEOUT_S)
+      line = self._readline(self.frame_timeout_s or DSP_FRAME_TIMEOUT_S)
       if line is None:
         raise BackendError("no reply (timeout or EOF)")
       parts = line.split(None, 2)
       if not parts or parts[0] != "OK" or len(parts) < 2 or parts[1] != str(seq):
         raise BackendError(line.strip() or "empty reply")
     except Exception as exc:  # noqa: BLE001 - one bad reply retires the DSP path
-      print(f"tlvd: dsp frame failed ({exc}); using the onnx CPU detector", flush=True)
+      print(f"tlvd: dsp frame failed ({exc}); {self.after_failure}", flush=True)
       self._switch_to_fallback(exc)
       return self._fallback.infer(model_input)
     flat = np.array(self._out_map)

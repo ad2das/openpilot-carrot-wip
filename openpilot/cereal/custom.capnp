@@ -336,6 +336,14 @@ struct CarrotTlv @0xa4f1eb3323f5f582 {
 	beforeTurn @28 :Bool;
 	# The relevant track is a standing signal: its pictures look like one and it comes closer as a standing object does.
 	relevantProven @29 :Bool;
+	# Cars far ahead in the far view, full-frame pixels, cls 0. radard uses them for the lane of far radar cars
+	# (car_sight.py). A message with a new look has the id of its road camera frame, every other message has 0 and no boxes.
+	carFrameId @30 :UInt32;
+	cars @31 :List(Det);
+	carsMs @32 :Float32;
+	carsX0 @33 :Float32;	# left and top edge of the 640 x 320 view: a box on an edge is cut off
+	carsY0 @34 :Float32;
+	carsLight @35 :Float32;	# mean of the view, 0 to 255; below 30 it is dark
 
 	enum ReleaseMovement {
 		none @0;

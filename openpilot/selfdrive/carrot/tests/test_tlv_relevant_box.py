@@ -8,12 +8,13 @@ from types import SimpleNamespace
 import pytest
 
 from openpilot.cereal import messaging
-from openpilot.selfdrive.carrot.tlv import pipeline, tlvd, tracker
+from openpilot.selfdrive.carrot.tlv import cars, pipeline, tlvd, tracker
 
 
 def _make_publish_runner(last_track_id, last_relevant_box, votes=None, proven=False):
   runner = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
   runner.last_view = "far"
+  runner.cars = cars.CarFinder()
   runner.dropped = 0
   runner.skipped_budget = 0
   runner.budget = SimpleNamespace(credit=0.5, duty=0.0, estimate_ms=lambda _k: 1.0)

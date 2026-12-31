@@ -70,3 +70,20 @@ return one `heads` output `[1,273000]` that `tl_detector_r8s50a40_heads.json` sp
 | `tl_detector_r8s50a40_f32.dlc` | `data/wsnpe6/det_f32.dlc` (float, 2,360,359 B) | SNPE 1.68 converter, float (unquantized) | 04b1d6845a40ed62fe393c2fdc363b999ee2739b1ee78d302b986679ad7ef25a |
 | `tl_detector_r8s50a40_q.dlc` | `data/wsnpe6/det_q140a.dlc` (int8, 764,552 B) | SNPE 1.40.0.2130 | 996b7086bc27f274cadab97362e0632e2d104749ff66fa6b7eaad458d9b37367 |
 | `tl_detector_r8s50a40_heads.json` | `data/wsnpe6/heads.json` (273000-float head split) | — | c3f82afb9917db156fd36967f63d062a740d89c5a07cfcd7582b32283c8e3966 |
+
+## Car detector
+
+`car_detector_q.dlc` (int8, sha256 21aaa4b5cbaaa367c2082fb1c86180a5abb0739bd201c11a972c061e574a216f, SNPE 1.40.0.2130) finds cars far ahead in the far view the light detector has
+just looked at. `cars.py` runs it in a server of its own, `radar_motion/car_sight.py` uses the boxes for the lane of far
+radar cars. Same architecture, input and output heads as the light detector (0.56 M parameters, one class).
+
+- Trained for 20,000 steps on 31,275 photos of 138 drives of both cars (10-15 to 12-30). The boxes come from yolo11m on the
+  photo enlarged twice; at night, where it misses far cars, also from near cars shrunk to the size of far ones.
+- 63 other drives, cars the radar had in our lane or the next one, found at 100-125 / 125-150 / 150-205 m:
+  84 / 80 / 80 % by day, 74 / 67 / 62 % at night. Median error of the side 0.3 / 0.4 / 0.5 to 0.7 m; the radar is 0.5 to 1.9 m off there.
+- With the whole rule on these drives (2,201 km, a photo every 1.1 s, the car looks every 0.4 s) the slow-down for 61 cars starts
+  earlier than by the radar alone while engaged, without a pedal or a blinker. By eye on the photos 56 are in our lane, 1 is not,
+  4 are unclear. The int8 network leaves out one of the unclear ones.
+- The K5 has too few recordings in the dark (10 cases, 6 to 7 right). `radard_dpath.min_picture_light` keeps its pictures out
+  there, the boxes are in the log. Use them to prove it before that limit goes.
+- 9,000 further steps with more night labels found 77 / 75 / 68 % at night and changed nothing in the drives.

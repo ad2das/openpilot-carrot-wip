@@ -38,7 +38,7 @@ from collections import deque
 # spawn child before importing this module; the module level must stay free of
 # os.environ writes so the manager's preimport (process.py:181-187) leaks
 # nothing. main() re-applies setdefaults for direct runs.
-from openpilot.selfdrive.carrot.tlv import backends, before_turn, board_net, crops, observations, pipeline, range_est, recorder, resources, signs, tracker, widecam
+from openpilot.selfdrive.carrot.tlv import backends, before_turn, board_net, cars, crops, observations, pipeline, range_est, recorder, resources, signs, tracker, widecam
 from openpilot.selfdrive.carrot.tlv.watchdog import STATUS_BASELINE, STATUS_RUNNING, STATUS_SUSPENDED, SuspendWatchdog
 
 CONNECT_RETRY_S = 0.5
@@ -221,7 +221,7 @@ class TlvRunner:
     self.classifier_error = ""
     self.runtime_name = ""
     self.dsp_error = ""
-    self._logged_runtime: str | None = None
+    self._logged_runtime: tuple[str, str] | None = None
     # W129: vision is always on while tlvd runs (gated by TrafficLightDetectMode
     # in the manager); the mode toggle no longer exists.
     is_tici = _host_is_tici()
@@ -277,8 +277,21 @@ class TlvRunner:
       except Exception as fallback_exc:
         self.backend_error = f"fallback failed after onnx error ({reason}): {fallback_exc!r}"
 
+    self.cars = cars.CarFinder()
+    if name == "dsp" and is_tici:
+      self.cars.start(resources.read_mem_available_bytes(PROC_MEMINFO))
     try:
-      self.backend, self.decoder, self.classifier, self.classifier_error = _build_backend(name)
+      built = None
+      try:
+        built = _build_backend(name)
+      except Exception:
+        if not self.cars.lights_lost(wait=True):
+          raise
+      if built is not None and getattr(built[0], "active", None) != "dsp" and self.cars.lights_lost(wait=True):
+        built[0].close()
+        built = None
+      # Whatever failed beside the cars gets one more try without them.
+      self.backend, self.decoder, self.classifier, self.classifier_error = built or _build_backend(name)
       self.runtime_name = name
     except NotImplementedError as exc:
       self.backend_error = str(exc)
@@ -320,7 +333,7 @@ class TlvRunner:
     # baseline is taken at creation, so warm-up CPU is never charged to frames.
     # WSNPE13: the SNPE server is a separate process, so its CPU is added to
     # the process total (a missing hook costs 0.0, never a crash).
-    self.budget = resources.CpuCreditBudget(cpu_clock=lambda: resources.os_cpu_seconds() + _child_cpu(self.backend))
+    self.budget = resources.CpuCreditBudget(cpu_clock=lambda: resources.os_cpu_seconds() + _child_cpu(self.backend) + _child_cpu(self.cars))
     self.odo = tracker.EgoOdometry()
     self.before_turn = before_turn.BeforeTurn()
     self._range_m = 0.0
@@ -358,6 +371,7 @@ class TlvRunner:
     self.dropped = 0
     self.processed = 0
     self.last_view = "far"
+    self._geom: crops.ViewGeometry | None = None   # of the picture in the workspace
     self._horizon_y: float | None = None
     self._calib_rpy = None
     self._calib_height_m: float | None = None
@@ -469,6 +483,7 @@ class TlvRunner:
 
   def _process_frame(self, frame, *, kind: str, v_ego_kph: float) -> tuple[pipeline.FrameOutput, crops.ViewGeometry, str, bool, float] | None:
     detect = kind == "detect"
+    self._geom = None
     width, height = frame.width, frame.height
     focal = crops.focal_px_for_width(width)
     horizon = self._update_horizon()
@@ -520,6 +535,7 @@ class TlvRunner:
     if packet_id is not None and getattr(frame, "frame_id", packet_id) != packet_id:
       raise ValueError("recycled road camera buffer")
     del frame, data
+    self._geom = geom if width == cars.FRAME_WIDTH else None
 
     now = time.monotonic()
     if self._live_camera:
@@ -592,6 +608,19 @@ class TlvRunner:
       state_conf=float(out.state_conf),
       red_likely=bool(out.red_likely),
     )
+
+  def _look_for_cars(self, now: float, kind: str | None) -> None:
+    """After the publish, on the picture the light detector has just seen, and only with processor time to spare."""
+    if getattr(self.backend, "active", None) != "dsp":
+      self.cars.lights_lost()
+    if not self.cars.on:
+      return
+    if self._mem.suspend_reason is not None:
+      self.cars.close(self._mem.suspend_reason, wait=False)
+    elif (kind == "detect" and self.last_view == "far" and self._geom is not None and self._status()[0] == STATUS_RUNNING
+          and self.cars.due(now, self._v_ego_kph(), time.monotonic() - now)
+          and self.budget.credit_now() >= cars.SPARE_CREDIT_S):
+      self.cars.look(now, self.pipeline.preprocess.model_input, self._geom, int(self._last_camera_id or 0))
 
   def _offer_wide(self, now: float, looked: bool) -> None:
     """One wide-camera photo of a light, after the publish and only with processor time to spare: standing at a
@@ -945,6 +974,10 @@ class TlvRunner:
     out.relevantVoteCls = int(vote_cls)
     out.relevantVoteProb = float(vote_prob)
     out.relevantVoteAgeMs = int(vote_age_ms)
+    out.carFrameId, seen, out.carsMs, out.carsX0, out.carsY0, out.carsLight = self.cars.take()
+    out.init("cars", len(seen))
+    for car, (x1, y1, x2, y2, score) in zip(out.cars, seen, strict=True):
+      car.x1, car.y1, car.x2, car.y2, car.score = x1, y1, x2, y2, score
     self.pub.send("carrotTlv", msg)
     # Record only the first publish for this inference. Repeated publishes
     # may legitimately change the release flags as votes expire.
@@ -1030,13 +1063,13 @@ class TlvRunner:
     9), and stdout is not uploaded: AGNOS 20.8 dropped libcdsprpc.so and three
     drives ran like that with no trace of the reason."""
     runtime = getattr(self.backend, "active", None) or self.runtime_name or "none"
-    if runtime == self._logged_runtime:
+    if (runtime, self.cars.state) == self._logged_runtime:
       return
-    self._logged_runtime = runtime
+    self._logged_runtime = runtime, self.cars.state
     from openpilot.common.swaglog import cloudlog
     reason = str(getattr(self.backend, "fallback_reason", "") or self.dsp_error or self.backend_error)[:1200]
     # event() logs at error level whenever the key `error` is present.
-    cloudlog.event("tlvDetectorRuntime", runtime=runtime, reason=reason, **({"error": True} if reason else {}))
+    cloudlog.event("tlvDetectorRuntime", runtime=runtime, reason=reason, cars=self.cars.state[:300], **({"error": True} if reason else {}))
 
   def _frame_rate(self, kind: str, now: float) -> float:
     """Frames per second of `kind` over the last STATS_INTERVAL_S seconds."""
@@ -1194,6 +1227,11 @@ class TlvRunner:
 
       self._publish_tick(now, frame, kind)
       try:
+        self._look_for_cars(now, kind)
+      except Exception as exc:
+        self.cars.close(repr(exc), wait=False)
+        self._log_error(f"tlvd: cars error: {exc!r}", now)
+      try:
         self._offer_wide(now, kind is not None)
       except Exception as exc:
         self._log_error(f"tlvd: wide photo error: {exc!r}", now)
@@ -1256,7 +1294,7 @@ def main() -> None:
     close_recorder = getattr(runner, "close_recorder", None)
     if close_recorder is not None:
       close_recorder()
-    for component in (getattr(runner, "backend", None), getattr(runner, "classifier", None)):
+    for component in (getattr(runner, "cars", None), getattr(runner, "backend", None), getattr(runner, "classifier", None)):
       close_fn = getattr(component, "close", None)
       if close_fn is not None:
         try:

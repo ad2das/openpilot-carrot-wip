@@ -19,10 +19,15 @@ import time
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.carrot.tlv import backends, cdsp_listener
+from openpilot.selfdrive.carrot.tlv import backends, cars, cdsp_listener
 
 IN_BYTES = 320 * 640 * 3
 OUT_FLOATS = 273000
+
+
+@pytest.fixture(autouse=True)
+def no_car_network(monkeypatch):
+  monkeypatch.setattr(cars.CarBackend, "dlc", "")   # beside the lights: test_tlv_cars.py
 
 
 def _heads_spec() -> dict:
@@ -732,12 +737,13 @@ def test_d21_runtime_changes_reach_the_drive_log_once(monkeypatch):
   runner = object.__new__(TlvRunner)
   runner.backend = SimpleNamespace(active="dsp", fallback_reason="")
   runner.runtime_name, runner.dsp_error, runner.backend_error, runner._logged_runtime = "dsp", "", "", None
+  runner.cars = cars.CarFinder()
   runner._log_detector_runtime()
   runner._log_detector_runtime()
   runner.backend = SimpleNamespace(active="cpu_fallback", fallback_reason=backends.BackendError("ERR init runtime_unavailable"))
   runner._log_detector_runtime()
   runner._log_detector_runtime()
   assert events == [
-    ("tlvDetectorRuntime", {"runtime": "dsp", "reason": ""}),
-    ("tlvDetectorRuntime", {"runtime": "cpu_fallback", "reason": "ERR init runtime_unavailable", "error": True}),
+    ("tlvDetectorRuntime", {"runtime": "dsp", "reason": "", "cars": "off: "}),
+    ("tlvDetectorRuntime", {"runtime": "cpu_fallback", "reason": "ERR init runtime_unavailable", "cars": "off: ", "error": True}),
   ]

@@ -7,7 +7,7 @@ from collections import deque
 import pytest
 
 from openpilot.cereal import messaging
-from openpilot.selfdrive.carrot.tlv import resources, tlvd, tracker
+from openpilot.selfdrive.carrot.tlv import cars, resources, tlvd, tracker
 
 DURATION = 120.0
 LONG_DURATION = 600.0
@@ -341,6 +341,7 @@ def test_choose_frame_kind_far_only_still_saves_for_overdue_detector():
 def test_publish_fills_credit_telemetry(monkeypatch):
   runner = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
   runner.last_view = "far"
+  runner.cars = cars.CarFinder()
   runner.dropped = 5
   runner.skipped_budget = 7
   runner.budget, _clocks = make_budget()
