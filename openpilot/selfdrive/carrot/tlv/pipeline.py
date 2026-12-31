@@ -718,7 +718,7 @@ class FramePipeline:
     heads = []
     for track, _, _ in lights:
       distance = tracker.track_distance_m(track, view_args["odo"])
-      right = tracker.lateral_offset_m(track.cx, view_args["image_width"], track.focal_px, distance)
+      right = tracker.lateral_offset_m(track.cx, view_args["image_width"], track.focal_px, distance, view_args["ahead_x"])
       if 2.0 <= distance <= LEFT_TURN_MAX_M and 0.0 < right <= LEFT_TURN_LATERAL_M:
         heads.append((distance, right, track))
     return heads

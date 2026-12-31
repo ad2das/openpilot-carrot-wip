@@ -9,6 +9,7 @@ from openpilot.selfdrive.carrot import carrot_serv
 from openpilot.selfdrive.carrot.carrot_functions import TrafficState, XState
 from openpilot.selfdrive.carrot.tests.test_tlv_fusion import FakeSM, carrot_man_message, gate_sm, planner_for_gate, tlv_message
 from openpilot.selfdrive.carrot.tests.test_tlv_green_release import _fast_publish, _fast_serv, _fast_sm
+from openpilot.selfdrive.carrot.tests.test_tlv_recorder import FakeParams
 from openpilot.selfdrive.carrot.tests.test_tlv_relevant_box import _make_publish_runner
 from openpilot.selfdrive.carrot.tlv import tlvd
 from openpilot.selfdrive.carrot.tlv.before_turn import BeforeTurn
@@ -26,7 +27,7 @@ def look(rule, now, route=125.0, light=26.0, v=0.0, track=1, vote=LampClass.RED,
   others = [] if beyond is None else [box(beyond, beyond_side, y=250.0)]
   followed = kw.get("box", None if light is None else box(light, kw.get("side", 0.0)))
   return rule.update(now, route_m=route, v_ego=v, track_id=track if followed is not None else -1, box=followed, range_m=fused,
-                     vote=int(vote), others=kw.get("others", others), focal_px=FOCAL, image_width=WIDTH)
+                     vote=int(vote), others=kw.get("others", others), focal_px=FOCAL, ahead_x=kw.get("ahead_x", 0.5 * WIDTH))
 
 
 def waiting(seconds=1.5, rule=None, start=100.0, dt=0.1, **kw):
@@ -65,6 +66,29 @@ def waiting(seconds=1.5, rule=None, start=100.0, dt=0.1, **kw):
 ))
 def test_which_light_stands_before_the_turn(route, light, kw, before):
   assert waiting(route=route, light=light, **kw)[0].on == before
+
+
+@pytest.mark.parametrize(("side", "beyond_side", "before"), (
+  (0.0, 2.0, True), (-3.5, 2.0, True), (4.5, 2.0, False),     # from the middle of the picture: -4.6 and 3.4 m
+  (0.0, -7.0, True), (0.0, 9.0, False),                       # -9.9 and 6.1 m
+))
+def test_the_sides_count_from_where_the_car_heads(side, beyond_side, before):
+  # The camera of the K5 looks 2.5 degrees to the right: the car heads for column 849.
+  def seen(b):
+    return b[0] - 115.0, b[1], b[2] - 115.0, b[3]
+  kw = {"ahead_x": 849.0, "box": seen(box(26.0, side)), "others": [seen(box(66.0, beyond_side, y=250.0))]}
+  assert waiting(**kw)[0].on == before
+
+
+def test_the_detector_passes_the_calibrated_heading():
+  run = tlvd.TlvRunner(FakeParams({"CarrotTlvBackend": "null"}))
+  run._live_camera, run._calib_rpy, seen = False, [0.0, 0.0, -0.0433], []
+  run._update_horizon = lambda: 600.0
+  run._update_before_turn = lambda now, focal, ahead_x: seen.append(ahead_x)
+  width, height = 1928, 1208
+  run._process_frame(SimpleNamespace(width=width, height=height, data=bytes(width * height * 3 // 2), stride=width, uv_offset=width * height, frame_id=1),
+                     kind="detect", v_ego_kph=0.0)
+  assert seen == [pytest.approx(849.3, abs=0.1)]
 
 
 def test_it_needs_a_second_of_looks():
@@ -152,7 +176,7 @@ def runner(route=125.0, atc="atc left", blinker=False, v=0.0, light=26.0, votes=
 
 def looks(run, seconds=1.5, start=100.0):
   for i in range(round(seconds / 0.1)):
-    run._update_before_turn(start + 0.1 * (i + 1), FOCAL, WIDTH)
+    run._update_before_turn(start + 0.1 * (i + 1), FOCAL, 0.5 * WIDTH)
   return run
 
 

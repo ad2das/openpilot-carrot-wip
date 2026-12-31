@@ -554,7 +554,7 @@ class TlvRunner:
         observe = self.recorder.begin_frame()
       except Exception:
         observe = False
-    self._update_before_turn(now, focal, width)
+    self._update_before_turn(now, focal, foe_x)
     out = self.pipeline.infer(
       view, geom, image_width=width, path_x=path_x, path_y=path_y,
       left_intent=self._left_intent(), now=now, detect=detect, stopped=self._stopped(now),
@@ -755,14 +755,14 @@ class TlvRunner:
             and rule.holds(v_ego=self._v_ego_kph() / 3.6, track_id=self.pipeline.last_track_id,
                            box=self.pipeline.last_relevant_box, vote=self._last_vote()))
 
-  def _update_before_turn(self, now: float, focal_px: float, image_width: float) -> None:
+  def _update_before_turn(self, now: float, focal_px: float, ahead_x: float) -> None:
     pipe = self.pipeline
     others = [t.box for t in pipe.tracker.tracks
               if t.track_id != pipe.last_track_id and sum(cls != tracker.LampClass.OFF for _, cls, _ in t.votes) >= 2]
     self.before_turn.update(
       now, route_m=self._left_turn_ahead_m(), v_ego=self._v_ego_kph() / 3.6, track_id=pipe.last_track_id,
       box=pipe.last_relevant_box, range_m=self._range_m, vote=self._last_vote(),
-      others=others, focal_px=focal_px, image_width=image_width)
+      others=others, focal_px=focal_px, ahead_x=ahead_x)
 
   def _stopped(self, now: float) -> bool:
     # The scheduling speed defaults to zero without carState. A missing

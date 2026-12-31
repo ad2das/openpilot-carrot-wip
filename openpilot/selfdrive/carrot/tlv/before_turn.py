@@ -34,9 +34,9 @@ ARROW_ONLY = (tracker.LampClass.RED_LEFT, tracker.LampClass.LEFT)
 Box = tuple[float, float, float, float]
 
 
-def _distance_and_side(box: Box, focal_px: float, image_width: float) -> tuple[float, float]:
+def _distance_and_side(box: Box, focal_px: float, ahead_x: float) -> tuple[float, float]:
   distance = tracker.estimate_distance_m(box[3] - box[1], focal_px)
-  return distance, (0.5 * (box[0] + box[2]) - 0.5 * image_width) / focal_px * distance
+  return distance, (0.5 * (box[0] + box[2]) - ahead_x) / focal_px * distance
 
 
 class BeforeTurn:
@@ -53,9 +53,9 @@ class BeforeTurn:
     self._looks = self._beyond = self._misses = 0
 
   def update(self, now: float, *, route_m: float | None, v_ego: float, track_id: int, box: Box | None, range_m: float,
-             vote: int, others: list[Box], focal_px: float, image_width: float) -> bool:
+             vote: int, others: list[Box], focal_px: float, ahead_x: float) -> bool:
     """One look. route_m: metres to an announced left turn, None without one. range_m: the fused distance of the light,
-    0 when unknown. others: boxes of the other lights in the picture."""
+    0 when unknown. others: boxes of the other lights in the picture. ahead_x: the column the car is heading for."""
     # vEgo of a standing car can be a little below 0.
     if route_m is None or not v_ego < MAX_MPS or (self._since is not None and now - self._seen > LOST_S):
       self._reset()
@@ -65,7 +65,7 @@ class BeforeTurn:
     if not self._same_light(track_id, height):
       self._reset()
     self._track_id, self._height, self._seen = track_id, height, now
-    distance, side = _distance_and_side(box, focal_px, image_width)
+    distance, side = _distance_and_side(box, focal_px, ahead_x)
     distance = max(distance, range_m)
     if vote in ARROW_ONLY:
       self._reset()
@@ -80,7 +80,7 @@ class BeforeTurn:
       return self.on
     self._since = now if self._since is None else self._since
     self._looks += 1
-    self._beyond += any(self._is_beyond(other, box, route_m, focal_px, image_width) for other in others)
+    self._beyond += any(self._is_beyond(other, box, route_m, focal_px, ahead_x) for other in others)
     self.on = self.on or (self._looks >= MIN_LOOKS and now - self._since >= MIN_S and self._beyond >= BEYOND_LOOKS)
     return self.on
 
@@ -93,7 +93,7 @@ class BeforeTurn:
     return track_id == self._track_id or SAME_LIGHT <= height / max(self._height, 1.0) <= 1.0 / SAME_LIGHT
 
   @staticmethod
-  def _is_beyond(other: Box, box: Box, route_m: float, focal_px: float, image_width: float) -> bool:
-    distance, side = _distance_and_side(other, focal_px, image_width)
+  def _is_beyond(other: Box, box: Box, route_m: float, focal_px: float, ahead_x: float) -> bool:
+    distance, side = _distance_and_side(other, focal_px, ahead_x)
     return (0.0 < other[3] - other[1] <= BEYOND_HEIGHT * (box[3] - box[1]) and other[1] + other[3] > box[1] + box[3]
             and distance <= route_m and abs(side) <= BEYOND_LATERAL_M)

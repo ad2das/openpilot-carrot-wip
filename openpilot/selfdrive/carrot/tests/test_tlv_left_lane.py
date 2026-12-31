@@ -2,7 +2,7 @@
 import pytest
 
 from openpilot.selfdrive.carrot.tlv import backends, decode, pipeline
-from openpilot.selfdrive.carrot.tlv.tracker import HOUSING_HEIGHT_M, LampClass, SignalState, Track
+from openpilot.selfdrive.carrot.tlv.tracker import HOUSING_HEIGHT_M, EgoFrame, EgoOdometry, LampClass, SignalState, Track
 
 RED, GREEN, LEFT, GREEN_LEFT, RED_LEFT, OFF = (LampClass.RED, LampClass.GREEN, LampClass.LEFT, LampClass.GREEN_LEFT,
                                                LampClass.RED_LEFT, LampClass.OFF)
@@ -15,10 +15,12 @@ TURNING = ([0.0, 10.0, 30.0], [0.0, -2.0, -20.0])
 class Stop:
   """Heads at (metres to the right, metres ahead)."""
 
-  def __init__(self, *heads) -> None:
+  def __init__(self, *heads, ahead_x: float = 964.0) -> None:
+    self.ahead_x = ahead_x
     self.pipe = pipeline.FramePipeline(None, decode.PlaceholderDecoder(), classifier=backends.StubClassifier(cls=0, prob=0.9))
     self.pipe._classify_tracks = lambda *a, **k: False
     self.pipe._relocalize = lambda *a, **k: None
+    self.pipe.ego = EgoFrame(odo=EgoOdometry(), focal_px=2648.0, foe_x=ahead_x, foe_y=600.0, image_w=1928, image_h=1208)
     self.now = 100.0
     for i, (lateral, distance) in enumerate(heads):
       height = 2648.0 * HOUSING_HEIGHT_M / distance
@@ -28,7 +30,7 @@ class Stop:
 
   def move(self, track_id: int, lateral: float, distance: float, height: float | None = None) -> None:
     height = height or 2648.0 * HOUSING_HEIGHT_M / distance
-    x = 964.0 + lateral / distance * 2648.0
+    x = self.ahead_x + lateral / distance * 2648.0
     self.pipe.tracker.track_by_id(track_id).box = (x - 1.4 * height, 150.0, x + 1.4 * height, 150.0 + height)
 
   def look(self, *classes, kph: float = 0.0, left: bool = True, n: int = 1, path=STRAIGHT):
@@ -47,8 +49,8 @@ class Stop:
     return self.look(RED, *others, kph=20.0, n=n)
 
 
-def stopped(lateral=4.2, distance=34.0, *others, colours=()):
-  stop = Stop((3.0, 45.0), *others)
+def stopped(lateral=4.2, distance=34.0, *others, colours=(), ahead_x=964.0):
+  stop = Stop((3.0, 45.0), *others, ahead_x=ahead_x)
   assert stop.approach(*colours).state == SignalState.red
   stop.move(1, lateral, distance)
   return stop
@@ -66,6 +68,14 @@ def stopped(lateral=4.2, distance=34.0, *others, colours=()):
 def test_which_red_a_car_waiting_to_turn_left_goes_on_with(lateral, distance, left, followed):
   out = stopped(lateral, distance).look(RED, left=left, n=30)
   assert (out.track_id, out.state) == ((1, SignalState.red) if followed else (-1, SignalState.none))
+
+
+@pytest.mark.parametrize(("ahead_x", "lateral", "followed"), (
+  (849.0, 6.5, True), (849.0, 8.5, False),      # K5, the camera looks 2.5 degrees to the right: 7.0 m from the middle of the picture
+  (1079.0, 7.5, True), (1079.0, 8.5, False),    # as much to the left: 9.0 m
+))
+def test_the_heads_on_the_right_count_from_where_the_car_heads(ahead_x, lateral, followed):
+  assert (stopped(lateral, ahead_x=ahead_x).look(RED, n=30).track_id == 1) == followed
 
 
 def test_only_a_red_that_stopped_the_car_goes_on():
