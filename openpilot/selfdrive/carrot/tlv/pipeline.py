@@ -892,7 +892,7 @@ class FramePipeline:
     near = [c for c in live if not (c[0].twin(now, 2) or c[0].held)]
     self._update_left_light(confirmed, near, now, v_ego_kph, view_args)
     self._slow = v_ego_kph is not None and v_ego_kph < tracker.RIGHT_MAX_KPH
-    confirmed = self._without_next_crossing(confirmed, near, now, left_intent)
+    confirmed, near = self._without_next_crossing(confirmed, near, now, left_intent)
     confirmed_relevant = self._select_relevant(confirmed, near, view_args)
     relevant = confirmed_relevant
     lamp_state = tracker.lamp_state_for(confirmed_relevant[1]) if confirmed_relevant is not None else None
@@ -992,15 +992,20 @@ class FramePipeline:
       gated=self.last_gated,
     )
 
-  def _without_next_crossing(self, confirmed: list, near: list, now: float, left_intent: bool) -> list:
-    """The red the car stands at takes 1.4 s to be confirmed as green. The go of a light at the next crossing must not take
-    its place in the meantime (12-30 10:43: 62 m instead of 28 m ahead, and the car did not start)."""
+  def _without_next_crossing(self, confirmed: list, near: list, now: float, left_intent: bool) -> tuple[list, list]:
+    """The red the car stands at takes 1.4 s to be confirmed as green, and the start needs the green of that same light.
+    A light at the next crossing must not take its place, unless it is red (12-30 10:43: 62 m instead of 28 m ahead, and
+    the car did not start). An upright light is one for people on foot, near and tall (12-14 15:10): it holds no place."""
     followed = self.tracker.track_by_id(self.last_track_id)
     if (left_intent or self._standstill_since is None or followed is None or followed.red_confirmed_s is None
-        or now - followed.red_confirmed_s > CHANGING_MAX_S or any(c[0] is followed for c in confirmed)
-        or not any(c[0] is followed for c in near)):
-      return confirmed
-    return [c for c in confirmed if int(c[1]) in tracker.RED_FAMILY or c[0].height > NEXT_CROSSING_HEIGHT * followed.height]
+        or now - followed.red_confirmed_s > CHANGING_MAX_S or not any(c[0] is followed for c in near)
+        or followed.height > followed.box[2] - followed.box[0]):
+      return confirmed, near
+    reds = [c[0] for c in confirmed if int(c[1]) in tracker.RED_FAMILY]
+
+    def stays(light) -> bool:
+      return light[0].height > NEXT_CROSSING_HEIGHT * followed.height or any(light[0] is red for red in reds)
+    return list(filter(stays, confirmed)), list(filter(stays, near))
 
   def interrupt_release(self, now: float) -> None:
     """Keep the red history, but require a new run before either start path."""

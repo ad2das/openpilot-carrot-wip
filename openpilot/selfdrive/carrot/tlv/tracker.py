@@ -1043,7 +1043,8 @@ def select_relevant_tiered(confirmed: list[tuple[Track, int, float]], frame_idx:
   if near_candidates and select_relevant(near_candidates, frame_idx, **kwargs) is not None:
     return None
   if right_side and not kwargs["left_intent"]:
-    reds = [c for c in confirmed if int(c[1]) in RED_FAMILY or c[0].red_confirmed_s is not None]
+    reds = [c for c in confirmed
+            if int(c[1]) in RED_FAMILY or (c[0].red_confirmed_s is not None and c[0].inherit_pending_since is None)]
     best = select_relevant(reds, frame_idx, max_right_m=RIGHT_LATERAL_M, max_distance_m=RIGHT_MAX_DISTANCE_M, **kwargs)
     if best is not None:
       return best

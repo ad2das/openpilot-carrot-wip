@@ -7,6 +7,7 @@ track is a "strong red vote" when the latest vote is red with p >= 0.6 within th
 0.6 s window (Track.classifier_red_likely), the same check the continuity uses.
 """
 import numpy as np
+import pytest
 
 from openpilot.selfdrive.carrot.tlv import crops, decode, pipeline, tracker
 
@@ -240,13 +241,13 @@ def _light(track_id, box, votes):
   return t
 
 
-def _drive_change(v_ego_kph, left_intent=False):
+def _drive_change(v_ego_kph, left_intent=False, near_box=NEAR, far_box=FAR):
   """The followed red at 28 m turns green at 2.0 s. At the same time a light 62 m ahead shows up, green with an arrow."""
   pipe = _pipe_with_confirmed_red(0.0)
   pipe._classify_tracks = lambda *a, **k: False
-  near, seen = _light(1, NEAR, ()), []
+  near, seen = _light(1, near_box, ()), []
   pipe.tracker.tracks = [near]
-  far = _light(2, FAR, ())
+  far = _light(2, far_box, ())
   for i in range(1, 51):
     now = i * 0.1
     near.votes.append((now, RED, 0.96) if now < 2.0 else (now, GREEN, 0.7))
@@ -258,11 +259,16 @@ def _drive_change(v_ego_kph, left_intent=False):
   return pipe, seen
 
 
-def test_the_next_crossing_does_not_take_over_while_the_followed_red_turns_green():
-  pipe, seen = _drive_change(0.0)
-  assert {track_id for _, track_id in seen[5:]} == {1}
-  assert {state for state, _ in seen} == {tracker.SignalState.red, tracker.SignalState.green}
-  assert seen[-1][0] == tracker.SignalState.green and pipe.tracker.go_after_red(1, 5.0)
+@pytest.mark.parametrize(("near_box", "far_box"), (
+  (NEAR, FAR),
+  ((1228.0, 300.0, 1262.0, 333.0), (950.0, 420.0, 980.0, 435.0)),    # 3 m to the right; the far one straight ahead
+  ((1418.0, 300.0, 1452.0, 333.0), (950.0, 420.0, 980.0, 435.0)),    # 5 m to the right (tracker.RIGHT_LATERAL_M)
+))
+def test_the_next_crossing_does_not_take_over_while_the_followed_red_turns_green(near_box, far_box):
+  pipe, seen = _drive_change(0.0, near_box=near_box, far_box=far_box)
+  assert {track_id for _, track_id in seen[5:45]} == {1}     # to 1 s after the green is confirmed: the car is on its way
+  assert {state for state, _ in seen[:45]} == {tracker.SignalState.red, tracker.SignalState.green}
+  assert seen[44][0] == tracker.SignalState.green and pipe.tracker.go_after_red(1, 4.5)
 
 
 def test_the_next_crossing_is_kept_out_only_for_a_standing_car_that_goes_straight():
@@ -277,11 +283,13 @@ def test_what_is_kept_out_during_the_change():
   pipe.tracker.tracks = [near, far, beside]
   go, red, other = (far, GREEN, 1.0), (far, RED, 1.0), (beside, GREEN, 1.0)
   live = [(near, GREEN, 0.9)]
-  assert pipe._without_next_crossing([go, other], live, 11.0, False) == [other]      # another head of the same light counts
-  assert pipe._without_next_crossing([red], live, 11.0, False) == [red]              # a red always counts
-  assert pipe._without_next_crossing([go], live, 13.5, False) == [go]                # no colour for 3 s
-  assert pipe._without_next_crossing([go], [], 11.0, False) == [go]                  # the light is out of sight
-  assert pipe._without_next_crossing([go, *live], live, 11.0, False) == [go, *live]  # its colour is known
+  assert pipe._without_next_crossing([go, other], [*live, go], 11.0, False) == ([other], live)   # another head of the same light counts
+  assert pipe._without_next_crossing([red], [*live, go], 11.0, False) == ([red], [*live, go])    # a red always counts
+  assert pipe._without_next_crossing([go], live, 13.5, False) == ([go], live)                    # no colour for 3 s
+  assert pipe._without_next_crossing([go], [], 11.0, False) == ([go], [])                        # the light is out of sight
+  assert pipe._without_next_crossing([go, *live], live, 11.0, False) == (live, live)             # the start needs this one
+  near.box = (948.0, 300.0, 965.0, 333.0)
+  assert pipe._without_next_crossing([go], live, 11.0, False) == ([go], live)                    # a light for people on foot
 
 
 def test_a_light_5_m_to_the_right_is_followed_only_when_slow():
