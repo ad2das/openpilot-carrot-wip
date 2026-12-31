@@ -60,7 +60,8 @@ def stopped(lateral=4.2, distance=34.0, *others, colours=()):
   (8.5, 34.0, True, False),
   (-4.5, 34.0, True, False),   # left of a lane for turning left: not ours
   (6.0, 60.0, True, False),    # the next crossing (12-19 14:09, 12-23 19:14)
-  (4.2, 34.0, False, False),   # going straight
+  (4.2, 34.0, False, True),    # going straight: tracker.RIGHT_LATERAL_M
+  (6.5, 42.0, False, False),
 ))
 def test_which_red_a_car_waiting_to_turn_left_goes_on_with(lateral, distance, left, followed):
   out = stopped(lateral, distance).look(RED, left=left, n=30)

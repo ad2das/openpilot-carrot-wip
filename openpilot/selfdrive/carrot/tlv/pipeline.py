@@ -43,6 +43,9 @@ STANDSTILL_BOX_VOTE_PROB = 0.80
 STOPPED_MATCH_MAX_KPH = 0.3
 STOPPED_MATCH_MAX_AGE_S = 0.3
 STOPPED_MATCH_MIN_PROB = 0.95
+# A light at most this high beside the followed one stands at the next crossing (before_turn.BEYOND_HEIGHT).
+NEXT_CROSSING_HEIGHT = 0.65
+CHANGING_MAX_S = 3.0          # after the last confirmed red
 # W134 Addendum C: the real-frame device CPU estimate for 4 refines (~12.9 ms)
 # exceeds the 12 ms budget, so refine only the 2 relevance-first tracks.
 REFINE_TRACKS_2 = True
@@ -283,6 +286,7 @@ class FramePipeline:
     # Track IDs whose position on THIS frame is verified (detector match or
     # accepted refine). Only these get a lamp crop and a vote (W134 Addendum C).
     self._verified_ids: set[int] = set()
+    self._slow = False
     # W153: monotonic time the ego has been continuously at standstill (None
     # when moving or when the speed is unknown), the resulting duration, and
     # the tracks voting on a stale box this frame (non-green votes discarded).
@@ -749,7 +753,7 @@ class FramePipeline:
     if (self._left_light_id != -1 and any(head[2].track_id == self._left_light_id for head in self._left_lane_heads(near_candidates, view_args))
         and tracker.select_relevant([*lights, *near_candidates], self.frame_idx, **view_args) is None):
       return next((light for light in lights if light[0].track_id == self._left_light_id), None)
-    return tracker.select_relevant_tiered(lights, self.frame_idx, near_candidates=near_candidates, **view_args)
+    return tracker.select_relevant_tiered(lights, self.frame_idx, near_candidates=near_candidates, right_side=self._slow, **view_args)
 
   def infer(self, view: str, geom: crops.ViewGeometry, *, image_width: int, path_x=(), path_y=(),
             left_intent: bool = False, now: float | None = None, detect: bool = True,
@@ -887,6 +891,8 @@ class FramePipeline:
     # A warning lamp pair (two looks at least) or something else than a signal must not hide the signal behind it.
     near = [c for c in live if not (c[0].twin(now, 2) or c[0].held)]
     self._update_left_light(confirmed, near, now, v_ego_kph, view_args)
+    self._slow = v_ego_kph is not None and v_ego_kph < tracker.RIGHT_MAX_KPH
+    confirmed = self._without_next_crossing(confirmed, near, now, left_intent)
     confirmed_relevant = self._select_relevant(confirmed, near, view_args)
     relevant = confirmed_relevant
     lamp_state = tracker.lamp_state_for(confirmed_relevant[1]) if confirmed_relevant is not None else None
@@ -985,6 +991,16 @@ class FramePipeline:
       released=self.last_released,
       gated=self.last_gated,
     )
+
+  def _without_next_crossing(self, confirmed: list, near: list, now: float, left_intent: bool) -> list:
+    """The red the car stands at takes 1.4 s to be confirmed as green. The go of a light at the next crossing must not take
+    its place in the meantime (12-30 10:43: 62 m instead of 28 m ahead, and the car did not start)."""
+    followed = self.tracker.track_by_id(self.last_track_id)
+    if (left_intent or self._standstill_since is None or followed is None or followed.red_confirmed_s is None
+        or now - followed.red_confirmed_s > CHANGING_MAX_S or any(c[0] is followed for c in confirmed)
+        or not any(c[0] is followed for c in near)):
+      return confirmed
+    return [c for c in confirmed if int(c[1]) in tracker.RED_FAMILY or c[0].height > NEXT_CROSSING_HEIGHT * followed.height]
 
   def interrupt_release(self, now: float) -> None:
     """Keep the red history, but require a new run before either start path."""

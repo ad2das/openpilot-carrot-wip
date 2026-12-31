@@ -183,6 +183,12 @@ DET_SUPPORT_WINDOW_S = 2.5
 # (0.88 vs 0.92; threshold 0.828), so no increase over the old default is
 # warranted; 160 m is the smallest gate at full parity with 240 m (0.92).
 RELEVANT_MAX_DISTANCE_M = 120.0
+# In a left lane the lights of the own road hang up to 6 m to the right (12-26 11:23 and 15:21, 12-19 15:07). They count when
+# no light is nearer to the path, and only below this speed: none of 12 such reds above it was for the car. Only a light
+# that is or was red: the green of a light the car passed ended the red of the next one for 1 s (12-26 10:04).
+RIGHT_LATERAL_M = 6.0
+RIGHT_MAX_DISTANCE_M = 60.0
+RIGHT_MAX_KPH = 40.0
 # Tiered gate (W115 A5): nearest-path light within 120 m first; only when none
 # qualifies, look at (120, 200] m. W115: s50a + classifier-only, 80 km/h
 # P(confirm >= stop need) 0.94 -> 0.98, 100 km/h 0 -> 0.65, phantom red 0.
@@ -984,7 +990,7 @@ def path_lateral_m(distance_m: float, path_x, path_y) -> float:
 def select_relevant(confirmed: list[tuple[Track, int, float]], frame_idx: int, *,
                     image_width: int, path_x, path_y, left_intent: bool,
                     odo: EgoOdometry | None = None, ahead_x: float | None = None,
-                    max_lateral_m: float = 4.0, max_distance_m: float = RELEVANT_MAX_DISTANCE_M,
+                    max_lateral_m: float = 4.0, max_right_m: float = 4.0, max_distance_m: float = RELEVANT_MAX_DISTANCE_M,
                     min_distance_m: float = 2.0) -> tuple[Track, int, float] | None:
   """Track nearest to the projected model path at its estimated distance.
 
@@ -1005,8 +1011,9 @@ def select_relevant(confirmed: list[tuple[Track, int, float]], frame_idx: int, *
     if not (min_distance_m <= distance <= max_distance_m):
       continue
     lateral = lateral_offset_m(track.cx, image_width, track.focal_px, distance, ahead_x)
-    error = abs(lateral - path_lateral_m(distance, path_x, path_y))
-    if error > max_lateral_m:
+    right = lateral - path_lateral_m(distance, path_x, path_y)
+    error = abs(right)
+    if error > (max_right_m if right > 0.0 else max_lateral_m):
       continue
     key = (error, distance, track, cls, conf)
     candidates.append(key)
@@ -1020,9 +1027,10 @@ def select_relevant(confirmed: list[tuple[Track, int, float]], frame_idx: int, *
 
 
 def select_relevant_tiered(confirmed: list[tuple[Track, int, float]], frame_idx: int, *,
-                           near_candidates=None, **kwargs):
+                           near_candidates=None, right_side: bool = False, **kwargs):
   """select_relevant within RELEVANT_MAX_DISTANCE_M, else in the far tier.
 
+  right_side: RIGHT_LATERAL_M applies.
   The far tier is skipped while any live (possibly unconfirmed) track passes the
   near-tier gate: a confirmed light at the NEXT intersection must not override
   the unconfirmed light of the intersection we are approaching.
@@ -1034,6 +1042,11 @@ def select_relevant_tiered(confirmed: list[tuple[Track, int, float]], frame_idx:
     return best
   if near_candidates and select_relevant(near_candidates, frame_idx, **kwargs) is not None:
     return None
+  if right_side and not kwargs["left_intent"]:
+    reds = [c for c in confirmed if int(c[1]) in RED_FAMILY or c[0].red_confirmed_s is not None]
+    best = select_relevant(reds, frame_idx, max_right_m=RIGHT_LATERAL_M, max_distance_m=RIGHT_MAX_DISTANCE_M, **kwargs)
+    if best is not None:
+      return best
   return select_relevant(confirmed, frame_idx, min_distance_m=RELEVANT_MAX_DISTANCE_M,
                          max_distance_m=RELEVANT_FAR_MAX_DISTANCE_M, **kwargs)
 

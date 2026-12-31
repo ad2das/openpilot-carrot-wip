@@ -19,6 +19,7 @@ from openpilot.selfdrive.carrot.tlv.tracker import (
   match_score,
   path_lateral_m,
   select_relevant,
+  select_relevant_tiered,
   track_distance_m,
 )
 
@@ -217,6 +218,27 @@ def test_select_relevant_measures_from_the_heading():
   assert select_relevant(ours + right, 8, **kwargs)[0] is right[0][0]
   assert select_relevant(ours + right, 8, **kwargs, ahead_x=849.0)[0] is ours[0][0]
   assert select_relevant(right, 8, **kwargs, ahead_x=849.0) is None
+
+
+def test_lights_of_the_own_road_hang_up_to_6_m_to_the_right():
+  # 45 m ahead (20.6 px tall), 5 m to the right: the car is in the left lane of a wide road.
+  def light(right_m, distance_m=45.0):
+    h, cx = 2648.0 * 0.35 / distance_m, 964.0 + right_m * 2648.0 / distance_m
+    return make_confirmed_track((cx - h, 300.0, cx + h, 300.0 + h), cls=LampClass.RED)
+  kwargs = dict(image_width=1928, path_x=(0.0, 150.0), path_y=(0.0, 0.0), left_intent=False)
+  assert select_relevant_tiered(light(5.0), 8, **kwargs, right_side=True) is not None
+  assert select_relevant_tiered(light(5.0), 8, **kwargs) is None                                     # not at speed
+  assert select_relevant_tiered(light(5.0), 8, **{**kwargs, "left_intent": True}, right_side=True) is None   # _left_lane_heads
+  assert select_relevant_tiered(light(-5.0), 8, **kwargs, right_side=True) is None                   # oncoming traffic
+  assert select_relevant_tiered(light(7.0), 8, **kwargs, right_side=True) is None
+  assert select_relevant_tiered(light(5.0, 80.0), 8, **kwargs, right_side=True) is None
+  go = [(light(5.0)[0][0], LampClass.GREEN, 1.0)]
+  assert select_relevant_tiered(go, 8, **kwargs, right_side=True) is None                            # maybe of another road
+  go[0][0].red_confirmed_s = 1.0
+  assert select_relevant_tiered(go, 8, **kwargs, right_side=True) is not None
+  ahead, right = light(2.0), light(5.0)
+  assert select_relevant_tiered(ahead + right, 8, **kwargs, right_side=True)[0] is ahead[0][0]
+  assert select_relevant_tiered(right, 8, near_candidates=ahead, **kwargs, right_side=True) is None  # its colour is not known yet
 
 
 def test_select_relevant_left_intent_prefers_arrow():

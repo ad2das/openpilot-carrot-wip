@@ -229,3 +229,66 @@ def test_tlvd_transient_suspension_preserves_tracks_and_go_after_red():
   assert runner._update_pipeline_for_status(tlvd.STATUS_RUNNING, 31.0) is False
   assert runner._update_pipeline_for_status("error", 31.1) is True
   assert runner.pipeline.last_track_id == -1
+
+
+NEAR, FAR = (948.0, 300.0, 982.0, 333.0), (1090.0, 420.0, 1120.0, 435.0)   # 28 m ahead; 62 m ahead and 3.3 m to the right
+
+
+def _light(track_id, box, votes):
+  t = _candidate_track(box=box, votes=votes)
+  t.track_id = track_id
+  return t
+
+
+def _drive_change(v_ego_kph, left_intent=False):
+  """The followed red at 28 m turns green at 2.0 s. At the same time a light 62 m ahead shows up, green with an arrow."""
+  pipe = _pipe_with_confirmed_red(0.0)
+  pipe._classify_tracks = lambda *a, **k: False
+  near, seen = _light(1, NEAR, ()), []
+  pipe.tracker.tracks = [near]
+  far = _light(2, FAR, ())
+  for i in range(1, 51):
+    now = i * 0.1
+    near.votes.append((now, RED, 0.96) if now < 2.0 else (now, GREEN, 0.7))
+    if now >= 2.0:
+      far.votes.append((now, int(tracker.LampClass.GREEN_LEFT), 0.95))
+      pipe.tracker.tracks = [near, far]
+    out = pipe.infer("far", _far_geom(), image_width=W, now=now, detect=False, v_ego_kph=v_ego_kph, left_intent=left_intent)
+    seen.append((out.state, pipe.last_track_id))
+  return pipe, seen
+
+
+def test_the_next_crossing_does_not_take_over_while_the_followed_red_turns_green():
+  pipe, seen = _drive_change(0.0)
+  assert {track_id for _, track_id in seen[5:]} == {1}
+  assert {state for state, _ in seen} == {tracker.SignalState.red, tracker.SignalState.green}
+  assert seen[-1][0] == tracker.SignalState.green and pipe.tracker.go_after_red(1, 5.0)
+
+
+def test_the_next_crossing_is_kept_out_only_for_a_standing_car_that_goes_straight():
+  assert 2 in {track_id for _, track_id in _drive_change(20.0)[1]}
+  assert (tracker.SignalState.greenLeft, 2) in _drive_change(0.0, left_intent=True)[1][:30]   # 1 s after the change
+
+
+def test_what_is_kept_out_during_the_change():
+  pipe = _pipe_with_confirmed_red(10.0)
+  near, far, beside = _light(1, NEAR, ()), _light(2, FAR, ()), _light(3, (1050.0, 300.0, 1078.0, 327.0), ())
+  near.red_confirmed_s, pipe.last_track_id, pipe._standstill_since = 10.0, 1, 5.0
+  pipe.tracker.tracks = [near, far, beside]
+  go, red, other = (far, GREEN, 1.0), (far, RED, 1.0), (beside, GREEN, 1.0)
+  live = [(near, GREEN, 0.9)]
+  assert pipe._without_next_crossing([go, other], live, 11.0, False) == [other]      # another head of the same light counts
+  assert pipe._without_next_crossing([red], live, 11.0, False) == [red]              # a red always counts
+  assert pipe._without_next_crossing([go], live, 13.5, False) == [go]                # no colour for 3 s
+  assert pipe._without_next_crossing([go], [], 11.0, False) == [go]                  # the light is out of sight
+  assert pipe._without_next_crossing([go, *live], live, 11.0, False) == [go, *live]  # its colour is known
+
+
+def test_a_light_5_m_to_the_right_is_followed_only_when_slow():
+  def followed(v_ego_kph):
+    pipe = _pipe_with_confirmed_red(0.0)
+    pipe._classify_tracks = lambda *a, **k: False
+    pipe.tracker.tracks = [_light(1, (1238.0, 300.0, 1278.0, 320.6), [(i * 0.1, RED, 0.9) for i in range(1, 9)])]   # 45 m ahead
+    pipe.infer("far", _far_geom(), image_width=W, now=0.9, detect=False, v_ego_kph=v_ego_kph)
+    return pipe.last_track_id
+  assert [followed(v) for v in (0.0, 39.0, 41.0, None)] == [1, 1, -1, -1]
