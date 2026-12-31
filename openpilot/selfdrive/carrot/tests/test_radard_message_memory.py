@@ -16,7 +16,7 @@ LIST_FIELDS = {
 LEAD_FIELDS = {
   'leadOne': 'lead_one', 'leadTwo': 'lead_two', 'leadLeft': 'lead_left',
   'leadRight': 'lead_right', 'leadCutInRisk': 'lead_cutin_risk',
-  'leadFarClosing': 'lead_far_closing',
+  'leadFarClosing': 'lead_far_closing', 'leadFarSeen': 'lead_far_seen',
 }
 
 
@@ -25,7 +25,7 @@ def load_publisher(source=None):
   # The controller output is supplied below; serialization is never mocked.
   path = Path(__file__).parents[1] / 'radar/radard_dpath.py'
   tree = ast.parse(path.read_text(encoding='utf8') if source is None else source)
-  names = {'DPathRadarD', 'empty_lead', '_yaw_rate', '_model_measurement_time_s'}
+  names = {'DPathRadarD', 'empty_lead', '_yaw_rate', '_model_measurement_time_s', '_car_picture'}
   body = [ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)]
   body += [node for node in tree.body if (
     isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
@@ -46,6 +46,7 @@ class Inputs(dict):
     super().__init__(modelV2=SimpleNamespace(timestampEof=1_000_000_000),
                      carState=SimpleNamespace(vEgo=10.0), livePose=SimpleNamespace())
     self.logMonoTime = {'modelV2': 1_050_000_000, 'liveTracks': 1_000_000_000, 'carState': 1_000_000_000}
+    self.updated = {'carrotTlv': False}
     self.valid = True
 
   def all_checks(self):
@@ -58,6 +59,7 @@ def publisher_fixture(source=None):
   output = SimpleNamespace(**{field: [] for field in LIST_FIELDS.values()},
                            **{field: None for field in LEAD_FIELDS.values()})
   radar.controller = SimpleNamespace(update=lambda **kwargs: output)
+  radar.min_picture_light = 0.0
   radar.radar_state = log.RadarState.new_message()
   radar.radar_state_valid = False
   return radar, output, Inputs(), car.RadarData.new_message(), empty_lead

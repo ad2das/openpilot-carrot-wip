@@ -18,6 +18,10 @@ been on our path ever since the radar found it.
 The farther away, the more often the radar puts a car of the next lane on our
 path. While there is time left before lead range, both tests therefore ask for
 more: waiting a little costs hardly any comfort, a needless slow-down does.
+
+A third test does not need the radar's side at all: the road camera has seen the car
+in our lane (car_sight.py). Its cars are reported apart (`seen_car`), so nothing the other
+two tests do depends on a picture.
 """
 
 from __future__ import annotations
@@ -27,6 +31,8 @@ from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
+from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.carrot.radar_motion.car_sight import CarPicture, CarSight, LaneEvidence
 from openpilot.selfdrive.carrot.radar_motion.predictor import ModelPathProjection, project_to_model_path
 from openpilot.selfdrive.carrot.radar_motion.primary import (
   RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M, RadarPointSnapshot, VisionRadarMatch,
@@ -63,6 +69,17 @@ FAR_CLOSING_STRAIGHT_HISTORY_DPATH_M = 1.3
 FAR_CLOSING_CORRECTED_CERTAIN_DPATH_M = 0.55
 # A car that came from the next lane: the corrected position has to be on our path too, or close to the measured one.
 FAR_CLOSING_STRAIGHT_MAX_DISAGREEMENT_M = 1.3
+# Seen by the camera: log odds of our lane against the lanes beside it.
+FAR_CLOSING_SEEN_MIN_NEED_MPS2 = 0.15
+FAR_CLOSING_SEEN_OWN_LANE = 2.0
+# Farther apart than this, camera and radar do not speak of the same car.
+FAR_CLOSING_SEEN_MAX_ENTRY_DISAGREEMENT_M = 1.7
+FAR_CLOSING_SEEN_MAX_HOLD_DISAGREEMENT_M = 2.5
+FAR_CLOSING_SEEN_MAX_ENTRY_OFFSET_M = 1.4     # in the newest look: beyond this a car is changing the lane
+# One look is enough if the network is sure, otherwise the car has to be seen for a while.
+FAR_CLOSING_SEEN_SURE_SCORE = 0.7
+FAR_CLOSING_SEEN_FOR_S = 0.8
+FAR_CLOSING_SEEN_MAX_AGE_S = 2.0
 FAR_CLOSING_CONFIRMATION_S = 0.6
 FAR_CLOSING_DPATH_SAMPLES = 10
 FAR_CLOSING_VLEAD_SAMPLES = 20
@@ -95,6 +112,7 @@ class _Track:
   on_path_since_s: float | None = None
   straight_active: bool = False
   corrected_active: bool = False
+  seen_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,15 +168,42 @@ def nearer_provisional_car(
   return FarClosingCar(provisional.point, provisional.d_path, need)
 
 
+def _seen_in_our_lane(seen: LaneEvidence, raw_d_path: float, d_path: float, active: bool) -> bool:
+  if active:
+    return seen.own_lane >= 0.0 and abs(seen.offset - d_path) < FAR_CLOSING_SEEN_MAX_HOLD_DISAGREEMENT_M
+  return (
+    seen.own_lane >= FAR_CLOSING_SEEN_OWN_LANE and abs(seen.newest_offset) < FAR_CLOSING_SEEN_MAX_ENTRY_OFFSET_M
+    # Neither the measured nor the corrected side fits: rather a box taken for the wrong car.
+    and min(abs(seen.offset - raw_d_path), abs(seen.offset - d_path)) < FAR_CLOSING_SEEN_MAX_ENTRY_DISAGREEMENT_M
+    and (seen.score >= FAR_CLOSING_SEEN_SURE_SCORE or seen.newest_s - seen.since_s >= FAR_CLOSING_SEEN_FOR_S)
+  )
+
+
 class FarClosingTracker:
   def __init__(self) -> None:
     self._tracks: dict[int, _Track] = {}
+    self._sight = CarSight(lateral_lag_correction)
+    self._sight_ok = True
     # The car reported last, for the lead selector that takes over from here.
     self.followed_car: tuple[float, RadarPointSnapshot] | None = None
+    # The car of this frame that the camera confirms.
+    self.seen_car: FarClosingCar | None = None
 
   def reset(self) -> None:
     self._tracks.clear()
+    self._sight.reset()
     self.followed_car = None
+
+  def _look(self, *args) -> None:
+    """The leads come from the same process: a picture must never stop it."""
+    if not self._sight_ok:
+      return
+    try:
+      self._sight.update(*args)
+    except Exception:
+      cloudlog.exception("far cars: pictures are off")
+      self._sight_ok = False
+      self._sight.reset()
 
   def update(
     self,
@@ -169,7 +214,10 @@ class FarClosingTracker:
     leads: Iterable[dict | None] = (),
     lane_change_active: bool = False,
     yaw_rate_rad_s: float = 0.0,
+    frame_id: int = 0,
+    picture: CarPicture | None = None,
   ) -> FarClosingCar | None:
+    self.seen_car = None
     if (
       not math.isfinite(time_s) or not math.isfinite(v_ego) or v_ego <= FAR_CLOSING_MIN_VEGO_MPS or len(path) < 2
       # The path swings to the new lane: confirm every car again afterwards.
@@ -178,7 +226,8 @@ class FarClosingTracker:
       self.reset()
       return None
 
-    leads = tuple(leads)
+    leads, points = tuple(leads), tuple(points)
+    self._look(time_s, frame_id, points, path, v_ego, yaw_rate_rad_s if math.isfinite(yaw_rate_rad_s) else 0.0, picture)
     path_end = path[-1][0]
     # radard hands over exactly 0 while livePose is invalid. Without the yaw rate the
     # correction would pull a car of the next lane on to our path in a steady bend.
@@ -267,11 +316,22 @@ class FarClosingTracker:
           and not _nearer_lead(point, leads)
         )
 
-      if (
-        (track.straight_active or track.corrected_active)
-        and need > 0.0 and not _covered_by_lead(point, leads) and (best is None or need > best.need)
-      ):
+      seen = self._sight.evidence(point.track_id)
+      # Once reported it stays as long as any test has it: no gap in the slow-down when another one takes over.
+      track.seen_active = (track.seen_active and (track.straight_active or track.corrected_active)) or (
+        seen is not None and time_s - seen.newest_s <= FAR_CLOSING_SEEN_MAX_AGE_S
+        and _seen_in_our_lane(seen, raw_d_path, d_path, track.seen_active) and not _nearer_lead(point, leads)
+        and (hold if track.seen_active else (
+          entry and point.d_rel >= FAR_CLOSING_MIN_ENTRY_DREL_M and need >= FAR_CLOSING_SEEN_MIN_NEED_MPS2
+        ))
+      )
+
+      if need <= 0.0 or _covered_by_lead(point, leads):
+        continue
+      if (track.straight_active or track.corrected_active) and (best is None or need > best.need):
         best = FarClosingCar(point, raw_d_path if track.straight_active else d_path, need)
+      if track.seen_active and (self.seen_car is None or need > self.seen_car.need):
+        self.seen_car = FarClosingCar(point, seen.offset if seen is not None else d_path, need)
 
     for track_id in [k for k, track in self._tracks.items() if time_s - track.time_s > FAR_CLOSING_MAX_TRACK_GAP_S]:
       del self._tracks[track_id]

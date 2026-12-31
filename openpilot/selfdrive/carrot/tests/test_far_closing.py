@@ -1,4 +1,5 @@
 import ast
+import random
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -309,7 +310,7 @@ def test_decel_ramps_in_and_out_and_never_weakens_braking():
   assert decel.update(0.4, -0.8, -1.0, False, DT) == 0.4 and decel.cap is None
 
 
-def planner_step(a_target=0.2, need=1.0, d_rel=120.0, mode="acc", carrot=None, reset=False, frames=1, valid=True, **car_state):
+def planner_step(a_target=0.2, need=1.0, d_rel=120.0, seen=None, mode="acc", carrot=None, reset=False, frames=1, valid=True, **car_state):
   # The real method, without the device-only planner imports.
   path = Path(__file__).parents[2] / "controls/lib/longitudinal_planner.py"
   cls = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(n, ast.ClassDef) and n.name == "LongitudinalPlanner")
@@ -322,13 +323,39 @@ def planner_step(a_target=0.2, need=1.0, d_rel=120.0, mode="acc", carrot=None, r
     def all_checks(self, service_list):
       return valid
 
-  sm = SM(carState=SimpleNamespace(**(cs | car_state)), radarState=radar_state(need, d_rel=d_rel))
-  p = SimpleNamespace(mpc=SimpleNamespace(mode=mode), far_closing_decel=FarClosingDecel(), dt=DT, _far_closing_previous=a_target)
+  sm = SM(carState=SimpleNamespace(**(cs | car_state)), radarState=radar_state(need, status=need is not None, d_rel=d_rel))
+  sm["radarState"].leadFarSeen = radar_state(seen, status=seen is not None, d_rel=d_rel).leadFarClosing
+  p = SimpleNamespace(mpc=SimpleNamespace(mode=mode), far_closing_decel=FarClosingDecel(), far_seen_decel=FarClosingDecel(), dt=DT,
+                      _far_closing_previous=a_target, _far_limited_previous=a_target)
   for _ in range(frames):
     p.output_a_target, p.output_j_target_now, p.v_desired_filter = a_target, 0.5, SimpleNamespace(x=V_EGO)
     p.output_should_stop, p.a_desired, p.coasting_target = False, a_target, 110.0
     namespace["apply_far_closing_decel"](p, sm, carrot or SimpleNamespace(lane_change_active=False), reset)
   return p
+
+
+def test_planner_takes_the_stronger_of_both_limits():
+  assert planner_step(need=None, seen=0.5, frames=60).output_a_target == pytest.approx(-0.65)
+  assert planner_step(need=0.3, seen=0.5, frames=60).output_a_target == pytest.approx(-0.65)
+  assert planner_step(need=0.5, seen=0.3, frames=60).output_a_target == pytest.approx(-0.65)
+  assert planner_step(need=None, seen=0.5, frames=60, gasPressed=True).output_a_target == 0.2
+  assert planner_step(need=None, seen=0.5, frames=60, leftBlinker=True).output_a_target == 0.2
+
+
+def test_a_car_the_camera_confirmed_never_means_less_braking_than_without_it():
+  rng = random.Random(3)
+  for _ in range(200):
+    target = previous = limited = 0.0
+    without, beside = FarClosingDecel(), FarClosingDecel()
+    need = seen = None
+    for _ in range(300):
+      target = max(-3.0, min(1.0, target + rng.uniform(-0.2, 0.2)))
+      need = rng.choice((None, -0.3, -0.8)) if rng.random() < 0.05 else need
+      seen = rng.choice((None, -0.2, -0.6, -1.0)) if rng.random() < 0.05 else seen
+      enabled = rng.random() > 0.02
+      previous = without.update(target, previous, need, enabled, DT)
+      limited = min(previous, beside.update(target, limited, seen, enabled, DT))
+      assert limited <= previous <= target
 
 
 def test_planner_output_follows_the_limit():

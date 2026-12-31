@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from openpilot.selfdrive.carrot.radar_motion.car_sight import CarPicture
 from openpilot.selfdrive.carrot.radar_motion.far_closing import FarClosingTracker, nearer_provisional_car
 from openpilot.selfdrive.carrot.radar_motion.lead_dynamics import LEAD_ACCEL_TAU_S, LeadAccelTau
 from openpilot.selfdrive.carrot.radar_motion.lead_selection import (
@@ -509,6 +510,7 @@ class DPathRadarOutput:
   leads_right2: tuple[dict[str, Any], ...]
   lead_cutin_risk: dict[str, Any] | None
   lead_far_closing: dict[str, Any] | None = None
+  lead_far_seen: dict[str, Any] | None = None
 
 
 class RadarLeadDynamics:
@@ -1035,6 +1037,7 @@ class DPathRadarController:
     model: Any,
     yaw_rate_rad_s: float = 0.0,
     radar_to_model_time_s: float = 0.0,
+    car_picture: CarPicture | None = None,
   ) -> DPathRadarOutput:
     path = _model_path(model)
     if len(path) < 2:
@@ -1554,12 +1557,13 @@ class DPathRadarController:
     far_closing = self.far_closing_tracker.update(
       time_s, v_ego, points if self.enable_radar_tracks > 0 else (), path,
       leads=(lead_one, lead_two), lane_change_active=_lane_change_active(model),
-      yaw_rate_rad_s=yaw_rate_rad_s,
+      yaw_rate_rad_s=yaw_rate_rad_s, frame_id=int(getattr(model, "frameId", 0)), picture=car_picture,
     )
     if self.enable_radar_tracks > 0:
       far_closing = nearer_provisional_car(
         far_closing, self.primary_matcher.provisional_match, v_ego, (lead_one, lead_two),
       )
+    far_seen = self.far_closing_tracker.seen_car
     return DPathRadarOutput(
       lead_one=lead_one,
       lead_two=lead_two,
@@ -1578,5 +1582,9 @@ class DPathRadarController:
       lead_far_closing=(
         self._lead_from_radar_point(far_closing.point, far_closing.d_path, 0.0, far_closing.need)
         if far_closing is not None else None
+      ),
+      lead_far_seen=(
+        self._lead_from_radar_point(far_seen.point, far_seen.d_path, 0.0, far_seen.need)
+        if far_seen is not None else None
       ),
     )

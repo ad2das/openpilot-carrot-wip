@@ -1,4 +1,4 @@
-"""Capped early deceleration for radarState.leadFarClosing."""
+"""Capped early deceleration for radarState.leadFarClosing and leadFarSeen."""
 
 import math
 from typing import Any
@@ -12,9 +12,9 @@ FAR_CLOSING_JERK = 1.0         # m/s^3, both directions
 FAR_CLOSING_PASSING_MAX_DREL = 100.0
 
 
-def get_far_closing_accel(radar_state: Any, passing: bool = False) -> float | None:
+def get_far_closing_accel(radar_state: Any, passing: bool = False, name: str = "leadFarClosing") -> float | None:
   """Requested (negative) acceleration, or None without a far closing car."""
-  lead = getattr(radar_state, "leadFarClosing", None)
+  lead = getattr(radar_state, name, None)
   if lead is None or not bool(getattr(lead, "status", False)) or not bool(getattr(lead, "radar", False)):
     return None
   if passing and not float(getattr(lead, "dRel", math.inf)) <= FAR_CLOSING_PASSING_MAX_DREL:

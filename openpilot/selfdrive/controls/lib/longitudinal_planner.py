@@ -92,7 +92,8 @@ class LongitudinalPlanner:
     self.longitudinal_actuator_delay = self.params.get_float("LongActuatorDelay") * 0.01
     self.v_ego_stopping = get_stopping_speed(self.params)
     self.far_closing_decel = FarClosingDecel()
-    self._far_closing_previous = init_a
+    self.far_seen_decel = FarClosingDecel()
+    self._far_closing_previous = self._far_limited_previous = init_a
 
   def update_lead_tracks(self, radar_state):
     for index, lead in enumerate((radar_state.leadOne, radar_state.leadTwo)):
@@ -429,12 +430,15 @@ class LongitudinalPlanner:
     enabled = not (reset_state or self.output_should_stop or cs.gasPressed or cs.brakePressed)
     # A stale report ramps out.
     passing = bool(cs.leftBlinker or cs.rightBlinker or carrot.lane_change_active)
-    requested = get_far_closing_accel(sm['radarState'], passing) if sm.all_checks(service_list=['radarState']) else None
+    radar_state = sm['radarState'] if sm.all_checks(service_list=['radarState']) else None
     uncapped = self.output_a_target
-    previous = self._far_closing_previous
-    self.output_a_target = self.far_closing_decel.update(uncapped, previous, requested, enabled, self.dt)
-    self._far_closing_previous = self.output_a_target
-    if self.far_closing_decel.cap is not None:
+    previous = self._far_limited_previous
+    # The limit for a car the camera confirmed runs beside the other one and never weakens it.
+    self._far_closing_previous = self.far_closing_decel.update(
+      uncapped, self._far_closing_previous, get_far_closing_accel(radar_state, passing), enabled, self.dt)
+    seen = self.far_seen_decel.update(uncapped, previous, get_far_closing_accel(radar_state, passing, "leadFarSeen"), enabled, self.dt)
+    self.output_a_target = self._far_limited_previous = min(self._far_closing_previous, seen)
+    if self.far_closing_decel.cap is not None or self.far_seen_decel.cap is not None:
       self.coasting_target = 0.0
     if self.output_a_target < uncapped:
       # The next plan continues from here. The desired speed follows the limited acceleration too,
