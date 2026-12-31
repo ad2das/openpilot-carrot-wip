@@ -83,6 +83,10 @@ TWIN_MAX_YAW_RPS = 0.05
 # Signs and amber lights (lookalikes.py) are told apart at the same speeds, also in turns.
 # A sign climbs out of the picture before it is passed; what it was is remembered this long.
 SIGN_MEMORY_S = 1.5
+# Below this the network holds nothing back: a missed red would cost more there than a wrong one.
+JUDGE_MIN_V_MPS = 30. / 3.6
+LOOK_S = .48  # the picture network looks at a red light twice at once and then every half second
+MIN_ELEVATION = .006   # a light nearer to the horizon says nothing about its distance
 
 # Flat-road tail-light gate (user decision: every road is assumed FLAT). On flat
 # ground anything whose whole box lies below the calibrated horizon is closer to
@@ -288,7 +292,7 @@ class FramePipeline:
     self._left_red: tuple[float, float] | None = None  # the red last followed: (time, distance)
     self._left_stood = self._left_under_way = False
     self.stopped_match_votes = 0
-    self._look_for_twins = self._look_for_boards = self._look_for_lookalikes = False
+    self._look_for_twins = self._look_for_boards = self._look_for_lookalikes = self._look_at_reds = False
     self.stopped_match: dict | None = None
     self._stale_box_ids: set[int] = set()
     self.standstill_box_votes = 0
@@ -647,25 +651,40 @@ class FramePipeline:
           (track.board_times if board else track.twin_times).append(float(now))
           if self.probe is not None:
             (self.probe.boards if board else self.probe.twins).add(track.track_id)
-      if self._look_for_lookalikes and cls in tracker.RED_FAMILY:
-        reds.append((track.track_id, boxes[track_idx]))
+      if self._look_at_reds:
+        elevation = (self.ego.foe_y - .5 * (boxes[track_idx][1] + boxes[track_idx][3])) / self.ego.focal_px
+        if elevation > MIN_ELEVATION:
+          track.climb.append((float(now), self.ego.odo.s, 1. / elevation))
+        if cls in tracker.RED_FAMILY:
+          reds.append((track.track_id, boxes[track_idx]))
       votes.append((track.track_id, cls, prob))
     self.tracker.record_votes(now, votes)
-    if reds and self.board_net is not None and self.probe is not None:
-      self._score_boards(reds, geom)
+    if reds and self.board_net is not None:
+      self._score_reds(reds, geom, now)
     return corrected
 
-  def _score_boards(self, reds, geom: crops.ViewGeometry) -> None:
-    """Write down what the board network says about each red vote. It decides nothing yet."""
+  def _score_reds(self, reds, geom: crops.ViewGeometry, now: float) -> None:
+    """What the picture network says about each red vote, see tracker.OTHER_MIN_SCORE."""
+    if not self._look_for_lookalikes:
+      reds = [red for red in reds if red[0] == self.last_track_id or self.tracker.track_by_id(red[0]).held]
+    tracks = [self.tracker.track_by_id(tid) for tid, _ in reds]
+    looked = [track.looks[-1][0] if track.looks else -math.inf for track in tracks]
+    due = [i for i in sorted(range(len(reds)), key=lambda i: (reds[i][0] != self.last_track_id, looked[i]))
+           if len(tracks[i].recent_scores(now)) < tracker.OTHER_MIN_LOOKS or now - looked[i] >= LOOK_S]
     started = time.perf_counter()
     try:
-      scores = self.board_net.looks(self.preprocess, [box for _, box in reds], geom)
+      scores = self.board_net.looks(self.preprocess, [reds[i][1] for i in due], geom) if due else []
     except Exception as exc:
-      print(f"tlvd: message board check off: {exc!r}", flush=True)
+      print(f"tlvd: picture check of red lights off: {exc!r}", flush=True)
       self.board_net = None
       return
-    self.probe.board_ms = (time.perf_counter() - started) * 1000.
-    self.probe.board_scores.update((tid, score) for (tid, _), score in zip(reds, scores, strict=True) if score is not None)
+    for i, score in zip(due, scores, strict=True):
+      if score is not None:
+        tracks[i].looks.append((float(now), score))
+        if self.probe is not None:
+          self.probe.board_scores[reds[i][0]] = score
+    if self.probe is not None and due:
+      self.probe.board_ms = (time.perf_counter() - started) * 1000.
 
   def _lookalike(self, track: tracker.Track, cls: int, box, geom: crops.ViewGeometry, now: float) -> int | None:
     """What a red vote really shows: OFF for a speed-limit sign, YELLOW for an amber light, None for red."""
@@ -805,9 +824,9 @@ class FramePipeline:
                   and self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft))
     pending = self._relocalize(now, detect, check_jump=check_jump)
     # Never while the state is red: these checks keep a red from starting, they do not lift one.
-    self._look_for_lookalikes = (self.ego is not None
-                                 and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
-                                 and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, math.inf))
+    self._look_at_reds = self.ego is not None and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, math.inf)
+    self._look_for_lookalikes = (self._look_at_reds
+                                 and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft))
     self._look_for_twins = (self.luma is not None and self.ego is not None
                             and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
                             and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, TWIN_MAX_YAW_RPS))
@@ -820,6 +839,14 @@ class FramePipeline:
       if not self._look_for_lookalikes:
         track.sign_times.clear()
     corrected = self._classify_tracks(now, geom, pending)
+    judge = self.ego is not None and self.ego.odo.straight_at(now, JUDGE_MIN_V_MPS, math.inf)
+    for track in self.tracker.tracks:
+      # During a red nothing new is held back, and what was stays so until the network finds a signal.
+      if self._look_for_lookalikes or track.held and len(track.recent_scores(now)) >= tracker.OTHER_MIN_LOOKS:
+        track.held = track.other(now)
+      # The light that was yellow is a signal: its red counts whatever the network says.
+      if not judge or track.was_yellow and self.machine.state == tracker.SignalState.yellow:
+        track.held = False
     if pending is not None:
       if corrected:
         self.refine_locks -= 1
@@ -839,8 +866,8 @@ class FramePipeline:
     confirmed = self._confirmed(now, onset_strict)
     view_args = {"image_width": image_width, "path_x": path_x, "path_y": path_y, "left_intent": left_intent,
                  "odo": self.ego.odo if self.ego is not None else None}
-    # A warning lamp pair (two looks at least) must not hide the signal behind it.
-    near = [c for c in live if not c[0].twin(now, 2)]
+    # A warning lamp pair (two looks at least) or something else than a signal must not hide the signal behind it.
+    near = [c for c in live if not (c[0].twin(now, 2) or c[0].held)]
     self._update_left_light(confirmed, near, now, v_ego_kph, view_args)
     confirmed_relevant = self._select_relevant(confirmed, near, view_args)
     relevant = confirmed_relevant
@@ -854,7 +881,7 @@ class FramePipeline:
       else:
         # Candidate-only frame: relevant selection for crop ordering and the
         # graded redLikely state; the state machine stays on confirmed input.
-        candidate = self._select_relevant(live, live, view_args)
+        candidate = self._select_relevant(near, near, view_args) or self._select_relevant(live, live, view_args)
         if candidate is not None:
           relevant = candidate
           red_likely = candidate[0].classifier_red_likely(now, onset_strict=onset_strict)
@@ -913,6 +940,8 @@ class FramePipeline:
     release_track = relevant[0] if relevant is not None and machine_red and not green_confirmed else None
     self._update_release(release_track, now, left_intent)
     state, conf = self.machine.update(now, lamp_state, machine_conf)
+    if state == lamp_state == tracker.SignalState.yellow:
+      confirmed_relevant[0].was_yellow = True
     if green_confirmed:
       self._left_red = None
     # A held machine colour can outlive the lamp that supplied it. A new

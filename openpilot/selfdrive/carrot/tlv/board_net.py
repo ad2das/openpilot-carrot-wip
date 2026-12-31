@@ -1,10 +1,11 @@
-"""Tells a message board from a signal: "감속운전", "결빙주의" with a red triangle, tunnel and
-bus-stop boards are read by the lamp classifier as a red light, with or without an arrow.
+"""Tells other red things from a signal: lamps of trucks and buses, message boards, shop lights,
+signs, beacons. The lamp classifier only sees the lamp itself and reads them as a red light.
 
 A small network looks at the light and its surroundings, 13.5 x 6.2 box heights, always
-at the same scale and with the light at the same place. The answer is a score: above
-MIN_SCORE the light is part of a board. Pixels outside the model view are black, as they
-were in training. models/README.md has the training data and the measured error rates.
+at the same scale and with the light at the same place. The answer is a score, above 0 it
+is something else than a signal. tracker.OTHER_MIN_SCORE says what happens then. Pixels outside
+the model view are black, as they were in training. models/README.md has the training data
+and the measured error rates.
 """
 from __future__ import annotations
 
@@ -16,15 +17,14 @@ from openpilot.selfdrive.carrot.tlv.refine import cv2
 CROP_H, CROP_W = 80, 176
 BOX_H = 13.             # height of the box in the crop
 BOX_X, BOX_Y = 79., 34.   # centre of the box in the crop
-MIN_SCORE = 1.5
-MAX_LIGHTS = 4
+MAX_LIGHTS = 2   # in one frame; the light that is followed comes first. Time on the C3X: `board_ms` in the vote records
 
 
 class BoardNet(backends.OnnxCpuBackend):
   def __init__(self, model_path: str = backends.BUNDLED_BOARD) -> None:
     if cv2 is None:
       raise backends.BackendError("cv2 is not available")
-    super().__init__(model_path, param_name="board model")
+    super().__init__(model_path, param_name="picture model")
     self._crops = np.zeros((MAX_LIGHTS, 3, CROP_H, CROP_W), dtype=np.uint8)
     for count in range(1, MAX_LIGHTS + 1):
       self._scores(count)   # compile before the first real light
@@ -32,7 +32,7 @@ class BoardNet(backends.OnnxCpuBackend):
   def _scores(self, count: int) -> np.ndarray:
     scores = np.asarray(self.infer(self._crops[:count])[0]).reshape(-1)
     if len(scores) != count or not np.isfinite(scores).all():
-      raise backends.BackendError("invalid board scores")
+      raise backends.BackendError("invalid picture scores")
     return scores
 
   def looks(self, view, boxes, geom) -> list[float | None]:

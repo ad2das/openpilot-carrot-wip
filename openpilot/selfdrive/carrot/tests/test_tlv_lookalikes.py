@@ -343,3 +343,182 @@ def test_a_sign_is_remembered_while_it_leaves_the_view():
   # An unknown light at the edge of the view is still a red.
   _, track, pipe = _drive(sign, seconds=1., box=gone)
   assert {c for _, c, _ in track.votes} == {int(L.RED)}
+
+
+class Scores:
+  """Stands in for the picture network."""
+  def __init__(self, *scores):
+    self.scores, self.calls = list(scores), 0
+
+  def looks(self, view, boxes, geom):
+    self.calls += 1
+    return [self.scores.pop(0) if len(self.scores) > 1 else self.scores[0]] * len(boxes)
+
+
+def _pipe(*scores, cls=L.RED):
+  return pipeline.FramePipeline(None, None, classifier=backends.StubClassifier(cls=int(cls), prob=.95), board_net=Scores(*scores))
+
+
+@pytest.mark.parametrize("score,red", [(-3., True), (.9, True), (1.1, False), (5., False), (None, True)])
+@pytest.mark.parametrize("cls", [L.RED, L.RED_LEFT])
+def test_the_picture_network_keeps_a_red_from_starting(cls, score, red):
+  states, track, pipe = _drive(red_lamp(7.), v=9., cls=cls, pipe=_pipe(score, cls=cls))
+  assert (states[2] != int(S.none)) == red and (set(states[2:]) == {int(S.none)}) != red
+  assert not pipe.last_red_likely and {c for _, c, _ in track.votes} == {int(cls)}
+
+
+@pytest.mark.parametrize("truck_s", [99., .15])
+def test_a_truck_lamp_does_not_hide_the_signal_behind_it(truck_s):
+  """Neither when the red starts nor later, whether its own light stays red or goes out."""
+  now, lights = 50., [tracker.Track(track_id=i, first_frame=0, last_frame=0, cls=int(L.RED), score=.9, box=box, view="far", focal_px=FOCAL)
+                      for i, box in ((1, _box(22)), (2, (CX - 9., HORIZON - 71., CX + 9., HORIZON - 64.5)))]
+  pipe = _pipe(-4.)
+  pipe._relocalize = lambda *a, **k: setattr(pipe, "_verified_ids", {1, 2})
+  pipe.board_net.looks = lambda view, boxes, geom: [5. if box[3] - box[1] > 10. else -4. for box in boxes]
+  pipe.tracker.tracks, odo, (y, uv) = lights, tracker.EgoOdometry(), _paint(**red_lamp(7.))
+  pipe.ego = tracker.EgoFrame(odo=odo, focal_px=FOCAL, foe_x=W / 2, foe_y=HORIZON, image_w=W, image_h=H)
+  data = np.concatenate((y.ravel(), uv.ravel()))
+  followed, classify = [], pipe.classifier.classify
+
+  def out_after_a_while(crops_input):
+    logits = classify(crops_input)
+    if now > 50. + truck_s:
+      logits[[track.track_id for track in pipe._classify_order()].index(1)] = [0.] * 7 + [9.]
+    return logits
+  pipe.classifier.classify = out_after_a_while
+  for i in range(40):
+    now = 50. + .1 * i
+    odo.update(now, 20., 0.)
+    for track in lights:
+      track.anchor_box, track.anchor_s, track.anchor_psi, track.last_frame = track.box, odo.s, odo.psi, pipe.frame_idx
+    pipe.preprocess.capture_nv12(data, W, H, W, W * H, _geom("far"))
+    pipe.capture_luma(y, W)
+    state = int(pipe.infer("far", _geom("far"), image_width=W, now=now, detect=False, v_ego_kph=72.).state)
+    followed.append((state, pipe.last_track_id))
+  assert followed[3:] == [(int(S.red), 2)] * 37 and lights[0].held
+  assert lights[0].votes[-1][1] == int(L.RED if truck_s > 9. else L.OFF)
+
+
+def test_the_picture_network_is_not_asked_when_slow():
+  pipe = _pipe(5.)
+  assert _drive(red_lamp(7.), v=5., seconds=1., pipe=pipe)[0][-1] == int(S.red) and pipe.board_net.calls == 0
+
+
+def test_the_picture_network_never_lifts_a_red():
+  pipe = _pipe(-3., -3., -3., 5.)
+  states, track, _ = _drive(red_lamp(7.), pipe=pipe)
+  assert states[2:] == [int(S.red)] * 28 and not track.held and track.other(52.9)
+  assert pipe.board_net.calls == 7 and not track.proven(52.9)   # it goes on looking: this red is no reason to brake early
+
+
+@pytest.mark.parametrize("scores,first", [((9., -3.), 2), ((-3., 9., -3.), 2), ((-1., 9., 9.), 2), ((4., 4., -3.), 11)])
+def test_a_red_is_taken_up_soon_after_wrong_scores(scores, first):
+  """One wrong look decides nothing; after two at the very start the red comes 1.1 s after the first vote."""
+  assert _drive(red_lamp(7.), v=9., pipe=_pipe(*scores))[0].index(int(S.red)) == first
+
+
+def test_a_red_after_its_yellow_counts_whatever_the_network_says():
+  _, _, pipe = _drive(red_lamp(7.), v=9., seconds=1., pipe=_pipe(5., cls=L.YELLOW))
+  assert pipe.machine.state == S.yellow
+  pipe.classifier.cls = int(L.RED)
+  assert _drive(red_lamp(7.), v=9., seconds=1., pipe=pipe, start=51.)[0][-1] == int(S.red)
+
+
+def test_the_yellow_of_one_light_says_nothing_about_another():
+  _, track, pipe = _drive(red_lamp(7.), v=9., seconds=1., pipe=_pipe(5., cls=L.YELLOW))
+  assert pipe.machine.state == S.yellow and track.was_yellow
+  pipe.classifier.cls, pipe.tracker.tracks = int(L.RED), []
+  assert int(S.red) not in _drive(red_lamp(7.), v=9., seconds=1., pipe=pipe, start=51.)[0]
+
+
+def test_the_picture_network_holds_nothing_back_below_30_kph():
+  """12-23 10:25:28 (clock of the car), 26 km/h: the red lamp was seen double, the network took it for something else."""
+  pipe = _pipe(5.)
+  assert set(_drive(red_lamp(7.), v=9., seconds=1., pipe=pipe)[0]) == {int(S.none)}
+  assert _drive(red_lamp(7.), v=8., seconds=1., pipe=pipe, start=51.)[0][0] == int(S.red)
+
+
+def test_the_picture_network_looks_at_few_lights_at_a_time():
+  """Two looks at once, then one in half a second, the light we follow first. While the state is red only that one."""
+  class Net(Scores):
+    def looks(self, view, boxes, geom):
+      self.calls += len(boxes[:2])
+      asked.append(len(boxes))
+      return ([5.] * len(boxes))[:2] + [None] * (len(boxes) - 2)
+  asked, now = [], 50.
+  pipe = pipeline.FramePipeline(None, None, classifier=object(), board_net=Net())
+  tracks = pipe.tracker.tracks = [tracker.Track(track_id=i, first_frame=0, last_frame=0, cls=int(L.RED), score=.9, box=_box(22), view="far",
+                                                focal_px=FOCAL) for i in range(4)]
+  pipe._look_for_lookalikes, pipe.last_track_id = True, 2
+  for i in range(20):
+    now = 50. + .1 * i
+    for track in tracks:
+      track.votes.append((now, int(L.RED), .95))
+    pipe._score_reds([(track.track_id, track.box) for track in tracks], None, now)
+    assert tracks[2].other(now) == (i > 0) and (i < 4 or all(track.other(now) for track in tracks))   # the third vote starts a red
+  assert pipe.board_net.calls <= 20 and all(len(track.looks) >= 4 for track in tracks)
+  pipe._look_for_lookalikes, calls = False, pipe.board_net.calls
+  for i in range(10):
+    pipe._score_reds([(track.track_id, track.box) for track in tracks], None, now + .5 + .1 * i)
+  assert pipe.board_net.calls == calls + 2 and tracks[2].looks[-1][0] > now + .9 > tracks[1].looks[-1][0]
+
+
+def test_a_picture_network_that_breaks_down_changes_nothing():
+  pipe = pipeline.FramePipeline(None, None, classifier=backends.StubClassifier(cls=int(L.RED), prob=.95), board_net=object())
+  assert _drive(red_lamp(7.), pipe=pipe)[0][2:] == [int(S.red)] * 28 and pipe.board_net is None
+
+
+# -------------------------------------------------------------- proven signals
+def _approach(pipe, height=4.4, start=90., v=15., seconds=3., gap=0., follow=False, wobble=0.):
+  """A light `height` m above the camera, `start` m ahead; follow = it drives ahead of us."""
+  pipe._relocalize = lambda *a, **k: setattr(pipe, "_verified_ids", {7})
+  odo, y_uv = tracker.EgoOdometry(), _paint(**red_lamp(7.))
+  pipe.ego = tracker.EgoFrame(odo=odo, focal_px=FOCAL, foe_x=W / 2, foe_y=HORIZON, image_w=W, image_h=H)
+  data = np.concatenate((y_uv[0].ravel(), y_uv[1].ravel()))
+  track = tracker.Track(track_id=7, first_frame=0, last_frame=0, cls=int(L.RED), score=.9, box=_box(22), view="far", focal_px=FOCAL)
+  pipe.tracker.tracks, proven = [track], []
+  for i in range(round(seconds * 10)):
+    now = 50. + .1 * i
+    odo.update(now, v, 0.)
+    cy = HORIZON - FOCAL * height / (start - (0. if follow else odo.s)) + wobble * (-1) ** i
+    track.anchor_box = track.box = (CX - 30., cy - 11., CX + 30., cy + 11.)
+    track.anchor_s, track.anchor_psi, track.last_frame = odo.s, odo.psi, pipe.frame_idx
+    pipe.preprocess.capture_nv12(data, W, H, W, W * H, _geom("far"))
+    pipe.capture_luma(y_uv[0], W)
+    pipe.infer("far", _geom("far"), image_width=W, now=now, detect=False, v_ego_kph=v * 3.6, observe=True)
+    proven.append(track.proven(now))
+  return proven, track
+
+
+@pytest.mark.parametrize("height", [3.2, 4.4, 6.])
+@pytest.mark.parametrize("wobble", [0., 1.5])
+def test_a_standing_signal_is_proven_within_two_seconds(height, wobble):
+  proven, _ = _approach(_pipe(-4.), height, wobble=wobble)
+  assert proven.index(True) <= 20 and proven[24]    # at 6 m it leaves the far view after that
+
+
+@pytest.mark.parametrize("case", [dict(follow=True), dict(follow=True, wobble=1.5), dict(height=1.2), dict(height=14.), dict(v=3.)])
+def test_lamps_that_do_not_come_closer_as_a_signal_are_not_proven(case):
+  assert not any(_approach(_pipe(-4.), **case)[0])
+
+
+@pytest.mark.parametrize("score", [-2.5, .5, 3., None])
+def test_without_the_picture_of_a_signal_nothing_is_proven(score):
+  proven, track = _approach(_pipe(score))
+  assert track.standing(52.9) and not any(proven)
+
+
+def test_without_the_network_nothing_is_proven():
+  assert not any(_approach(pipeline.FramePipeline(None, None, classifier=backends.StubClassifier(cls=int(L.RED), prob=.95)))[0])
+
+
+@pytest.mark.parametrize("inverse,standing", [([50., 49.2, 47.8, 47., 46.], True), ([10., 50., 12., 48., 6.], False)])
+def test_scattered_votes_are_no_approach(inverse, standing):
+  track = tracker.Track(track_id=1, first_frame=0, last_frame=0, cls=int(L.RED), score=.9, box=_box(22), view="far", focal_px=FOCAL)
+  track.climb.extend((k * .25, k * 4., y) for k, y in enumerate(inverse))
+  assert track.standing(1.) is standing
+
+
+def test_a_proof_ends_with_the_looks():
+  _, track = _approach(_pipe(-4.))
+  assert track.proven(53.) and not track.proven(55.)

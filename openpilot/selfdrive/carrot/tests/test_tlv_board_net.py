@@ -1,8 +1,9 @@
-"""Message boards and red lights (board_net.py). The score is only recorded so far.
+"""The picture network (board_net.py): message boards, lamps of vehicles and signals.
 
 "감속운전", the red triangle with "결빙주의 절대감속" and tunnel boards were read as red or as
 red + arrow by both cars from October on. The boards and signals here are drawn into a full
-NV12 frame, so the real conversion, crop and network are used.
+NV12 frame, so the real conversion, crop and network are used. What its answer does to the
+state is in test_tlv_lookalikes.py.
 """
 import cv2
 import numpy as np
@@ -13,7 +14,7 @@ from openpilot.selfdrive.carrot.tests.test_tlv_lookalikes import CX, CY, _box, _
 from openpilot.selfdrive.carrot.tlv import backends, board_net, observations, pipeline, tracker
 
 L, S = tracker.LampClass, tracker.SignalState
-RED, GREEN, WHITE, AMBER = (255, 60, 45), (60, 235, 130), (250, 250, 240), (255, 200, 30)
+RED, GREEN, WHITE, AMBER, OFF = (255, 60, 45), (60, 235, 130), (250, 250, 240), (255, 200, 30), (30, 32, 32)
 LETTERS = [   # 감 속 운 전
   "###..#. ..#..#. ..#..## .#...#. .#####. .#...#. .#####.",
   "...#... ..#.#.. .#...#. ...#... ####### ....... ######.",
@@ -43,11 +44,39 @@ def _board(h, top=(RED, RED, GREEN, GREEN), bottom=(WHITE,) * 4, night=22, panel
   return _nv12(cv2.resize(canvas, (400, 320), interpolation=cv2.INTER_AREA), night)
 
 
-def _head(h, lamps, night=22, bloom=1.):
-  """A signal head: lamps are (offset in h, colour)."""
-  radius = .3 * h
-  shapes = [(CX + dx * h, CY, radius, colour) for dx, colour in lamps]
-  return _paint(shapes, night=night, glow=[(3. * radius, tuple(bloom * .5 * c for c in lamps[0][1]))])
+# Colour of a red lamp by the distance from its centre in box heights, medians of 1,330 real signals: night, dusk, dull day.
+GLOW_AT = np.array([0, 2, 4, 6, 8, 10, 13, 17, 22, 30, 40, 90]) / 13.
+GLOW = {
+  (4, 5, 6): [(254, 252, 247), (255, 249, 234), (254, 191, 165), (190, 36, 20), (149, 23, 5), (115, 21, 3), (89, 19, 3), (79, 12, 3),
+              (73, 8, 3), (66, 6, 3), (56, 6, 4), (20, 5, 5)],
+  (46, 51, 54): [(251, 174, 64), (251, 155, 72), (217, 77, 67), (157, 44, 50), (106, 46, 51), (80, 50, 54), (65, 51, 55), (58, 52, 55),
+                 (54, 52, 55), (51, 52, 55), (49, 52, 54), (46, 51, 54)],
+  (66, 82, 90): [(237, 69, 66), (231, 72, 73), (193, 69, 77), (134, 64, 75), (97, 74, 82), (81, 80, 86), (74, 83, 89), (72, 83, 89),
+                 (70, 83, 89), (68, 84, 91), (65, 81, 89), (66, 82, 90)],
+}
+DULL = (66, 82, 90)
+
+
+def _head(h, lamps=(RED, OFF, OFF, OFF), sky=DULL, heads=((0., 0.),)):
+  """Signal heads on a mast arm. The detector's box holds the whole head, which is 2.3 to 3.5 times as wide as high."""
+  profile = np.array(GLOW[sky], np.float32) - sky
+  canvas = np.full((320, 400, 3), sky, np.float32)
+  canvas[int(160 + .05 * h):int(160 + .2 * h) + 1] *= .6
+  rows, columns = np.mgrid[:320, :400].astype(np.float32)
+  wide, light = .7 * len(lamps), np.zeros_like(canvas)
+  for dx, dy in heads:
+    x, y = 200 + (.6 + dx) * h, 160 + dy * h   # .6: middle of _box()
+    left, right, up, down = (max(0, round(v)) for v in (x - .5 * wide * h, x + .5 * wide * h, y - .45 * h, y + .45 * h))
+    canvas[up:down, left:right] = np.minimum((22, 24, 25), sky)
+    for k, colour in enumerate(lamps):
+      if colour is OFF:
+        continue
+      distance = np.hypot(columns - (x + (.7 * (k + .5) - .5 * wide) * h), rows - y) / h
+      glow = np.stack([np.interp(distance, GLOW_AT, profile[:, c]) for c in range(3)], -1)
+      light = np.maximum(light, glow if colour is RED else glow[..., [1, 0, 0]] * (.8, .9, .75))
+  canvas = cv2.GaussianBlur(np.minimum(canvas + light, 255).astype(np.float32), (0, 0), .07 * h)
+  canvas += np.random.default_rng(0).normal(0, 2.4, canvas.shape[:2])[..., None]
+  return _nv12(np.clip(canvas, 0, 255).astype(np.float32), int(np.mean(sky)))
 
 
 def _net():
@@ -69,15 +98,16 @@ def _score(net, frame, h, view="far"):
 @pytest.mark.parametrize("light", [{}, {"night": 175, "panel": 45}])
 def test_boards_are_recognised(net, view, h, top, light):
   for bottom in (WHITE, AMBER, RED):
-    assert _score(net, _board(h, top=top, bottom=(bottom,) * 4, **light), h, view) > board_net.MIN_SCORE
+    assert _score(net, _board(h, top=top, bottom=(bottom,) * 4, **light), h, view) > tracker.OTHER_MIN_SCORE
 
 
-@pytest.mark.parametrize("night", [12, 40, 175])
-@pytest.mark.parametrize("bloom", [.4, 1., 1.6])
+@pytest.mark.parametrize("sky", GLOW, ids=["night", "dusk", "dull"])
+@pytest.mark.parametrize("lamps", [(RED, OFF, OFF, OFF), (RED, OFF, GREEN, OFF), (RED, OFF, OFF)])
 @pytest.mark.parametrize("view,h", [("far", 8), ("far", 12), ("far", 18), ("far", 30), ("near", 14), ("near", 20), ("near", 36)])
-def test_signals_are_kept(net, view, h, bloom, night):
-  for lamps in ([(0., RED)], [(0., RED), (1.7, GREEN)], [(0., RED), (.85, AMBER)]):
-    assert _score(net, _head(h, lamps, night, bloom), h, view) < board_net.MIN_SCORE
+def test_signals_are_kept(net, view, h, lamps, sky):
+  """Also alone in the dark: a road the cars have never been on."""
+  for heads in (((0., 0.),), ((0., 0.), (5.5, 0.)), ((0., 0.), (-5.5, 0.), (4., 3.))):
+    assert _score(net, _head(h, lamps, sky, heads), h, view) < 0.
 
 
 @pytest.mark.parametrize("view", ["far", "near"])
@@ -102,7 +132,7 @@ def test_each_light_gets_its_own_score(net):
   scores = net.looks(view, [away, cut_off, _box(h)], geom)
   assert scores[1] is None and scores[2] == pytest.approx(net.looks(view, [_box(h)], geom)[0], abs=1e-4)
   assert net.looks(view, [], geom) == [] and net.looks(view, [cut_off], geom) == [None]
-  assert [s is None for s in net.looks(view, [_box(h)] * 6, geom)] == [False] * 4 + [True] * 2
+  assert [s is None for s in net.looks(view, [_box(h)] * 6, geom)] == [False] * board_net.MAX_LIGHTS + [True] * (6 - board_net.MAX_LIGHTS)
 
 
 def test_broken_boxes_and_noise(net):
@@ -137,32 +167,18 @@ def _drive(frame, cls=L.RED_LEFT, seconds=3., v=25., h=20, pipe=None):
   return states, t, pipe
 
 
-ARROW = [(0., RED), (1.7, GREEN)]
-
-
-@pytest.mark.parametrize("frame,cls,board", [(_board(20), L.RED_LEFT, True), (_board(20, top=(RED,) * 4), L.RED, True), (_head(20, ARROW), L.RED_LEFT, False)])
-def test_the_score_is_written_down_and_changes_nothing(frame, cls, board):
-  states, tracks = [], []
-  for net in (None, _net()):
-    pipe = pipeline.FramePipeline(None, None, classifier=backends.StubClassifier(cls=int(cls), prob=.95), board_net=net)
-    s, track, pipe = _drive(frame, cls, seconds=2., pipe=pipe)
-    states.append(s)
-    tracks.append((list(track.votes), list(track.board_times), track.red_confirmed_s))
-  assert states[0] == states[1] and tracks[0] == tracks[1]
+@pytest.mark.parametrize("frame,cls,board", [(_board(20), L.RED_LEFT, True), (_board(20, top=(RED,) * 4), L.RED, True),
+                                             (_head(20), L.RED, False), (_head(20, (RED, OFF, GREEN, OFF)), L.RED_LEFT, False)])
+def test_a_board_is_no_red_and_the_score_is_written_down(frame, cls, board):
+  states, _, _ = _drive(frame, cls, seconds=2.)
+  assert (set(states) == {int(S.none)}) == board and board or states[2:] == [int(S.redLeft if cls == L.RED_LEFT else S.red)] * 18
   _, track, pipe = _drive(frame, cls, seconds=.2)
-  assert (pipe.probe.board_scores[7] > board_net.MIN_SCORE) == board
+  assert (pipe.probe.board_scores[7] > tracker.OTHER_MIN_SCORE) == board
   pipe.probe.detect = True
   row = observations.History().observe(pipe.probe, frame_id=1, tracks=[track], geom=_geom("far"), selected=7, state=0, strict=True,
                                        exposure=50.2, skipped=0, dropped=0)
   assert row["votes"][0]["board_score"] == round(pipe.probe.board_scores[7], 3) and row["board_ms"] > 0
 
 
-@pytest.mark.parametrize("v,seconds", [(5., .2), (25., 2.)])   # slow; the state is red already
-def test_no_look_without_a_question(v, seconds):
-  assert not _drive(_head(20, ARROW), seconds=seconds, v=v)[2].probe.board_scores
-
-
-def test_a_network_that_breaks_down_changes_nothing():
-  pipe = pipeline.FramePipeline(None, None, classifier=backends.StubClassifier(cls=int(L.RED), prob=.95), board_net=object())
-  states, _, pipe = _drive(_head(20, ARROW), seconds=1., pipe=pipe)
-  assert states[2:] == [int(S.red)] * 8 and pipe.board_net is None
+def test_no_look_when_slow():
+  assert not _drive(_head(20), L.RED, seconds=.2, v=5.)[2].probe.board_scores

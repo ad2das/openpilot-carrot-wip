@@ -90,6 +90,22 @@ BOARD_MIN_V_MPS = 50. / 3.6
 # in the red window they also keep a new red from starting: single photos, half a second apart,
 # miss the sign. A light that turns red right after a sign is taken up after 0.8 s instead of 0.3 s.
 SIGN_MIN_LOOKS = 2
+# The picture network (board_net.py) scores each red vote: above 0 something else than a
+# signal is more likely. Two scores above this, and the mean of the last seconds too, keep
+# a new red from starting. One wrong picture does nothing. They never lift a red.
+LOOK_WINDOW_S = 2.
+OTHER_MIN_LOOKS = 2
+OTHER_MIN_SCORE = 1.
+# A proven signal may be braked for early (tlv_stop_tiers.EARLY_A_START): its pictures look like a
+# signal, and its elevation grows with the metres driven as that of a light standing 2.5-9 m above the camera
+# does. The lamps of a truck ahead stay where they are.
+PROVEN_MIN_LOOKS = 3
+PROVEN_SCORE = -3.
+STANDING_WINDOW_S = 3.5
+STANDING_MIN_VOTES = 5
+STANDING_MIN_M = 12.
+STANDING_MAX_SCATTER = .2       # of the distance; 99 % of the real signals of 17 days stay below it
+STANDING_HEIGHT_M = (2.5, 9.)
 # W150: release a held red when the newest votes are all green-family/left at
 # GREEN_RELEASE_PROB with no newer red vote. WREL4 (2026-10-23): N=4/P=0.75
 # replaces CP1's N=3/P=0.80. Route 477 dusk green voted 0.756-0.776 and never
@@ -361,6 +377,12 @@ class Track:
   # Last look that showed a speed-limit sign, and the times of all such looks (lookalikes.py).
   sign_s: float | None = None
   sign_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
+  # (time, score) of each look of the picture network (board_net.py). `held`: they keep the light from starting a red now.
+  looks: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=32))
+  held: bool = False
+  was_yellow: bool = False   # it was followed as a yellow light
+  # (time, metres driven, 1 / elevation) of the votes on a measured box, see standing().
+  climb: deque[tuple[float, float, float]] = field(default_factory=lambda: deque(maxlen=64))
 
   @property
   def cx(self) -> float:
@@ -406,6 +428,31 @@ class Track:
     looks = sum(1 for t in self.sign_times if t > start)
     return looks >= SIGN_MIN_LOOKS and 3 * looks >= 2 * sum(1 for t, c, _ in self.votes if t > start and c in RED_FAMILY)
 
+  def recent_scores(self, now: float) -> list[float]:
+    return [score for t, score in self.looks if t > now - LOOK_WINDOW_S]
+
+  def other(self, now: float) -> bool:
+    """The recent pictures show something else than a signal: a truck, a board, a shop."""
+    scores = self.recent_scores(now)
+    return (sum(score > OTHER_MIN_SCORE for score in scores) >= OTHER_MIN_LOOKS
+            and sum(scores) > OTHER_MIN_SCORE * len(scores))
+
+  def standing(self, now: float) -> bool:
+    """The light comes closer as fast as the car drives. 1 / elevation = distance / height falls by 1 / height per metre."""
+    votes = [(s, inverse) for t, s, inverse in self.climb if t > now - STANDING_WINDOW_S]
+    if len(votes) < STANDING_MIN_VOTES or votes[-1][0] - votes[0][0] < STANDING_MIN_M:
+      return False
+    driven, inverse = np.array(votes).T
+    slope, start = np.polyfit(driven, inverse, 1)
+    low, high = STANDING_HEIGHT_M
+    return bool(-1. / low < slope < -1. / high
+                and np.std(slope * driven + start - inverse) < STANDING_MAX_SCATTER * np.mean(inverse))
+
+  def proven(self, now: float) -> bool:
+    """A standing signal: neither its pictures nor its movement point to something else."""
+    scores = self.recent_scores(now)
+    return len(scores) >= PROVEN_MIN_LOOKS and sum(scores) < PROVEN_SCORE * len(scores) and self.standing(now)
+
   def classifier_confirmed(self, now: float, onset_strict: bool = False) -> tuple[int, float] | None:
     """(cls, confidence) from classifier votes counted by TIME, else None.
 
@@ -425,7 +472,7 @@ class Track:
                  if t > now - CLASSIFIER_RED_CONFIRM_WINDOW_S and c in red_set and p >= min_p]
     green_votes = [c for t, c, _ in self.votes if t > now - CLASSIFIER_RED_CONFIRM_WINDOW_S and c in GREEN_FAMILY]
     if len(red_votes) >= CLASSIFIER_RED_VOTES and not green_votes and not twin:
-      if self.board(now) or self.sign(now):
+      if self.board(now) or self.sign(now) or self.held:
         return None    # older yellow votes must not take over
       return int(_most_common(red_votes)), min(1.0, len(red_votes) / CLASSIFIER_RED_VOTES)
     best: tuple[int, float] | None = None
@@ -459,7 +506,7 @@ class Track:
     if t <= now - CLASSIFIER_RED_WINDOW_S:
       return False
     red_set = ONSET_RED_CLASSES if onset_strict else RED_FAMILY
-    return cls in red_set and prob >= RED_LIKELY_MIN_PROB and not (self.twin(now) or self.board(now) or self.sign(now))
+    return cls in red_set and prob >= RED_LIKELY_MIN_PROB and not (self.twin(now) or self.board(now) or self.sign(now) or self.held)
 
   def det_support(self, now: float, window_s: float = DET_SUPPORT_WINDOW_S) -> int:
     """W139c: detector matches (and creation) within (now - window_s, now]."""

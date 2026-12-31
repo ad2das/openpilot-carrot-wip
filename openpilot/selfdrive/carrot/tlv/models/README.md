@@ -20,26 +20,43 @@ mismatch. If runtime inference fails or returns invalid scores, it reloads
 the original graph once and retries the same frame at full size. Custom
 models retain their configured shapes.
 
-## Message board network
+## Picture network
 
-`tl_board.onnx` (sha256 d3a0c8b06d37e21c02304ddc9aec4039224eb2abde3aede628acfd5bc8689534, 387 KB, float32)
-answers one question about a light that was read as red: is it part of a message board? Input `crop`:
-uint8 RGB `[n,3,80,176]`, made by `board_net.crop_into`. Output `score`: `[n]`, a board above
-about 1.5. The score is only recorded (`board_score` in the vote records), nothing acts on it. `board_ms` is its time in that frame.
-Five plain convolutions, trained with the answers of a larger network (MobileNetV3-small), then
-once more with the real signals it had doubts about, with copies of single lamps set in a row and
-with smeared pictures, as in a turn.
+`tl_board.onnx` (sha256 3526db6602e244171d5aeb24cac131b09bbec3865fb134e5dc34b174e66c054f, 1891 KB, float32)
+answers one question about a light that was read as red: is it something else than a signal (lamps
+of trucks and buses, message boards, shop lights, signs, beacons)? Input `crop`: uint8 RGB `[n,3,80,176]`,
+made by `board_net.crop_into`. Output `score`: `[n]`, above 0 something else is more likely.
+`Track.other` keeps a new red from starting when two and more scores of the last 2 s and their mean are above 1.
+It never lifts a red; below 30 km/h and right after its own yellow a red counts whatever the scores say. The score
+is also written into the vote records (`board_score`, time of the frame in `board_ms`).
+About 30 ms per light are expected on the C3X: the network before it took 10 ms there (2,841 frames of 12-29 and 12-30)
+and 3.3 times less than this one on a PC. `board_ms` in the vote records shows the real time.
+Ten convolutions, trained for 16,000 steps with the answers of a larger network (ConvNeXt-T).
 
-- The file is trained on all road photos of the recorder, both cars, 2026-10-16 to 12-29: 1,286 photos
-  of 807 boards and 14,719 of real signals, truck lamps, signs and shop lights. It has no days left to
-  test on, so the numbers below are from the same recipe with days left out, at 1.5 and below 0.08 rad/s.
-- Trained up to 12-11, tested on 12-12 to 12-29: 82 % of the photos of boards found, 2 photos of real
-  reds taken for a board, no real red twice.
-- One day in four left out, four times: 74 to 80 % of the photos of boards. One of the four took a real red
-  with a left arrow for a board twice (day, 52 km/h, white plates beside it on the mast). Before the
-  smeared pictures another one did (night, 33 km/h, gentle bend). That is why the score decides nothing.
-- Boards of a kind that is not in the training are mostly missed (2 of 164 photos of the triangle board found,
-  56 of 249 of the winter boards, with those left out). Add photos and train again; do not lower the limit.
+- Trained on 74,946 pictures of red looks, both cars, 2026-10-15 to 12-30: 53,110 of signals, 11,456 of
+  other things, the rest unclear (only the larger network's answer is used for them). It has no days left to
+  test on; the numbers below are from networks that did not see the days they were tested on.
+- One picture, limit 1, one day in four left out: 0.83 and 0.63 % of the signals lost, 82 and 96 % of the other
+  things found (two of the four groups of days; all four with 6,000 steps: 0.63 % and 91.5 %).
+- The recorded votes of 17 days through the real rules, one look every 0.5 s (6,000 steps): red while the car drove
+  through without slowing 1,362 s before, about 530 s with the network (494 to 557 s). All 90 stops at a red stayed; the
+  largest delay of a labelled one was 0.6 s. Few pictures were saved, so a look often has to use a picture again: its score
+  is then drawn from 27,212 pairs of pictures of one light 0.3 to 1.0 s apart. With the same score twice it would be
+  426 s; if a missing picture counts as no look, 1,035 s.
+- Known real red lights that it holds back, label them as signals before the next training: 12-18 18:13:38 (night, 85 km/h,
+  one round lamp, red 2.8 s later, 109 m before the car had almost stopped), 12-25 17:26:25 (K5, red with a green arrow, blurred).
+- It is right from the first look: in the first 0.15 s of a red 92 % of the other things are found, later 90 to 97 %.
+- By the hand-made labels alone 0.81 % of the pictures of signals are lost, and 4 of 1,011 lights would be held back.
+  All four are wrong labels (a sign on a gantry, the lamps of a truck, a pair of warning lamps, a red glint beside a green signal).
+  Of 641 lights that turned green later 14 would be, one of them a signal (12-23 10:25:28 by the car's clock, a red lamp seen
+  double at 26 km/h, also wrong with the final network): label it as well.
+- Trained on the Palisade only and tested on the K5: 2.1 % of the pictures of signals lost, 89 % of the other
+  things found. All 19 stops of the K5 stayed; one red (12-26 15:26:38, many signs beside it) would have come 4.8 s
+  later without the exception for a red after its yellow.
+- The same roads are driven every day, so a network can learn the place instead of the light. In 40 % of the
+  training pictures the surroundings are replaced by those of another picture or by black. Without that, 8 to 68 %
+  of the signals were lost when the surroundings were replaced, with it 1.3 %. Keep it.
+- Add pictures and train again when something new is read as red; do not lower the limit.
 
 ## DSP detector DLCs (for the SNPE DSP backend)
 
