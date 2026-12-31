@@ -236,6 +236,9 @@ def test_lights_of_the_own_road_hang_up_to_6_m_to_the_right():
   assert select_relevant_tiered(go, 8, **kwargs, right_side=True) is None                            # maybe of another road
   go[0][0].red_confirmed_s = 1.0
   assert select_relevant_tiered(go, 8, **kwargs, right_side=True) is not None
+  far = [(light(2.0, 139.0)[0][0], LampClass.GREEN, 1.0)]
+  assert select_relevant_tiered(far, 8, near_candidates=light(7.0), **kwargs, right_side=True) is not None
+  assert select_relevant_tiered(far, 8, near_candidates=light(5.0), **kwargs, right_side=True) is None
   ahead, right = light(2.0), light(5.0)
   assert select_relevant_tiered(ahead + right, 8, **kwargs, right_side=True)[0] is ahead[0][0]
   assert select_relevant_tiered(right, 8, near_candidates=ahead, **kwargs, right_side=True) is None  # its colour is not known yet

@@ -1045,9 +1045,12 @@ def select_relevant_tiered(confirmed: list[tuple[Track, int, float]], frame_idx:
   if right_side and not kwargs["left_intent"]:
     reds = [c for c in confirmed
             if int(c[1]) in RED_FAMILY or (c[0].red_confirmed_s is not None and c[0].inherit_pending_since is None)]
-    best = select_relevant(reds, frame_idx, max_right_m=RIGHT_LATERAL_M, max_distance_m=RIGHT_MAX_DISTANCE_M, **kwargs)
+    right = {**kwargs, "max_right_m": RIGHT_LATERAL_M, "max_distance_m": RIGHT_MAX_DISTANCE_M}
+    best = select_relevant(reds, frame_idx, **right)
     if best is not None:
       return best
+    if near_candidates and select_relevant(near_candidates, frame_idx, **right) is not None:
+      return None    # 12-24 16:12: the green 139 m ahead, and the own red at 40 m was not confirmed yet
   return select_relevant(confirmed, frame_idx, min_distance_m=RELEVANT_MAX_DISTANCE_M,
                          max_distance_m=RELEVANT_FAR_MAX_DISTANCE_M, **kwargs)
 
