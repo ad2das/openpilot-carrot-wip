@@ -259,6 +259,23 @@ def _drive_change(v_ego_kph, left_intent=False, near_box=NEAR, far_box=FAR):
   return pipe, seen
 
 
+def test_the_car_does_not_start_when_only_the_next_crossing_turns_green():
+  """The own light, 3 m to the right, stays red. The one behind it, straight ahead, was red too: its green is a start."""
+  pipe = _pipe_with_confirmed_red(0.0)
+  pipe._classify_tracks = lambda *a, **k: False
+  near, far = _light(1, (1228.0, 300.0, 1262.0, 333.0), ()), _light(2, (950.0, 420.0, 980.0, 435.0), ())
+  for i in range(1, 51):
+    now = i * 0.1
+    near.votes.append((now, RED, 0.96))
+    if now >= 1.0:
+      far.votes.append((now, RED, 0.96) if now < 2.0 else (now, GREEN, 0.9))
+    pipe.tracker.tracks = [near, far] if now >= 1.0 else [near]
+    out = pipe.infer("far", _far_geom(), image_width=W, now=now, detect=False, v_ego_kph=0.0)
+    if now >= 2.0:
+      assert out.state == tracker.SignalState.red, now
+  assert pipe.tracker.go_after_red(2, 5.0) and pipe.last_track_id == 1
+
+
 @pytest.mark.parametrize(("near_box", "far_box"), (
   (NEAR, FAR),
   ((1228.0, 300.0, 1262.0, 333.0), (950.0, 420.0, 980.0, 435.0)),    # 3 m to the right; the far one straight ahead

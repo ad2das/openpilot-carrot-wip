@@ -1049,8 +1049,10 @@ def select_relevant_tiered(confirmed: list[tuple[Track, int, float]], frame_idx:
     best = select_relevant(reds, frame_idx, **right)
     if best is not None:
       return best
-    if near_candidates and select_relevant(near_candidates, frame_idx, **right) is not None:
-      return None    # 12-24 16:12: the green 139 m ahead, and the own red at 40 m was not confirmed yet
+    unknown = [c for c in near_candidates or () if all(c[0] is not k[0] for k in confirmed)]
+    if select_relevant(unknown, frame_idx, **right) is not None:
+      # 12-24 16:12: the green 139 m ahead, and the own red at 40 m was not confirmed yet. A far red still counts.
+      confirmed = [c for c in confirmed if int(c[1]) in RED_FAMILY]
   return select_relevant(confirmed, frame_idx, min_distance_m=RELEVANT_MAX_DISTANCE_M,
                          max_distance_m=RELEVANT_FAR_MAX_DISTANCE_M, **kwargs)
 
