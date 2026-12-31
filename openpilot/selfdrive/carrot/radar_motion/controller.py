@@ -1554,6 +1554,7 @@ class DPathRadarController:
     far_closing = self.far_closing_tracker.update(
       time_s, v_ego, points if self.enable_radar_tracks > 0 else (), path,
       leads=(lead_one, lead_two), lane_change_active=_lane_change_active(model),
+      yaw_rate_rad_s=yaw_rate_rad_s,
     )
     if self.enable_radar_tracks > 0:
       far_closing = nearer_provisional_car(

@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from openpilot.selfdrive.carrot.radar_motion.far_closing import FarClosingTracker, needed_decel
+from openpilot.selfdrive.carrot.radar_motion.far_closing import FarClosingTracker, lateral_lag_correction, needed_decel
+from openpilot.selfdrive.carrot.radar_motion.predictor import project_to_model_path
 from openpilot.selfdrive.carrot.radar_motion.primary import RadarPointSnapshot
 from openpilot.selfdrive.controls.lib.far_closing_decel import (
   FAR_CLOSING_JERK,
@@ -69,15 +70,86 @@ def test_not_reported(kw):
   assert first(run(2.0, **kw)) is None
 
 
-def test_curved_path_is_not_trusted():
-  # The car is exactly on the path, but the path bends away from straight ahead. Model y is right+, radar y left+.
-  def on_bend(offset):
-    path = tuple((float(x), -offset * (x / 150.0) ** 2) for x in range(0, 191, 5))
-    return run(2.0, path=path, y=lambda t: offset * ((160.0 - (V_EGO - 60.0 / 3.6) * t) / 150.0) ** 2)
-  assert first(on_bend(4.0)) is None
-  gentle = on_bend(1.0)
-  assert first(gentle) == pytest.approx(0.6, abs=DT + 1e-6)
-  assert all(abs(car.d_path) < 0.05 for _, car in gentle if car is not None)
+def bend_entry(side=0.0, radar_lag_s=0.9, yaw=None, sharpness=5.0e-6):
+  """Drive at V_EGO into a bend that tightens steadily; the car ahead stays `side` m off our path. Model y is right+, radar y left+."""
+  tracker, out, v_lead = FarClosingTracker(), [], 60.0 / 3.6
+  def path_y(t, x):
+    return sharpness * V_EGO * t * x * x / 2.0 + sharpness * x ** 3 / 6.0
+  for i in range(int(round(2.0 / DT))):
+    t = i * DT
+    d_rel = 148.0 - (V_EGO - v_lead) * t
+    path = tuple((float(x), -path_y(t, x)) for x in range(0, 191, 5))
+    # The radar still shows the lateral position of radar_lag_s ago.
+    p = point(d_rel, v_lead, path_y(t - radar_lag_s, d_rel) + side)
+    true_yaw = sharpness * V_EGO * t * V_EGO
+    out.append((t, tracker.update(10.0 + t, V_EGO, (p,), path, yaw_rate_rad_s=true_yaw if yaw is None else yaw)))
+  return out
+
+
+def test_car_in_our_lane_is_followed_into_a_bend():
+  out = bend_entry()
+  assert first(out) == pytest.approx(0.6, abs=DT + 1e-6)
+  assert all(car is not None for t, car in out if t > 0.7)
+  # The path is far from straight ahead here, so the position as measured is not accepted.
+  assert first(bend_entry(yaw=0.0)) is None
+
+
+@pytest.mark.parametrize("side", [-3.5, -3.0, 3.0, 3.5])
+@pytest.mark.parametrize("yaw", [None, 0.0, float("nan")])
+@pytest.mark.parametrize("radar_lag_s", [0.0, 0.45, 0.9])
+@pytest.mark.parametrize("sharpness", [2.0e-6, 5.0e-6, 9.0e-6])
+def test_car_of_the_next_lane_stays_out_in_a_bend(side, yaw, radar_lag_s, sharpness):
+  assert first(bend_entry(side, radar_lag_s, yaw, sharpness)) is None
+
+
+def test_bend_car_is_released_without_yaw_rate_or_when_the_radar_puts_it_in_the_next_lane():
+  k = 1.0 / 1500.0
+  path = tuple((float(x), -k * x * x / 2.0) for x in range(0, 191, 5))
+  def bend(yaw=lambda t: k * V_EGO, shift=lambda t: 0.0):
+    tracker, out = FarClosingTracker(), []
+    for i in range(40):
+      d_rel = 148.0 - (V_EGO - 60.0 / 3.6) * i * DT
+      p = point(d_rel, 60.0 / 3.6, k * d_rel ** 2 / 2.0 + shift(i * DT))
+      out.append((i * DT, tracker.update(10.0 + i * DT, V_EGO, (p,), path, yaw_rate_rad_s=yaw(i * DT))))
+    return out
+  assert all(car is not None for t, car in bend() if t > 0.7)
+  # livePose becomes invalid: radard hands over 0.
+  assert all(car is None for t, car in bend(yaw=lambda t: k * V_EGO if t < 1.0 else 0.0) if t >= 1.0)
+  # The correction would still hide a car 3.5 m beside us (wrong yaw rate).
+  drift = bend(yaw=lambda t: k * V_EGO if t < 1.0 else k * V_EGO - 0.016, shift=lambda t: 0.0 if t < 1.0 else -3.5)
+  assert first(drift) < 1.0 and all(car is None for t, car in drift if t >= 1.0)
+
+
+def test_lag_correction_sign_and_limit():
+  # A path that swings to the left ahead (radar left+): the late radar shows the car too far right, so the correction is positive.
+  left = tuple((float(x), -4.0e-6 * x ** 3 / 6.0) for x in range(0, 191, 5))
+  d_path = project_to_model_path(left, 140.0, 0.0)
+  assert lateral_lag_correction(d_path, 140.0, V_EGO, 0.0) == pytest.approx(0.9 * V_EGO * 4.0e-6 * 140.0 ** 2 / 2.0, rel=0.05)
+  # In a steady bend the turning car's own rotation cancels the slope.
+  k = 1.0 / 1500.0
+  steady = tuple((float(x), -k * x * x / 2.0) for x in range(0, 191, 5))
+  assert lateral_lag_correction(project_to_model_path(steady, 140.0, k * 140.0 ** 2 / 2.0), 140.0, V_EGO, k * V_EGO) == pytest.approx(0.0, abs=0.1)
+  assert lateral_lag_correction(d_path, 140.0, V_EGO, -1.0) == 2.0
+  assert lateral_lag_correction(d_path, 140.0, V_EGO, 1.0) == -2.0
+
+
+def test_bend_needs_a_car_that_was_on_our_path_from_the_start():
+  # Steady bend, right position, but the car comes over from the next lane first.
+  k = 1.0 / 1500.0
+  path = tuple((float(x), -k * x * x / 2.0) for x in range(0, 191, 5))
+  def bend(shift):
+    return run(2.5, d0=148.0, path=path, yaw_rate_rad_s=k * V_EGO, y=lambda t: k * (148.0 - (V_EGO - 60.0 / 3.6) * t) ** 2 / 2.0 + shift(t))
+  assert first(bend(lambda t: 0.0)) == pytest.approx(0.6, abs=DT + 1e-6)
+  assert first(bend(lambda t: min(3.5, max(0.0, 7.0 - 3.5 * t)))) is None
+
+
+def test_bend_test_starts_at_150_m():
+  k = 1.0 / 1500.0
+  path = tuple((float(x), -k * x * x / 2.0) for x in range(0, 191, 5))
+  out = run(3.0, d0=172.0, path=path, yaw_rate_rad_s=k * V_EGO, y=lambda t: k * (172.0 - (V_EGO - 60.0 / 3.6) * t) ** 2 / 2.0)
+  assert 148.0 < next(car for _, car in out if car is not None).point.d_rel <= 150.0
+  # As measured on a straight road it still starts up to 175 m.
+  assert next(car for _, car in run(3.0, d0=172.0) if car is not None).point.d_rel > 160.0
 
 
 def test_lane_change_confirms_again():

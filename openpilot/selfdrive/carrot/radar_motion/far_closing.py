@@ -4,8 +4,16 @@ The lead selector accepts a radar-only moving car up to 100 m, because the
 lateral position of a single return is not reliable farther out. On a fast road
 that leaves only 3-4 s for a car driving 40-50 km/h slower, and the MPC then has
 to brake hard. This tracker never selects a lead: it only reports a car that has
-stayed on a nearly straight model path long enough, so the planner may start a
-small, capped deceleration before the selector takes over.
+stayed on the model path long enough, so the planner may start a small, capped
+deceleration before the selector takes over.
+
+Two tests can confirm a car. The first takes the radar's position as it is and
+asks for a nearly straight path. The second also works in bends: the radar's
+lateral position is late, so where a bend begins or ends it shows a car that
+keeps its lane where the lane was about 0.9 s ago, 2-4 m off at 100-175 m.
+Measured on both front radars (Palisade Mando, K5 CAN-FD) against the road
+driven afterwards. That test corrects the delay and also asks that the car has
+been on our path ever since the radar found it.
 """
 
 from __future__ import annotations
@@ -15,7 +23,7 @@ from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
-from openpilot.selfdrive.carrot.radar_motion.predictor import project_to_model_path
+from openpilot.selfdrive.carrot.radar_motion.predictor import ModelPathProjection, project_to_model_path
 from openpilot.selfdrive.carrot.radar_motion.primary import (
   RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M, RadarPointSnapshot, VisionRadarMatch,
 )
@@ -28,9 +36,22 @@ FAR_CLOSING_MAX_DREL_M = 175.0
 FAR_CLOSING_MIN_HOLD_DREL_M = 90.0
 FAR_CLOSING_MIN_ENTRY_CLOSING_MPS = 4.0
 FAR_CLOSING_MIN_HOLD_CLOSING_MPS = 2.0
-FAR_CLOSING_MIN_NEED_MPS2 = 0.3
 FAR_CLOSING_ENTRY_DPATH_M = 1.3
 FAR_CLOSING_HOLD_DPATH_M = 2.0
+# As measured, on a nearly straight path.
+FAR_CLOSING_STRAIGHT_MIN_NEED_MPS2 = 0.3
+# Corrected for the delay of the radar's lateral position.
+FAR_CLOSING_LATERAL_LAG_S = 0.9
+FAR_CLOSING_MAX_LATERAL_LAG_M = 2.0
+FAR_CLOSING_CORRECTED_MIN_NEED_MPS2 = 0.2
+# Farther out the K5 radar puts every fourth car of the next lane more than 2 m off.
+FAR_CLOSING_CORRECTED_MAX_ENTRY_DREL_M = 150.0
+# Mean |dPath| since the radar found the car: a car that was beside us before stays out.
+FAR_CLOSING_CORRECTED_HISTORY_DPATH_M = 1.1
+# Never report a car the radar itself puts in the next lane, however good the correction.
+FAR_CLOSING_CORRECTED_RAW_DPATH_M = 2.5
+# With another car this much nearer on our path, wait until the far one matters.
+FAR_CLOSING_CORRECTED_NEARER_LEAD_M = 15.0
 FAR_CLOSING_CONFIRMATION_S = 0.6
 FAR_CLOSING_DPATH_SAMPLES = 10
 FAR_CLOSING_VLEAD_SAMPLES = 20
@@ -53,10 +74,15 @@ def needed_decel(v_ego: float, v_lead: float, d_rel: float) -> float:
 class _Track:
   time_s: float
   d_rel: float
+  raw_d_paths: deque = field(default_factory=lambda: deque(maxlen=FAR_CLOSING_DPATH_SAMPLES))
   d_paths: deque = field(default_factory=lambda: deque(maxlen=FAR_CLOSING_DPATH_SAMPLES))
   v_leads: deque = field(default_factory=lambda: deque(maxlen=FAR_CLOSING_VLEAD_SAMPLES))
+  since_s: float | None = None
+  abs_d_path_sum: float = 0.0
+  samples: int = 0
   on_path_since_s: float | None = None
-  active: bool = False
+  straight_active: bool = False
+  corrected_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +95,23 @@ class FarClosingCar:
 def _accel(samples: Sequence[tuple[float, float]]) -> float:
   (t0, v0), (t1, v1) = samples[0], samples[-1]
   return (v1 - v0) / (t1 - t0) if t1 - t0 >= 0.5 else 0.0
+
+
+def lateral_lag_correction(projection: ModelPathProjection, d_rel: float, v_ego: float, yaw_rate_rad_s: float) -> float:
+  """What the late radar still misses of the lane's sideways motion at this distance (m, left positive)."""
+  if projection.tangent_x < 0.5:
+    return 0.0
+  slope = projection.tangent_y / projection.tangent_x
+  missing = FAR_CLOSING_LATERAL_LAG_S * (v_ego * slope - yaw_rate_rad_s * d_rel)
+  return max(-FAR_CLOSING_MAX_LATERAL_LAG_M, min(FAR_CLOSING_MAX_LATERAL_LAG_M, missing))
+
+
+def _nearer_lead(point: RadarPointSnapshot, leads: Iterable[dict | None]) -> bool:
+  return any(
+    lead is not None and lead.get("status")
+    and float(lead["dRel"]) < point.d_rel - FAR_CLOSING_CORRECTED_NEARER_LEAD_M
+    for lead in leads
+  )
 
 
 def _covered_by_lead(point: RadarPointSnapshot, leads: Iterable[dict | None]) -> bool:
@@ -113,6 +156,7 @@ class FarClosingTracker:
     path: Sequence[tuple[float, float]],
     leads: Iterable[dict | None] = (),
     lane_change_active: bool = False,
+    yaw_rate_rad_s: float = 0.0,
   ) -> FarClosingCar | None:
     if (
       not math.isfinite(time_s) or not math.isfinite(v_ego) or v_ego <= FAR_CLOSING_MIN_VEGO_MPS or len(path) < 2
@@ -124,6 +168,9 @@ class FarClosingTracker:
 
     leads = tuple(leads)
     path_end = path[-1][0]
+    # radard hands over exactly 0 while livePose is invalid. Without the yaw rate the
+    # correction would pull a car of the next lane on to our path in a steady bend.
+    yaw_known = math.isfinite(yaw_rate_rad_s) and yaw_rate_rad_s != 0.0
     best: FarClosingCar | None = None
     for point in points:
       if (
@@ -144,39 +191,63 @@ class FarClosingTracker:
       gap_s = time_s - track.time_s
       track.time_s, track.d_rel = time_s, point.d_rel
 
-      raw_d_path = project_to_model_path(path, point.d_rel, point.y_rel).d_path
-      track.d_paths.append(raw_d_path)
-      d_path = sum(track.d_paths) / len(track.d_paths)
-      closing = v_ego - point.v_lead
+      projection = project_to_model_path(path, point.d_rel, point.y_rel)
+      lag = lateral_lag_correction(projection, point.d_rel, v_ego, yaw_rate_rad_s) if yaw_known else 0.0
       on_path_range = point.d_rel <= path_end
+      track.raw_d_paths.append(projection.d_path)
+      if on_path_range:
+        if track.since_s is None:
+          track.since_s = time_s
+        track.d_paths.append(projection.d_path + lag)
+        track.abs_d_path_sum += abs(projection.d_path + lag)
+        track.samples += 1
+      raw_d_path = sum(track.raw_d_paths) / len(track.raw_d_paths)
+      d_path = sum(track.d_paths) / max(1, len(track.d_paths))
+      closing = v_ego - point.v_lead
+      near_straight = abs(projection.center_y) <= RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M
       track.v_leads.append((time_s, point.v_lead))
       # A car that clearly speeds up opens the gap by itself.
       need = needed_decel(v_ego, point.v_lead, point.d_rel) - max(0.0, _accel(track.v_leads) - FAR_CLOSING_STEADY_ACCEL_MPS2)
 
-      if track.active:
-        track.active = (
-          on_path_range and abs(d_path) <= FAR_CLOSING_HOLD_DPATH_M
-          and closing > FAR_CLOSING_MIN_HOLD_CLOSING_MPS
-        )
-        if not track.active:
+      hold = on_path_range and closing > FAR_CLOSING_MIN_HOLD_CLOSING_MPS
+      entry = on_path_range and closing > FAR_CLOSING_MIN_ENTRY_CLOSING_MPS
+
+      if track.straight_active:
+        track.straight_active = hold and abs(raw_d_path) <= FAR_CLOSING_HOLD_DPATH_M
+        if not track.straight_active:
           track.on_path_since_s = None
       elif not (
-        on_path_range and abs(d_path) <= FAR_CLOSING_ENTRY_DPATH_M
-        and abs(raw_d_path - point.y_rel) <= RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M
-        and closing > FAR_CLOSING_MIN_ENTRY_CLOSING_MPS
+        entry and near_straight and abs(raw_d_path) <= FAR_CLOSING_ENTRY_DPATH_M
       ):
         track.on_path_since_s = None
       else:
         if track.on_path_since_s is None or gap_s > FAR_CLOSING_MAX_ENTRY_GAP_S:
           track.on_path_since_s = time_s
-        track.active = (
+        track.straight_active = (
           time_s - track.on_path_since_s >= FAR_CLOSING_CONFIRMATION_S - 1e-6
           and point.d_rel >= FAR_CLOSING_MIN_ENTRY_DREL_M
-          and need >= FAR_CLOSING_MIN_NEED_MPS2
+          and need >= FAR_CLOSING_STRAIGHT_MIN_NEED_MPS2
         )
 
-      if track.active and need > 0.0 and not _covered_by_lead(point, leads) and (best is None or need > best.need):
-        best = FarClosingCar(point, d_path, need)
+      correction_ok = (yaw_known or near_straight) and abs(projection.d_path) <= FAR_CLOSING_CORRECTED_RAW_DPATH_M
+      if track.corrected_active:
+        track.corrected_active = hold and correction_ok and abs(d_path) <= FAR_CLOSING_HOLD_DPATH_M
+      else:
+        track.corrected_active = (
+          entry and correction_ok and track.since_s is not None and abs(d_path) <= FAR_CLOSING_ENTRY_DPATH_M
+          and time_s - track.since_s >= FAR_CLOSING_CONFIRMATION_S - 1e-6
+          and len(track.d_paths) == FAR_CLOSING_DPATH_SAMPLES
+          and track.abs_d_path_sum <= FAR_CLOSING_CORRECTED_HISTORY_DPATH_M * track.samples
+          and FAR_CLOSING_MIN_ENTRY_DREL_M <= point.d_rel <= FAR_CLOSING_CORRECTED_MAX_ENTRY_DREL_M
+          and need >= FAR_CLOSING_CORRECTED_MIN_NEED_MPS2
+          and not _nearer_lead(point, leads)
+        )
+
+      if (
+        (track.straight_active or track.corrected_active)
+        and need > 0.0 and not _covered_by_lead(point, leads) and (best is None or need > best.need)
+      ):
+        best = FarClosingCar(point, raw_d_path if track.straight_active else d_path, need)
 
     for track_id in [k for k, track in self._tracks.items() if time_s - track.time_s > FAR_CLOSING_MAX_TRACK_GAP_S]:
       del self._tracks[track_id]
