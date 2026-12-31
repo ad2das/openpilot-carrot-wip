@@ -929,12 +929,15 @@ class CarrotPlanner:
       # W144: the lamp turned green but only the model guard holds the start.
       # Raise the existing "traffic sign changed" alert (its chime) so the driver
       # knows, at most once per held red episode. This never starts the car.
-      if (blocked_edge and v_stopped and engaged and not gas and not cooldown
+      # The same for a held red that only the wide camera still sees and that has turned green there.
+      wide_green = (self.trafficState_carrot == 1 and self.trafficState_carrot_src == 1 and state_in in (0, 1)
+                    and not left_intent and bool(getattr(carrot_man, 'tlvWideGreen', False)))
+      if ((blocked_edge or wide_green) and v_stopped and engaged and not gas and not cooldown
           and not self.tlv_green_chime_done):
         self.add_event(EventName.trafficSignChanged)
         self.tlv_green_chime_done = True
         red_age = -1.0 if self.tlv_red_confirmed_at is None else time.monotonic() - self.tlv_red_confirmed_at
-        cloudlog.event("tlv_green_chime", state_in=int(state_in),
+        cloudlog.event("tlv_green_chime", state_in=int(state_in), wide=wide_green,
                        v_ego=float(v_ego_kph * CV.KPH_TO_MS), red_age_s=float(red_age))
       if self.trafficState_carrot != 1 or gas or not engaged or v_moving_end:
         self.tlv_green_chime_done = False

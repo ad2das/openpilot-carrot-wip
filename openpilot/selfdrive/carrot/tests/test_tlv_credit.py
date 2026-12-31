@@ -340,6 +340,7 @@ def test_choose_frame_kind_far_only_still_saves_for_overdue_detector():
 
 def test_publish_fills_credit_telemetry(monkeypatch):
   runner = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
+  runner.wide_green = tlvd.widecam.WideGreen()
   runner.last_view = "far"
   runner.cars = cars.CarFinder()
   runner.dropped = 5

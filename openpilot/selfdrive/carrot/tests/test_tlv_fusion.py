@@ -1501,6 +1501,47 @@ def test_navi_source_does_not_chime(monkeypatch):
   assert [e for e in events if e[0] == 'tlv_green_chime'] == []
 
 
+@pytest.mark.parametrize("state, src", [(1, 1), (0, 0)])  # the fusion still holds the red, or only the planner does (B1)
+def test_a_wide_green_chimes_once_and_never_starts_the_car(monkeypatch, state, src):
+  _chimes, events = _record_chime(monkeypatch)
+  planner, chimes = _chime_planner(False, monkeypatch)     # the driving model would go, too
+  planner.model_stop_clear_since = time.monotonic() - 5.0
+  planner._update_carrot_man(gate_sm(carrot_man_message(state=1, src=1)), 0.0, 60.0)
+  message = carrot_man_message(state=state, src=src)
+  assert chimes == []
+  message.tlvWideGreen = True
+  before = planner.xState
+  for _ in range(60):
+    assert planner._update_carrot_man(gate_sm(message), 0.0, 60.0) == (60.0, planner.carrot_stay_stop)
+  assert chimes == ['trafficSignChanged']
+  assert planner.xState == before == XState.e2eStopped and planner.trafficState_carrot == 1 and planner.traffic_starting_count == 0
+  assert [kw["wide"] for name, kw in events if name == 'tlv_green_chime'] == [True]
+
+
+@pytest.mark.parametrize("held, v_kph, sm", [
+  ((1, 1), 20.0, {}), ((1, 1), 0.0, {"gas": True}), ((1, 1), 0.0, {"enabled": False}), ((1, 0), 0.0, {}), ((0, 0), 0.0, {}),
+  ((1, 1), 0.0, {"left": True}),
+])
+def test_no_wide_chime_without_a_held_red_of_the_camera(monkeypatch, held, v_kph, sm):
+  _record_chime(monkeypatch)
+  planner, chimes = _chime_planner(True, monkeypatch)
+  planner.trafficState_carrot, planner.trafficState_carrot_src = held
+  message = carrot_man_message(state=0, src=0)
+  message.tlvWideGreen = True
+  planner._update_carrot_man(gate_sm(message, **sm), v_kph, 60.0)
+  assert chimes == []
+
+
+def test_no_wide_chime_while_the_road_camera_may_see_a_red(monkeypatch):
+  _record_chime(monkeypatch)
+  planner, chimes = _chime_planner(True, monkeypatch)
+  planner.trafficState_carrot = planner.trafficState_carrot_src = 1
+  message = carrot_man_message(state=4, src=1)
+  message.tlvWideGreen = True
+  planner._update_carrot_man(gate_sm(message), 0.0, 60.0)
+  assert chimes == []
+
+
 # ---------------------------------------------------------------------------
 # W139c: tlvDetSupport pass-through
 # ---------------------------------------------------------------------------

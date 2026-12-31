@@ -210,6 +210,7 @@ class CarrotServ:
   tlv_release_track_id = -1
   tlv_release_clears = 0
   tlv_before_turn = False   # carrotTlv.beforeTurn of a live detector
+  tlv_wide_green = False    # carrotTlv.wideGreen of a live detector
   tlv_stop_go = 0
   tlv_fast_go_count = 0
   tlv_last_red_top = None
@@ -656,7 +657,7 @@ class CarrotServ:
     # together; navi-sourced (src 0) states are not touched.
     if self._update_tlv_highway_gate(now, car_freeway, v_ego):
       self._release_unlatch()
-      self.tlv_before_turn = False
+      self.tlv_before_turn = self.tlv_wide_green = False
       self.tlv_top_exit = None
       self.tlv_det_support = 0
       if self.traffic_state_src == 1:
@@ -881,9 +882,10 @@ class CarrotServ:
   def _update_tlv_before_turn(self, sm) -> None:
     """carrotTlv.beforeTurn of a live detector. The route and the blinker here can be newer than the message."""
     was = self.tlv_before_turn
+    live = self.tlv_detect_mode >= 1 and sm.seen['carrotTlv'] and sm.alive['carrotTlv'] and sm.valid['carrotTlv']
+    self.tlv_wide_green = bool(live and sm['carrotTlv'].wideGreen)
     self.tlv_before_turn = bool(
-      self.tlv_detect_mode >= 1 and sm.seen['carrotTlv'] and sm.alive['carrotTlv'] and sm.valid['carrotTlv']
-      and sm['carrotTlv'].beforeTurn and str(getattr(self, "atcType", "")) == "atc left" and not sm['carState'].leftBlinker)
+      live and sm['carrotTlv'].beforeTurn and str(getattr(self, "atcType", "")) == "atc left" and not sm['carState'].leftBlinker)
     # A plain green is no go once the turn counts again: it ends here, not TLV_HOLD_S later.
     if was and not self.tlv_before_turn and self.traffic_state == 2 and self.traffic_state_src == 1 and self._tlv_left_intent(sm):
       self._clear_tlv_red()
@@ -2260,6 +2262,7 @@ class CarrotServ:
     msg.carrotMan.tlvRangeM = float(self.tlv_range_m) if self.traffic_state_src == 1 else 0.0
     msg.carrotMan.tlvProven = self.tlv_proven and msg.carrotMan.tlvRangeM > 0.0
     msg.carrotMan.tlvBeforeTurn = bool(self.tlv_before_turn)
+    msg.carrotMan.tlvWideGreen = self.tlv_wide_green
 
     msg.carrotMan.xPosSpeed = float(v_ego_kph) #float(self.nPosSpeed)
     msg.carrotMan.xPosAngle = float(self.bearing)

@@ -13,6 +13,7 @@ from openpilot.selfdrive.carrot.tlv import cars, pipeline, tlvd, tracker
 
 def _make_publish_runner(last_track_id, last_relevant_box, votes=None, proven=False):
   runner = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
+  runner.wide_green = tlvd.widecam.WideGreen()
   runner.last_view = "far"
   runner.cars = cars.CarFinder()
   runner.dropped = 0

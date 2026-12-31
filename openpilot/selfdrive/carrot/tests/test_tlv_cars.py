@@ -378,6 +378,7 @@ def test_lights_that_cannot_even_be_built_beside_the_cars_are_built_again_withou
 
 def _looking_runner(credit: float = 1.9, **changes):
   runner = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
+  runner.wide_green = tlvd.widecam.WideGreen()
   looks = []
   runner.cars = SimpleNamespace(on=True, due=lambda now, kph, tick_s: kph >= 60.0, look=lambda *args: looks.append(args),
                                 close=lambda reason, wait: looks.append((reason, wait)))

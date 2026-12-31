@@ -62,6 +62,8 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	tlvBeforeTurn @40 :Bool;
 	# carrotTlv.relevantProven that trafficState goes with.
 	tlvProven @41 :Bool;
+	# carrotTlv.wideGreen: a chime only, never a start.
+	tlvWideGreen @42 :Bool;
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {
@@ -344,6 +346,8 @@ struct CarrotTlv @0xa4f1eb3323f5f582 {
 	carsX0 @33 :Float32;	# left and top edge of the 640 x 320 view: a box on an edge is cut off
 	carsY0 @34 :Float32;
 	carsLight @35 :Float32;	# mean of the view, 0 to 255; below 30 it is dark
+	# The red that has left the road camera's picture is green in the wide one (tlv/widecam.WideGreen). For 2 s.
+	wideGreen @36 :Bool;
 
 	enum ReleaseMovement {
 		none @0;

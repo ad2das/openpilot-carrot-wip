@@ -20,6 +20,7 @@ Two independent defences, tested separately:
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from test_tlv_fusion import (FakeSM, carrot_man_message, gate_sm, make_serv as base_make_serv,
                              planner_for_gate, tlv_message)
@@ -369,6 +370,41 @@ def test_publish_top_exit_true_only_while_red_held(monkeypatch):
   assert at(published, 8.33)[1] is True   # 479: the model green started the car here
   assert at(published, 9.2)[1] is True
   assert at(published, REPLAY_END)[1] is True
+
+
+@pytest.mark.parametrize("dead", [None, "alive", "seen", "valid"])
+def test_the_wide_green_is_passed_on_and_changes_nothing_else(monkeypatch, dead):
+  clock = freeze(monkeypatch)
+  serv, sent = publish_serv(monkeypatch)
+  drive_red_phase(serv, clock)
+  message = lost_msg()
+  assert publish(serv, clock, sent, LOST_AT, message) is True and sent["carrotMan"].carrotMan.tlvWideGreen is False
+  message.wideGreen = True
+  init = PublishSM.__init__
+
+  def with_detector(self, **services):
+    init(self, **services)
+    if dead:
+      getattr(self, dead)["carrotTlv"] = False
+  monkeypatch.setattr(PublishSM, "__init__", with_detector)
+  before = (serv.traffic_state, serv.traffic_state_src)
+  publish(serv, clock, sent, LOST_AT + 0.05, message)
+  assert sent["carrotMan"].carrotMan.tlvWideGreen is (dead is None)
+  assert (serv.traffic_state, serv.traffic_state_src) == before == (1, 1)
+  assert sent["carrotMan"].carrotMan.trafficState == 1
+
+
+def test_no_wide_green_on_an_expressway(monkeypatch):
+  clock = freeze(monkeypatch)
+  serv, sent = publish_serv(monkeypatch)
+  message = lost_msg()
+  message.wideGreen = True
+  drive_red_phase(serv, clock)
+  publish(serv, clock, sent, LOST_AT, message)
+  assert sent["carrotMan"].carrotMan.tlvWideGreen is True
+  monkeypatch.setattr(serv, "_update_tlv_highway_gate", lambda *_: True)
+  publish(serv, clock, sent, LOST_AT + 0.05, message)
+  assert sent["carrotMan"].carrotMan.tlvWideGreen is False
 
 
 def test_publish_top_exit_false_when_red_expired_but_state_stale(monkeypatch):

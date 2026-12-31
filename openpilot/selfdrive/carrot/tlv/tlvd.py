@@ -23,11 +23,14 @@ Messaging imports are lazy so this module stays importable (and lintable) on a P
 """
 from __future__ import annotations
 
+import copy
 import gc
 import math
 import os
 import time
 from collections import deque
+
+import numpy as np
 
 # Thread caps (one thread for BLAS; the tinygrad backend additionally caps its
 # own CPU pool at 2) and DEV=CPU must be in the environment BEFORE this module
@@ -326,6 +329,11 @@ class TlvRunner:
     self._sync_recorder_mode()
     self.wide_photos = widecam.WidePhotos()
     self.wide_camera = widecam.WideCamera()
+    self.wide_green = widecam.WideGreen()
+    self.wide_crops = crops.LampCropBuffer()
+    self.wide_decoder = copy.copy(self.decoder)
+    if self.wide_decoder is not None:
+      self.wide_decoder.score_threshold = widecam.DETECT_MIN
 
     # W99: strict CPU credit budget (replaces the pacing governor) and the
     # ego-motion odometry used for track-box prediction between detect frames.
@@ -401,11 +409,10 @@ class TlvRunner:
     self._last_camera_id = None
     self._capture_times.clear()
     print(f"tlvd: connected road stream {client.width}x{client.height}", flush=True)
-    if self.recorder is not None:
-      try:
-        self.wide_camera.connect()
-      except Exception as exc:
-        self._log_error(f"tlvd: wide stream error: {exc!r}", now)
+    try:
+      self.wide_camera.connect()
+    except Exception as exc:
+      self._log_error(f"tlvd: wide stream error: {exc!r}", now)
     return True
 
   def _disconnect(self) -> None:
@@ -627,19 +634,30 @@ class TlvRunner:
 
   def _offer_wide(self, now: float, looked: bool) -> None:
     """One wide-camera photo of a light, after the publish and only with processor time to spare: standing at a
-    visible red there is hardly any, and every millisecond comes off the next look at the light."""
+    visible red there is hardly any, and every millisecond comes off the next look at the light.
+    The same picture is read while the car waits at a red that has left the road camera's picture."""
     if not self.sm.seen["carState"]:
       return
     v_ego = float(self.sm["carState"].vEgo)
     state = self.pipeline.last_state
     box = self.pipeline.last_relevant_box
     reason = self.wide_photos.due(now, v_ego, state, 0.0 if box is None else box[2] - box[0])
-    rec = self.recorder  # without a look in this tick the boxes are older than the road frame id
-    if (reason is None or not looked or not isinstance(rec, recorder.TlvRecorder) or not rec.wide_ready
-        or self._status()[0] != STATUS_RUNNING):
+    if not looked or self._status()[0] != STATUS_RUNNING:  # without a look the boxes are older than the road frame id
       return
+    if state in widecam.RED_STATES:
+      if box is not None:  # the red is held for 2 s after its light has left the picture
+        self.wide_green.road_red(now, box, self.odo.s)
+    elif state not in (tracker.SignalState.none, tracker.SignalState.redLikely):
+      self.wide_green.forget()
+    credit = self.budget.credit_now()
+    read = (state == tracker.SignalState.none and self.classifier.enabled and not self._left_intent()
+            and getattr(self.backend, "active", None) == "dsp"  # on the processor one picture takes 280 ms
+            and self.wide_green.due(now, v_ego, self.odo.s, credit))
+    rec = self.recorder
     spare = self.budget.estimate("detect") + self.budget.estimate("classify") if reason in ("gone", "stop") else widecam.LIGHT_CREDIT_S
-    if self.budget.credit_now() < spare:
+    if not isinstance(rec, recorder.TlvRecorder) or not rec.wide_ready or credit < spare:
+      reason = None
+    if reason is None and not read:
       return
     calib = self.sm["liveCalibration"] if self.sm.seen["liveCalibration"] else None
     wide_from_device = [float(x) for x in calib.wideFromDeviceEuler] if calib is not None else None
@@ -647,6 +665,9 @@ class TlvRunner:
     if photo is None:
       return
     if self._live_camera and time.clock_gettime_ns(time.CLOCK_BOOTTIME) - photo["timestamp_sof"] > widecam.MAX_AGE_S * 1e9:
+      return
+    heads = self._read_wide(now, photo) if read else None
+    if reason is None:
       return
     since_red = now - self.wide_photos.last_red
     if rec.offer_wide(
@@ -656,8 +677,36 @@ class TlvRunner:
       top_exit=bool(self.sm.seen["carrotMan"] and self.sm["carrotMan"].tlvTopExit),
       relevant_track_id=int(self.pipeline.last_track_id), relevant_box=None if box is None else [float(v) for v in box],
       road_frame_id=self._last_camera_id, road_timestamp_sof=self._last_camera_sof, road_horizon_y=self._horizon_y,
+      heads=heads, greens=self.wide_green.greens,
     ):
       self.wide_photos.taken(now, reason)
+
+  def _read_wide(self, now: float, photo: dict) -> list:
+    """The lights of a wide picture, for the rule that waits for the green."""
+    self.wide_green.last_read = now
+    greens, self.wide_green.greens = self.wide_green.greens, 0  # a picture that cannot be read breaks the row of greens
+    geom, image = photo["geom"], photo["model_input"].model_input
+    width, height = self.client.width, self.client.height
+    focal = crops.focal_px_for_width(width)
+    ahead = widecam.vanishing_point(self._calib_rpy, None, focal, width, height)
+    aim = self.wide_green.aim(self.odo.s, ahead, focal, photo["ahead"], geom.focal_px)
+    found = self.wide_decoder.decode(self.backend.infer(image), "far")
+    boxes = self.wide_green.nearest(aim, [crops.map_model_box_to_full((d.x1, d.y1, d.x2, d.y2), geom) for d in found])
+    batch, count = self.wide_crops.build(image, geom, boxes)
+    heads = []
+    if count:
+      active = getattr(self.classifier, "classify_active", None)
+      logits = active(batch, count) if active is not None else self.classifier.classify(batch)
+      if logits is None:
+        return heads
+      probs = np.empty((count, 8), dtype=np.float32)
+      pipeline._softmax_rows_into(probs, logits[:count])
+      heads = [widecam.head(image[0], geom, boxes[i], p) for i, p in zip(self.wide_crops.filled_indices, probs, strict=True)]
+    self.wide_green.greens = greens
+    if self.wide_green.read(now, aim, heads):
+      from openpilot.common.swaglog import cloudlog
+      cloudlog.event("tlv_wide_green", since_red_s=now - self.wide_green.seen_s, aim=aim, heads=heads)
+    return heads
 
   def _path_x(self):
     if self.sm is not None and self.sm.seen["modelV2"] and self._model_fresh():
@@ -977,6 +1026,8 @@ class TlvRunner:
     out.relevantVoteCls = int(vote_cls)
     out.relevantVoteProb = float(vote_prob)
     out.relevantVoteAgeMs = int(vote_age_ms)
+    out.wideGreen = (status == STATUS_RUNNING and now - self.wide_green.go_s <= widecam.GO_S
+                     and self.pipeline.last_state == tracker.SignalState.none and not self._left_intent())
     out.carFrameId, seen, out.carsMs, out.carsX0, out.carsY0, out.carsLight = self.cars.take()
     out.init("cars", len(seen))
     for car, (x1, y1, x2, y2, score) in zip(out.cars, seen, strict=True):

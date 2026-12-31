@@ -141,6 +141,7 @@ def runner(route=125.0, atc="atc left", blinker=False, v=0.0, light=26.0, votes=
   track = SimpleNamespace(track_id=1, box=box(light), votes=[(0.0, int(cls), 0.9) for cls in votes], proven=lambda now: False)
   second = SimpleNamespace(track_id=2, box=box(66.0, 2.0, y=250.0), votes=[(0.0, int(LampClass.RED), 0.9)] * 2)
   run = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
+  run.wide_green = tlvd.widecam.WideGreen()
   run.before_turn, run._range_m = BeforeTurn(), 0.0
   run.sm = FakeSM(carState=SimpleNamespace(leftBlinker=blinker, vEgo=v), carrotMan=SimpleNamespace(atcType=atc, xDistToTurn=route))
   run.sm.seen = defaultdict(bool, carState=True, carrotMan=True)
