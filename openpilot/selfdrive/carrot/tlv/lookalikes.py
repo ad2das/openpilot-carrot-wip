@@ -11,11 +11,14 @@ All read the current model view, the same picture that the recorder saves.
 
 Checked on 90,451 saved looks (10-13 to 12-23): 0 of 6,018 looks at 310 real reds
 matched sign_face. amber_lamp matched one there, which was a yellow lamp.
+Signs by day (route 5a6, 12-30 14:35): of 64,622 saved looks with a red vote 221 matched instead
+of 109, by day 106 instead of 2, and still none of the 16,368 at a real red.
 text_board (10-15 to 12-29): 207 of 12,027 saved looks with a red + arrow or a
 red + yellow matched, all of them on message boards and none on a signal.
 """
 from __future__ import annotations
 
+import itertools
 import math
 
 import numpy as np
@@ -25,7 +28,11 @@ from openpilot.selfdrive.carrot.tlv.refine import cv2
 LAMP_AREA = .05         # least lit area of a lamp, as a share of the square of the short side of its box
 MIN_FACE_PX = 8
 FACE_H = (.8, 3.)       # face height in box heights; a lamp stays inside its housing
-MAX_OUTSIDE_RED = 35.   # red excess around the sign; the weakest of the bright real reds has 52
+MIN_RIM_RED = 12., .1    # red excess of the rim, at least, and as a share of the brightest pixel
+MAX_RIM_AMBER = .3      # green over blue against red in the rim: .21 at most on signs, .45 and more on amber lamps
+MAX_OUTSIDE_RED = .14   # red excess around the sign as a share of the brightest pixel; .2 in the weakest of the bright real reds
+MAX_FACE_LIGHT = .92    # face against the brightest pixel, each in its strongest colour. Signs by day .91 at most, lamps 1.
+MAX_FACES = 3
 MAX_H_PX = 60           # bounds the work; such a light is passed within a second
 FULL_H_PX = 30          # larger lights are looked at with every second pixel
 MAX_SURROUND = 110      # amber glows in the dark. By day a yellow housing has the same colour
@@ -180,30 +187,61 @@ def _spread(mask):
   return out
 
 
-def _face(pale, x, y, w, h):
-  """Rows and columns of the connected pale patch that starts inside the box, None when it is too large."""
+def _closed_faces(pale, red, high, peak, x, y, w, h):
+  """Round pale patches that reach into the box. By day the sky and the hills are pale too: the red
+  rim is the border, and the box can start beside the sign."""
+  closed = (_spread(pale & ~red) & ~red).astype(np.uint8)    # closes the strokes of the digits
+  labels, stats = cv2.connectedComponentsWithStats(closed, connectivity=4)[1:3]
+  for i in np.unique(labels[y:y + h, x:x + w]):
+    left, top, wide, tall = stats[i][:4]
+    # The size first: a message board or wet leaves leave hundreds of specks.
+    if i == 0 or tall < max(MIN_FACE_PX, FACE_H[0] * h) or max(wide, tall) > FACE_H[1] * h + 2:
+      continue
+    part = slice(top, top + tall), slice(left, left + wide)
+    patch = (labels[part] == i) & pale[part]
+    for cy, cx, radius in _round_face(patch, h):
+      cy, cx = cy + top, cx + left
+      # The white core of a red lamp in front of a pale sky is closed off as well.
+      if x <= cx <= x + w and y - h / 2 <= cy <= y + 1.5 * h and np.median(high[part][patch]) <= MAX_FACE_LIGHT * peak:
+        yield cy, cx, radius
+
+
+def _open_face(pale, x, y, w, h):
+  """The connected pale patch that starts inside the box. At night a whole sign can look reddish."""
   ys, xs = np.nonzero(pale[y:y + h, x:x + w])
   if len(xs) == 0:
-    return None
+    return
   i = int(((ys - np.median(ys)) ** 2 + (xs - np.median(xs)) ** 2).argmin())
-  filled = _spread(pale).astype(np.uint8)    # closes the strokes of the digits
+  filled = _spread(pale).astype(np.uint8)
   size = cv2.floodFill(filled, None, (int(x + xs[i]), int(y + ys[i])), 2, flags=4)[0]
-  if size > (FACE_H[1] * h + 2) ** 2:
-    return None
-  return np.nonzero((filled == 2) & pale)
+  if size <= (FACE_H[1] * h + 2) ** 2:
+    yield from _round_face((filled == 2) & pale, h)
+
+
+def _round_face(patch, h):
+  """Middle and radius of a patch that has the shape and the size of a sign."""
+  ys, xs = np.nonzero(patch)
+  if len(ys) == 0:
+    return
+  top, bottom, left, right = int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
+  tall, wide = bottom - top + 1, right - left + 1
+  if (tall >= MIN_FACE_PX and .75 * wide <= tall <= 1.33 * wide and FACE_H[0] * h <= tall <= FACE_H[1] * h
+      and len(ys) >= .45 * tall * wide):
+    yield (top + bottom) / 2, (left + right) / 2, (tall + wide) / 4
 
 
 def _is_sign(r, g, b, peak, x, y, w, h) -> bool:
-  found = _face(_pale(r, g, b, peak), x, y, w, h)
-  if found is None or len(found[0]) == 0:
-    return False
-  ys, xs = found
-  top, bottom, left, right = int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
-  tall, wide = bottom - top + 1, right - left + 1
-  if (tall < MIN_FACE_PX or not .75 * wide <= tall <= 1.33 * wide or not FACE_H[0] * h <= tall <= FACE_H[1] * h
-      or len(ys) < .45 * tall * wide):
-    return False
-  cy, cx, radius = (top + bottom) / 2, (left + right) / 2, (tall + wide) / 4
+  pale, red, high = _pale(r, g, b, peak), r - np.maximum(g, b) >= _rim_red(peak), np.maximum(np.maximum(r, g), b)
+  faces = itertools.chain(itertools.islice(_closed_faces(pale, red, high, peak, x, y, w, h), MAX_FACES), _open_face(pale, x, y, w, h))
+  return any(_has_rim(r, g, b, peak, x, y, w, h, *face) for face in faces)
+
+
+def _rim_red(peak) -> float:
+  return max(MIN_RIM_RED[0], MIN_RIM_RED[1] * peak)
+
+
+def _has_rim(r, g, b, peak, x, y, w, h, cy, cx, radius) -> bool:
+  """A thin red ring around the face, and neither a red lamp nor a red glow next to it."""
   # Only the ring around the face is needed from here on.
   reach = math.ceil(2.1 * radius + 2.5) + 1
   y0, x0 = max(0, math.floor(cy) - reach), max(0, math.floor(cx) - reach)
@@ -215,12 +253,16 @@ def _is_sign(r, g, b, peak, x, y, w, h) -> bool:
   rim = (dist > .9 * radius) & (dist <= 1.3 * radius + 1.5)
   outside = (dist > 1.55 * radius + 1.5) & (dist <= 2.1 * radius + 2.5)
   # A red lamp in the same box: this is a signal beside a sign. The glow of the rim is as strong all around.
-  halo = np.median(excess[(dist > 1.3 * radius + 1.5) & (dist <= 1.55 * radius + 1.5)])
+  near = excess[(dist > 1.3 * radius + 1.5) & (dist <= 1.55 * radius + 1.5)]
+  halo = np.median(near) if len(near) else 0.
   yy, xx = np.ogrid[y:y + h, x:x + w]
   beside = np.hypot(yy - cy, xx - cx) > 1.3 * radius + 1.5
   redness = r[y:y + h, x:x + w] - np.maximum(g[y:y + h, x:x + w], b[y:y + h, x:x + w])
   lamp = beside & (redness >= max(.25 * peak, 2. * halo))
   if np.count_nonzero(lamp) >= LAMP_AREA * min(w, h) ** 2:
+    return False
+  red = rim & (excess >= _rim_red(peak))
+  if np.any(red) and np.median((g[part] - b[part])[red] / r[part][red]) > MAX_RIM_AMBER:
     return False
   for side in (dy < -abs(dx), dy > abs(dx), dx < -abs(dy), dx > abs(dy)):
     ring, beyond = excess[rim & side], excess[outside & side]
@@ -228,6 +270,6 @@ def _is_sign(r, g, b, peak, x, y, w, h) -> bool:
       return False
     # The strongest part of the rim: it can be one or two pixels wide.
     strong, around = np.percentile(ring, 80), np.median(beyond)
-    if strong < max(12., .1 * peak) or around > min(MAX_OUTSIDE_RED, .5 * strong):
+    if strong < _rim_red(peak) or around > min(MAX_OUTSIDE_RED * peak, .5 * strong):
       return False
   return True

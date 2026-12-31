@@ -86,6 +86,10 @@ TWIN_EGO_MAX_AGE_S = 0.5
 BOARD_CLASSES = (LampClass.RED_LEFT, LampClass.RED_YELLOW)
 BOARD_MIN_LOOKS = 2
 BOARD_MIN_V_MPS = 50. / 3.6
+# Looks at a speed-limit sign are no red votes (pipeline.py). As long as they are 40 % of the looks
+# in the red window they also keep a new red from starting: single photos, half a second apart,
+# miss the sign. A light that turns red right after a sign is taken up after 0.8 s instead of 0.3 s.
+SIGN_MIN_LOOKS = 2
 # W150: release a held red when the newest votes are all green-family/left at
 # GREEN_RELEASE_PROB with no newer red vote. WREL4 (2026-10-23): N=4/P=0.75
 # replaces CP1's N=3/P=0.80. Route 477 dusk green voted 0.756-0.776 and never
@@ -354,8 +358,9 @@ class Track:
   twin_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
   # Times of the votes whose picture showed a message board (lookalikes.py).
   board_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
-  # Last look that showed a speed-limit sign (lookalikes.py).
+  # Last look that showed a speed-limit sign, and the times of all such looks (lookalikes.py).
   sign_s: float | None = None
+  sign_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
 
   @property
   def cx(self) -> float:
@@ -395,6 +400,12 @@ class Track:
     looks = sum(1 for t in self.board_times if t > start)
     return looks >= BOARD_MIN_LOOKS and 2 * looks > sum(1 for t, c, _ in self.votes if t > start and c in RED_FAMILY)
 
+  def sign(self, now: float) -> bool:
+    """A speed-limit sign that some looks miss: a second sign hangs beside it, or the box slipped off."""
+    start = now - CLASSIFIER_RED_CONFIRM_WINDOW_S
+    looks = sum(1 for t in self.sign_times if t > start)
+    return looks >= SIGN_MIN_LOOKS and 3 * looks >= 2 * sum(1 for t, c, _ in self.votes if t > start and c in RED_FAMILY)
+
   def classifier_confirmed(self, now: float, onset_strict: bool = False) -> tuple[int, float] | None:
     """(cls, confidence) from classifier votes counted by TIME, else None.
 
@@ -414,7 +425,7 @@ class Track:
                  if t > now - CLASSIFIER_RED_CONFIRM_WINDOW_S and c in red_set and p >= min_p]
     green_votes = [c for t, c, _ in self.votes if t > now - CLASSIFIER_RED_CONFIRM_WINDOW_S and c in GREEN_FAMILY]
     if len(red_votes) >= CLASSIFIER_RED_VOTES and not green_votes and not twin:
-      if self.board(now):
+      if self.board(now) or self.sign(now):
         return None    # older yellow votes must not take over
       return int(_most_common(red_votes)), min(1.0, len(red_votes) / CLASSIFIER_RED_VOTES)
     best: tuple[int, float] | None = None
@@ -448,7 +459,7 @@ class Track:
     if t <= now - CLASSIFIER_RED_WINDOW_S:
       return False
     red_set = ONSET_RED_CLASSES if onset_strict else RED_FAMILY
-    return cls in red_set and prob >= RED_LIKELY_MIN_PROB and not self.twin(now) and not self.board(now)
+    return cls in red_set and prob >= RED_LIKELY_MIN_PROB and not (self.twin(now) or self.board(now) or self.sign(now))
 
   def det_support(self, now: float, window_s: float = DET_SUPPORT_WINDOW_S) -> int:
     """W139c: detector matches (and creation) within (now - window_s, now]."""

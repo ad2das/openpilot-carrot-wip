@@ -288,7 +288,7 @@ class FramePipeline:
     self._left_red: tuple[float, float] | None = None  # the red last followed: (time, distance)
     self._left_stood = self._left_under_way = False
     self.stopped_match_votes = 0
-    self._look_for_twins = self._look_for_boards = False
+    self._look_for_twins = self._look_for_boards = self._look_for_lookalikes = False
     self.stopped_match: dict | None = None
     self._stale_box_ids: set[int] = set()
     self.standstill_box_votes = 0
@@ -585,9 +585,6 @@ class FramePipeline:
     _softmax_rows_into(self._classifier_probs[:count], logits[:count])
     votes: list[tuple[int, int, float]] = []
     reds: list[tuple[int, tuple]] = []
-    # Never while the state is red: these checks keep a red from starting, they do not lift one.
-    look_for_lookalikes = (self.ego is not None and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
-                           and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, math.inf))
     filled = getattr(self.lamp_crops, "filled_indices", None)
     corrected = False
     for i in range(min(count, len(ordered))):
@@ -619,7 +616,7 @@ class FramePipeline:
           cls, prob = alt, float(prior[alt])
           corrected = True
           self.stopped_match_votes += 1
-      if look_for_lookalikes and cls in tracker.RED_FAMILY:
+      if self._look_for_lookalikes and cls in tracker.RED_FAMILY:
         seen = self._lookalike(track, cls, boxes[track_idx], geom, now)
         if seen is not None:
           if self.probe is not None:
@@ -650,7 +647,7 @@ class FramePipeline:
           (track.board_times if board else track.twin_times).append(float(now))
           if self.probe is not None:
             (self.probe.boards if board else self.probe.twins).add(track.track_id)
-      if look_for_lookalikes and cls in tracker.RED_FAMILY:
+      if self._look_for_lookalikes and cls in tracker.RED_FAMILY:
         reds.append((track.track_id, boxes[track_idx]))
       votes.append((track.track_id, cls, prob))
     self.tracker.record_votes(now, votes)
@@ -673,6 +670,8 @@ class FramePipeline:
   def _lookalike(self, track: tracker.Track, cls: int, box, geom: crops.ViewGeometry, now: float) -> int | None:
     """What a red vote really shows: OFF for a speed-limit sign, YELLOW for an amber light, None for red."""
     sign = lookalikes.sign_face(self.preprocess, box, geom)
+    if sign:
+      track.sign_times.append(float(now))
     if sign is not None:
       track.sign_s = float(now) if sign else None
     if sign or (sign is None and track.sign_s is not None and now - track.sign_s <= SIGN_MEMORY_S):
@@ -805,6 +804,10 @@ class FramePipeline:
                   and now - self._stopped_since >= STANDSTILL_BOX_MIN_S
                   and self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft))
     pending = self._relocalize(now, detect, check_jump=check_jump)
+    # Never while the state is red: these checks keep a red from starting, they do not lift one.
+    self._look_for_lookalikes = (self.ego is not None
+                                 and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
+                                 and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, math.inf))
     self._look_for_twins = (self.luma is not None and self.ego is not None
                             and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft)
                             and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, TWIN_MAX_YAW_RPS))
@@ -814,6 +817,8 @@ class FramePipeline:
         track.twin_times.clear()
       if not self._look_for_boards:
         track.board_times.clear()
+      if not self._look_for_lookalikes:
+        track.sign_times.clear()
     corrected = self._classify_tracks(now, geom, pending)
     if pending is not None:
       if corrected:

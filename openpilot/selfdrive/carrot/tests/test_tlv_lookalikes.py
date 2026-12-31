@@ -3,6 +3,7 @@
 A 50 sign started a red, a row of flashing amber lights and a lit 50 sign kept it for
 24 s. The pictures are drawn into a full NV12 frame, so the real conversion is used.
 """
+import itertools
 import math
 
 import numpy as np
@@ -50,6 +51,13 @@ def dark_sign(radius):
   return dict(shapes=[(CX, CY, 1.25 * radius, (120, 45, 55)), (CX, CY, radius, (125, 118, 112)), *digits])
 
 
+def day_sign(radius, face=(164, 166, 152), rim=(165, 105, 104), shine=(225, 225, 215)):
+  """Route 5a6, 12-30 14:35 (medians of 43 looks): a dull face with a bright spot, a washed-out rim, a pale sky."""
+  digits = [(CX + dx * radius, CY + dy * radius, .13 * radius, (105, 102, 104)) for dx in (-.45, -.15, .2, .5) for dy in (-.35, 0., .35)]
+  return dict(shapes=[(CX, CY, 1.28 * radius, rim), (CX, CY, radius, face), *digits,
+                      (CX, CY + .68 * radius, .24 * radius, shine)], night=105)
+
+
 def red_lamp(radius, white=True):
   core = [(CX, CY, .8 * radius, (255, 250, 240))] if white else []
   return dict(shapes=[(CX, CY, radius, (255, 60, 40)), *core], glow=[(3.5 * radius, (230, 25, 15))])
@@ -74,6 +82,55 @@ def test_speed_limit_signs_are_recognised(sign, view, h):
     # The near view has half the resolution: the rim of a small sign is gone there.
     if size * h >= (9 if view == "far" else 16):
       assert _check(lookalikes.sign_face, sign(size * h), h, view) is True
+
+
+@pytest.mark.parametrize("view,h", [("far", 14), ("far", 22), ("far", 40), ("near", 30), ("near", 50)])
+def test_signs_are_recognised_in_front_of_a_pale_sky(view, h):
+  for size in (.7, .95):
+    assert _check(lookalikes.sign_face, day_sign(size * h), h, view) is True
+    # The detector often puts the box on the arm beside the sign.
+    assert _check(lookalikes.sign_face, day_sign(size * h), h, view, cx=CX + .45 * h, cy=CY + .4 * h) is True
+    assert not _check(lookalikes.sign_face, day_sign(size * h, rim=(165, 149, 148)), h, view)
+    # An amber lamp with a white core has no such rim.
+    assert not _check(lookalikes.sign_face, day_sign(size * h, (255, 250, 225), (255, 165, 8)), h, view)
+
+
+@pytest.mark.parametrize("sky", [150, 165, 180, 210])
+@pytest.mark.parametrize("glow", [0, 25, 60])
+@pytest.mark.parametrize("h,radius", [(9, .5), (11, .65), (14, .8), (22, .65), (40, .5)])
+def test_a_red_lamp_with_a_white_core_in_front_of_a_pale_sky_is_no_sign(h, radius, sky, glow):
+  """K5 10-26 17:30 and Palisade 11-27 17:20: the lens closes the white core off like the rim of a sign."""
+  # A blown red lamp holds little blue: 255, 248, 175 on 10-26.
+  for core, white in itertools.product((.65, .8, .9), ((255, 250, 240), (255, 248, 175))):
+    shapes = [(CX, CY, radius * h, (255, 60, 40)), (CX, CY, core * radius * h, white)]
+    picture = dict(shapes=shapes, night=sky, glow=[(h, (glow, .1 * glow, .1 * glow))])
+    assert not _check(lookalikes.sign_face, picture, h)
+
+
+def test_specks_are_dropped_by_their_size(monkeypatch):
+  """A message board or wet leaves: hundreds of pale specks between red ones."""
+  rng, rounds = np.random.default_rng(1), []
+  noise = rng.choice(2, (150, 210))
+  r, g, b = (np.where(noise, light, dark).astype(np.int16) for light, dark in ((200, 200), (190, 40), (180, 40)))
+  monkeypatch.setattr(lookalikes, "_round_face", lambda patch, h: rounds.append(patch.shape) or ())
+  assert not lookalikes._is_sign(r, g, b, 200, 60, 60, 90, 30)
+  assert len(rounds) <= 2 and all(tall >= 24 for tall, _ in rounds)
+
+
+@pytest.mark.parametrize("h,radius", [(14, .6), (22, .55), (22, .65), (30, .6)])
+@pytest.mark.parametrize("light,glow", [(.35, 40), (.5, 60), (.6, 60)])
+def test_a_red_lamp_in_a_dark_picture_is_no_sign(light, glow, h, radius):
+  shapes = [(CX, CY, radius * h, (255 * light, 60 * light, 40 * light)), (CX, CY, .78 * radius * h, (255 * light, 250 * light, 240 * light))]
+  assert not _check(lookalikes.sign_face, dict(shapes=shapes, night=8, glow=[(2.5 * radius * h, (glow, .1 * glow, .1 * glow))]), h)
+
+
+@pytest.mark.parametrize("night", [22, 125, 170])
+@pytest.mark.parametrize("h", [11, 16, 22, 40])
+def test_a_yellow_lamp_beside_a_green_one_is_no_sign(h, night):
+  """K5 12-26 00:14: the white core of the lamp is as round as a sign, its rim is amber."""
+  picture = amber_lamp(.55 * h)
+  picture.update(night=night, shapes=picture["shapes"] + [(CX + 1.3 * h, CY, .5 * h, (40, 235, 190))])
+  assert not _check(lookalikes.sign_face, picture, h)
 
 
 @pytest.mark.parametrize("view,h", [("far", 11), ("far", 22), ("far", 40), ("near", 22), ("near", 40)])
@@ -238,6 +295,31 @@ def test_a_sign_is_forgotten_once_the_picture_shows_something_else():
   assert track.sign_s is not None
   _drive(red_lamp(7.), seconds=.1, pipe=pipe, start=50.5)
   assert track.sign_s is None
+
+
+def test_half_a_second_without_the_sign_is_no_red():
+  """12-30 14:35:27: one of eleven photos of a "50" sign misses it."""
+  pipe, states = None, []
+  for i in range(20):
+    more, _, pipe = _drive(red_lamp(7.) if 6 <= i <= 11 else lit_sign(16.), seconds=.1, pipe=pipe, start=50. + .1 * i)
+    states += more
+    assert not pipe.last_red_likely
+  assert set(states) == {int(S.none)}
+
+
+def test_one_look_at_a_sign_does_not_hold_back_a_likely_red():
+  _, _, pipe = _drive(lit_sign(16.), seconds=.1)
+  _drive(red_lamp(7.), seconds=.1, pipe=pipe, start=50.1)
+  assert pipe.last_red_likely
+
+
+@pytest.mark.parametrize("looks,first_red", [(1, 2), (2, 3), (4, 6), (8, 7), (20, 7)])
+def test_a_red_lamp_after_a_sign_is_taken_up_within_a_second(looks, first_red):
+  """10-26 20:22 and 11-15 19:10: the box of a sign moved to the signal beside it."""
+  _, _, pipe = _drive(lit_sign(16.), seconds=.1 * looks)
+  states, track, _ = _drive(red_lamp(7.), seconds=1., pipe=pipe, start=50. + .1 * looks)
+  assert states == [int(S.none)] * first_red + [int(S.red)] * (10 - first_red)
+  assert not track.sign_times    # never lifts the red that is on
 
 
 def test_a_picture_is_requested_for_a_recognised_sign():
