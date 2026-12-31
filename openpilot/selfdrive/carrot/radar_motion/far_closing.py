@@ -31,7 +31,6 @@ from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
-from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.carrot.radar_motion.car_sight import CarPicture, CarSight, LaneEvidence
 from openpilot.selfdrive.carrot.radar_motion.predictor import ModelPathProjection, project_to_model_path
 from openpilot.selfdrive.carrot.radar_motion.primary import (
@@ -201,9 +200,11 @@ class FarClosingTracker:
     try:
       self._sight.update(*args)
     except Exception:
-      cloudlog.exception("far cars: pictures are off")
       self._sight_ok = False
       self._sight.reset()
+      # Here only: the replay tools run this module without the packages of the device.
+      from openpilot.common.swaglog import cloudlog
+      cloudlog.exception("far cars: pictures are off")
 
   def update(
     self,
