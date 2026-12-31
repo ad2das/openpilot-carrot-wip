@@ -11,14 +11,14 @@ from openpilot.cereal import messaging
 from openpilot.selfdrive.carrot.tlv import pipeline, tlvd, tracker
 
 
-def _make_publish_runner(last_track_id, last_relevant_box, votes=None):
+def _make_publish_runner(last_track_id, last_relevant_box, votes=None, proven=False):
   runner = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
   runner.last_view = "far"
   runner.dropped = 0
   runner.skipped_budget = 0
   runner.budget = SimpleNamespace(credit=0.5, duty=0.0, estimate_ms=lambda _k: 1.0)
   runner._frame_times = {"detect": [], "classify": []}
-  track = SimpleNamespace(votes=list(votes or []))
+  track = SimpleNamespace(votes=list(votes or []), proven=lambda _now: proven)
   runner.pipeline = SimpleNamespace(
     infer_ms=0.0, proc_ms=0.0, last_dets=[], last_red_likely=False,
     last_state=tracker.SignalState.none, last_conf=0.0,
@@ -55,6 +55,13 @@ def test_publish_fills_relevant_box_when_track_and_box_present(monkeypatch):
   assert (out.relevantBox.x1, out.relevantBox.y1, out.relevantBox.x2, out.relevantBox.y2) == pytest.approx((10.0, 20.0, 30.0, 40.0))
   assert out.relevantBox.score == pytest.approx(1.0)
   assert int(out.relevantBox.cls) == 0
+
+
+@pytest.mark.parametrize("proven,box,expected", [(True, (940.0, 380.0, 970.0, 392.0), True), (False, (940.0, 380.0, 970.0, 392.0), False), (True, None, False)])
+def test_publish_says_proven_only_with_a_distance(monkeypatch, proven, box, expected):
+  runner, _sent = _make_publish_runner(7, box, proven=proven)
+  out = _publish_captured(monkeypatch, runner)
+  assert out.relevantProven is expected and (out.relevantRangeM > 0.0) is (box is not None)
 
 
 def test_publish_zero_relevant_box_without_track(monkeypatch):

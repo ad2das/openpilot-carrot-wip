@@ -332,7 +332,9 @@ class CarrotPlanner:
     self.tlv_stop_committed = False
     self.tlv_soft_active = False
     self.tlv_soft_firm = True    # unknown = firm (today); tiers.soft_firm overwrites it every tier tick
-    self.tlv_soft_cap = None     # single-source-of-truth tier-1 accel cap in [-1.0, 0.0], or None
+    self.tlv_soft_cap = None     # single-source-of-truth tier-1 accel cap in [-EARLY_DECEL, 0.0], or None
+    self.tlv_soft_early = False  # tier 1 has braked early for this red, see EARLY_A_START
+    self.tlv_soft_hold = False   # and the car must not speed up again
     self.tlv_tiers = TlvStopTiers()
     # A red that never comes closer while we follow a lead: lamps on that vehicle.
     from openpilot.selfdrive.carrot.tlv_ride_along import RideAlong
@@ -1083,6 +1085,10 @@ class CarrotPlanner:
     except Exception:
       return 0.0
 
+  def _read_tlv_proven(self, sm) -> bool:
+    """The light that tlvRangeM belongs to is a standing signal (carrotMan.tlvProven)."""
+    return self._read_tlv_range_m(sm) > 0.0 and bool(getattr(sm['carrotMan'], 'tlvProven', False))
+
   def _apply_fast_gate(self, raw_red: bool, sm, v_ego: float) -> bool:
     """W139c fast-road phantom gate: G-det OR G-model, only at >= 22.2 m/s.
 
@@ -1248,12 +1254,14 @@ class CarrotPlanner:
       cooldown=self.tlv_gas_cooldown_frames > 0,
       starting=self.traffic_starting_count != 0,
       enabled=enabled,
-      range_m=self._read_tlv_range_m(sm),
+      range_m=self._read_tlv_range_m(sm), proven=self._read_tlv_proven(sm),
     ))
     self.tlv_stop_committed = tiers.committed
     self.tlv_soft_active = tiers.soft_active
     self.tlv_soft_firm = tiers.soft_firm
     self.tlv_soft_cap = tiers.accel_cap()
+    self.tlv_soft_early = tiers.early_used
+    self.tlv_soft_hold = tiers.early_hold
     for kind, action, reason in tiers.events:
       if kind == 'soft':
         self._log_tlv_soft(action, reason, v_ego, float(x[-1]), float(v[0]),

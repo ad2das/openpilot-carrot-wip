@@ -11,6 +11,9 @@ above releases after 4.5 s of braking. A new no-cue tier 1 then waits 10 s
 falls back to -0.5 m/s^2 until the model cue. Without the model's agreement
 the brake eases to a coast SOFT_NOCUE_H_S after the last red; everything else
 keeps the full red hold.
+For a proven signal tier 1 brakes early, up to EARLY_DECEL, by what a stop at its
+line needs, see EARLY_RANGE_K. After that it does not let the car speed up again
+before the red is over. Where the car stops stays tier 2's matter.
 Tier 2 (stop) is the existing commit: it stops at the driving model's own stop
 distance, allowed up to 100 km/h and, at 40 km/h and above, gated on the
 model's own slowdown cue (rx = x_end / (10 * v0)).
@@ -36,6 +39,20 @@ SOFT_REACT_S = 1.0             # reaction distance buffer in a_stop_req = v^2 / 
 SOFT_MIN_EFF_RANGE_M = 10.0
 SOFT_A_DEAD = 0.85             # m/s^2: below this, red is far enough to coast without braking
 SOFT_A_FULL = 1.35             # m/s^2: at or above this, full -1.0 m/s^2 cap
+# Early braking for a proven signal (a standing light, not a lamp on a truck): what the metres to the stop line ask for,
+# without waiting for the model. Drivers start at 140-220 m with 1.1-1.6 m/s^2; the model's cue often comes at 100 m.
+EARLY_RANGE_K = 1.74           # metres to the stop line = K * range_m - B: range_m reads 40 % short and the light stands
+EARLY_RANGE_B = 21.0           # ~20 m behind the line (31 real stops: within 30 % for 9 of 10 beyond 90 m, 6 of 10 at 30-50 m)
+EARLY_PROOF_S = 2.0            # the line is the median of what the proven signal said in this time; without any it ends
+EARLY_MIN_MPS = 45.0 / 3.6     # slower than this at the start: the model's own stop is early enough
+EARLY_A_START = 0.9            # m/s^2 needed to stop at the line, for EARLY_MIN_S: start braking
+EARLY_MIN_S = 0.3
+EARLY_A_LATE = 2.5             # needed at the start: too late for a comfortable stop, leave it to the model and the driver
+EARLY_A_END = 0.7              # below this it stops asking
+EARLY_DECEL = 2.0              # m/s^2 max
+EARLY_MAX_S = 12.0             # s for one red without any sign of a stop from the model
+EARLY_PAST_M = 25.0            # this far behind the line tier 1 is over: the car has passed the light, or it was another one
+EARLY_AHEAD = 0.4              # for that the line is at most this share farther away than at first: beyond is the next light, or a range that does not fall
 SOFT_TIMER_MIN_DECEL = 0.15    # m/s^2: moving timeout advances only while actually braking
 STOP_MIN_MPS = 0.3
 STOP_MAX_MPS = 100.0 / 3.6
@@ -81,6 +98,7 @@ class TierIn:
   starting: bool            # traffic_starting_count != 0
   enabled: bool             # toggle 1 and TrafficLightDetectMode >= 1 and not High
   range_m: float = 0.0      # fused monocular range to relevant red light (m); <=0 = unknown
+  proven: bool = False      # that light is a standing signal (carrotTlv.relevantProven)
 
 
 class TlvStopTiers:
@@ -109,6 +127,17 @@ class TlvStopTiers:
     self.soft_firm = False
     self.soft_cap = None
     self.soft_range_m = None
+    self.early = False           # it brakes for a proven signal right now
+    self.early_used = False      # it has done so since tier 1 started
+    self.early_hold = False      # and the car must not speed up before the line: the red is still there, the driver neither brakes nor turns
+    self.early_t0 = None
+    self.early_s = 0.0
+    self.early_need = 0.0
+    self._odo = 0.0
+    self._lines = deque(maxlen=64)   # (time, odometer at the stop line) for each new range of a proven signal
+    self._line = None            # the last median of them
+    self._line_max = None        # and the farthest it can be, from what early braking began with
+    self._line_range = None
     self._soft_cue_latched = False
     self.soft_v0 = None
     self.last_fast_timeout_t = None
@@ -117,7 +146,7 @@ class TlvStopTiers:
     self._last_range_m = None
 
   def accel_cap(self):
-    """Acceleration upper limit this tick (m/s^2 in [-1.0, 0.0]), or None when tier 1 is off."""
+    """Acceleration upper limit this tick (m/s^2 in [-EARLY_DECEL, 0.0]), or None when tier 1 is off."""
     if not self.soft_active:
       return None
     if self.soft_cap is not None:
@@ -149,6 +178,34 @@ class TlvStopTiers:
       return 0.0
     frac = min(1.0, (a_req - SOFT_A_DEAD) / (SOFT_A_FULL - SOFT_A_DEAD))
     return -SOFT_FIRM_DECEL * frac
+
+  def _update_early(self, i: TierIn, dt: float, allowed: bool) -> float:
+    """Deceleration (m/s^2) that stops at the line of a proven signal, 0.0 when it does not call for early braking."""
+    self._odo += max(0.0, i.v_ego) * dt
+    fresh = i.proven and i.conf and 0.0 < i.range_m < math.inf and i.range_m != self._line_range   # a held value is no new one
+    if fresh:
+      self._line_range = i.range_m
+      self._lines.append((i.t, self._odo + EARLY_RANGE_K * i.range_m - EARLY_RANGE_B))
+    while self._lines and i.t - self._lines[0][0] > EARLY_PROOF_S:
+      self._lines.popleft()
+    if self._lines:
+      self._line = statistics.median(line for _, line in self._lines)
+    if not (allowed and self._lines and self._odo < self._line and self.early_s < EARLY_MAX_S):
+      self.early, self.early_t0 = False, None
+      return 0.0
+    need = i.v_ego ** 2 / (2.0 * max(self._line - self._odo, 5.0))
+    if self.early:
+      # No harder than the last look at the signal asked for.
+      self.early_need = need if fresh else min(need, self.early_need)
+      self.early = self.early_need >= EARLY_A_END
+      self.early_t0 = None
+    else:
+      asks = (i.proven and i.conf and (i.v_ego >= EARLY_MIN_MPS or self.early_hold)
+              and EARLY_A_START <= need <= EARLY_A_LATE)
+      self.early_t0 = (i.t if self.early_t0 is None else self.early_t0) if asks else None
+      self.early = asks and i.t - self.early_t0 >= EARLY_MIN_S
+      self.early_need = need
+    return self.early_need if self.early else 0.0
 
   def update(self, i: TierIn) -> None:
     self.events = []
@@ -191,6 +248,9 @@ class TlvStopTiers:
       self._range_hist.clear()
       self._last_range_t = None
       self._last_range_m = None
+      self._lines.clear()
+      self._line_range = None
+      self.early_s = 0.0
     d_est = self._update_range(i.t, i.range_m, i.v_ego)
     self.soft_range_m = d_est
 
@@ -209,6 +269,14 @@ class TlvStopTiers:
                   and (self.last_lead_rel_t is None or i.t - self.last_lead_rel_t > LEAD_REARM_S))
 
     # tier 1: without the model cue the range-scaled cap stays in [-0.5, 0.0]; only the cue unlocks -1.0
+    may_start = (i.enabled and not self.soft_latched and not self.gas_ep and i.conf and i.gated_red
+                 and SOFT_MIN_MPS <= i.v_ego < SOFT_MAX_MPS
+                 and not i.lead and not i.gas and not i.brake and not i.cooldown and not i.blinker
+                 and (cue or self.last_fast_timeout_t is None or i.t - self.last_fast_timeout_t >= SOFT_FAST_TIMEOUT_COOLDOWN_S))
+    driver = i.brake or i.blinker or not i.steer_ok
+    near = self.committed and i.v_ego < SOFT_MIN_MPS   # the model knows the line better than the range does
+    lost = not gated_held or i.t - self.last_gated_t > SOFT_NOCUE_H_S
+    early = self._update_early(i, dt, self.soft_active and not (driver or near or lost))
     if self.soft_active:
       if i.model_stop:
         self.soft_stop_seen = True
@@ -223,36 +291,46 @@ class TlvStopTiers:
       else:
         self.soft_cap = -SOFT_DECEL
       self.soft_firm = self._soft_cue_latched
-      # Advance the moving timeout only while actually braking (never while waiting far out).
-      if self.soft_stop_seen or cue_latched_now:
+      if self.early and not self.early_used:
+        self.events.append(('soft', 'early', 'proven'))
+      self.early_used |= self.early
+      if self.early and not self.early_hold:
+        self._line_max = self._line + EARLY_AHEAD * (self._line - self._odo)
+      self.early_hold = (self.early_hold or self.early) and not driver
+      held_slow = self.early_hold and i.v_ego < SOFT_MIN_MPS
+      if self.early and not (self._soft_cue_latched or self.soft_stop_seen):
+        self.early_s += dt
+      # Advance the moving timeout only while actually braking (never while waiting far out) or held at low speed.
+      if cue_latched_now or (self.soft_stop_seen or self.early) and not (held_slow and not self.committed):
         self.soft_moving_s = 0.0
-      elif self.soft_cap <= -SOFT_TIMER_MIN_DECEL:
+      elif held_slow or self.soft_cap <= -SOFT_TIMER_MIN_DECEL:
         self.soft_moving_s += dt
       # False reds vanish within about 2 s. After the timer, so that a flickering one times out as before.
-      if (gated_held and i.t - self.last_gated_t > SOFT_NOCUE_H_S
-          and not (self._soft_cue_latched or self.soft_stop_seen or self.committed)):
+      if lost and gated_held and not (self._soft_cue_latched or self.soft_stop_seen or self.committed):
         self.soft_cap = 0.0
-      fast_timeout = (not self._soft_cue_latched and not self.soft_stop_seen and self.soft_v0 is not None
+      if held_slow:
+        self.soft_cap = 0.0   # from here on only what the stop needs, and no speeding up
+      self.soft_cap = min(self.soft_cap, -min(early, EARLY_DECEL))
+      fast_timeout = (not self._soft_cue_latched and not self.soft_stop_seen and not held_slow and self.soft_v0 is not None
                       and self.soft_v0 >= SOFT_FAST_MPS and self.soft_moving_s >= SOFT_FAST_NOCUE_S - 1e-9)
       r = ('disabled' if not i.enabled else 'go' if i.go else 'red_end' if not gated_held else
            'gas' if (i.gas or i.cooldown) else 'lead' if lead_solid else
            'timeout' if self.soft_moving_s > SOFT_MAX_MOVING_S else
            'timeout' if fast_timeout else
-           'slow' if i.v_ego < SOFT_MIN_MPS else None)
+           'passed' if self.early_hold and self._odo > min(self._line, self._line_max) + EARLY_PAST_M else
+           'slow' if i.v_ego < SOFT_MIN_MPS and not self.early_hold else None)
       if r:
         if r == 'timeout' and fast_timeout:
           self.last_fast_timeout_t = i.t
         self.soft_active = False
+        self.early = self.early_used = self.early_hold = False
         self.soft_latched = True
         self.soft_firm = False
         self.soft_cap = None
         self._soft_cue_latched = False
         self.soft_v0 = None
         self.events.append(('soft', 'release', r))
-    elif (i.enabled and not self.soft_latched and not self.gas_ep and i.conf and i.gated_red
-          and SOFT_MIN_MPS <= i.v_ego < SOFT_MAX_MPS
-          and not i.lead and not i.gas and not i.brake and not i.cooldown and not i.blinker
-          and (cue or self.last_fast_timeout_t is None or i.t - self.last_fast_timeout_t >= SOFT_FAST_TIMEOUT_COOLDOWN_S)):
+    elif may_start:
       self.soft_active = True
       self.soft_stop_seen = i.model_stop
       self.soft_moving_s = 0.0

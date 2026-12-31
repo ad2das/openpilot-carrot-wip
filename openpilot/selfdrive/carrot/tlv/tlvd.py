@@ -899,6 +899,7 @@ class TlvRunner:
         road_x=road_x, road_z=road_z,
       )
     out.relevantRangeM = self._range_m = float(rel_range_m)
+    out.relevantProven = status == STATUS_RUNNING and track is not None and rel_range_m > 0.0 and track.proven(now)
     out.beforeTurn = status == STATUS_RUNNING and self.pipeline.last_track_id >= 0 and self._is_before_turn()
     # W139c: relevant track detector support (last 2.5 s) and cumulative red
     # sustain frames, for the fast-road phantom gate downstream.
@@ -1132,11 +1133,11 @@ class TlvRunner:
         self.budget.end(now)
 
   def _make_board_net(self):
-    """Optional: its scores are only recorded."""
+    """Optional: without it a red vote is taken as it is."""
     try:
       return board_net.BoardNet()
     except Exception as exc:
-      print(f"tlvd: message board check off: {exc!r}", flush=True)
+      print(f"tlvd: picture check of red lights off: {exc!r}", flush=True)
       return None
 
   def run(self) -> None:

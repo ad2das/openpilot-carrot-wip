@@ -400,7 +400,8 @@ class LongitudinalPlanner:
     # is only ever set with that toggle on.
     soft_cap = getattr(carrot, 'tlv_soft_cap', None)
     ramping_out = self._signal_prepare_accel.cap is not None and self._signal_prepare_accel.cap < -1e-6
-    tier1 = getattr(carrot, 'tlv_soft_active', False) and (soft_cap is None or soft_cap < -1e-6 or ramping_out)
+    tier1 = getattr(carrot, 'tlv_soft_active', False) and (soft_cap is None or soft_cap < -1e-6 or ramping_out
+                                                           or getattr(carrot, 'tlv_soft_hold', False))
     requested = getattr(getattr(carrot, 'prepare_decision', None), 'active', False) or tier1
     active = (requested
               and not reset_state and not cs.gasPressed and not cs.brakePressed
@@ -412,7 +413,7 @@ class LongitudinalPlanner:
     self.output_a_target = self._signal_prepare_accel.apply(self.output_a_target, previous, elapsed, active,
                                                            follow_target=tier1,
                                                            firm=getattr(carrot, 'tlv_soft_firm', True),
-                                                           floor_override=soft_cap)
+                                                           floor_override=soft_cap, early=getattr(carrot, 'tlv_soft_early', False))
     self._signal_prepare_previous = self.output_a_target
     if active:
       # Coasting must not cancel the requested gentle deceleration downstream.

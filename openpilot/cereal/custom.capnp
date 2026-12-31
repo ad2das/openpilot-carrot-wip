@@ -60,6 +60,8 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	vehicleRoadLimit @39 :Int32 = -1;
 	# carrotTlv.beforeTurn that trafficState goes with: a plain green at this light is a go although the route turns left.
 	tlvBeforeTurn @40 :Bool;
+	# carrotTlv.relevantProven that trafficState goes with.
+	tlvProven @41 :Bool;
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {
@@ -332,6 +334,8 @@ struct CarrotTlv @0xa4f1eb3323f5f582 {
 	# The followed light stands at a crossing before the route's left turn: the turn does not count for state,
 	# goAfterRed and releaseMovement of this message. Never together with relevantReleased.
 	beforeTurn @28 :Bool;
+	# The relevant track is a standing signal: its pictures look like one and it comes closer as a standing object does.
+	relevantProven @29 :Bool;
 
 	enum ReleaseMovement {
 		none @0;

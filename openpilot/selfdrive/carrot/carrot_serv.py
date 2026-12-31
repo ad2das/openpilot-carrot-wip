@@ -331,6 +331,7 @@ class CarrotServ:
     self.traffic_state_src = 0  # 0 = navi DETECT, 1 = carrotTlv device detector
     self.tlv_det_support = 0    # W139c: carrotTlv.relevantDetSupport passed through
     self.tlv_range_m = 0.0      # fused monocular range (m) of the accepted src-1 light
+    self.tlv_proven = False     # that light is a standing signal (carrotTlv.relevantProven)
     self.tlv_hold_until = 0.0   # W143: src-1 TLV state held until this monotonic time
     self.tlv_last_red_top = None  # (monotonic, relevantBox.y1) of the last accepted red
     self.tlv_top_exit = None      # WTOP1 hold state
@@ -766,6 +767,7 @@ class CarrotServ:
       self.traffic_state_src = 1
       self.tlv_det_support = int(msg.relevantDetSupport)
       self.tlv_range_m = max(0.0, float(getattr(msg, 'relevantRangeM', 0.0)))
+      self.tlv_proven = bool(getattr(msg, 'relevantProven', False))
       self.tlv_hold_until = now + TLV_HOLD_S
       self.traffic_light_count = int(0.5 / 0.1)
       return
@@ -804,6 +806,7 @@ class CarrotServ:
     self.traffic_light(x, y, color, float(msg.stateConf), src=1)
     self.tlv_det_support = int(msg.relevantDetSupport)
     self.tlv_range_m = max(0.0, float(getattr(msg, 'relevantRangeM', 0.0)))
+    self.tlv_proven = bool(getattr(msg, 'relevantProven', False))
     self.tlv_hold_until = now + TLV_HOLD_S
     self.traffic_light_count = int(0.5 / 0.1)
 
@@ -2255,6 +2258,7 @@ class CarrotServ:
     msg.carrotMan.tlvTopExit = bool(self.tlv_top_exit is not None and self.traffic_state == 1
                                     and self.traffic_state_src == 1)
     msg.carrotMan.tlvRangeM = float(self.tlv_range_m) if self.traffic_state_src == 1 else 0.0
+    msg.carrotMan.tlvProven = self.tlv_proven and msg.carrotMan.tlvRangeM > 0.0
     msg.carrotMan.tlvBeforeTurn = bool(self.tlv_before_turn)
 
     msg.carrotMan.xPosSpeed = float(v_ego_kph) #float(self.nPosSpeed)
