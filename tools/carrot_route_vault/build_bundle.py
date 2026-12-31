@@ -13,6 +13,7 @@ SOURCES = (
   "tools/build_native_cpu.py",
   "opendbc_repo/opendbc/can",
   "openpilot/common/filter_simple.py",
+  "openpilot/common/transformations",
   "openpilot/selfdrive/carrot/radar/lateral.py",
   "openpilot/selfdrive/carrot/radar/tools/radar_group3_replay.py",
   "openpilot/selfdrive/carrot/radar_motion",
