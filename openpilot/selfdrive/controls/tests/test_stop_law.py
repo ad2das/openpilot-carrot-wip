@@ -1,4 +1,4 @@
-"""ButterStop stop law (stop_law.py) wired into LongControl on the Palisade:
+"""ButterStop stop law (stop_law.py) wired into LongControl on the Palisade (the K5 at the end):
 takeover equality against a reference StopCtl, off-identity for every other
 car / ButterStop=0 / outside the window, the release slew, the fixture replays
 and the module constants.
@@ -97,7 +97,7 @@ import openpilot.selfdrive.controls.lib.longcontrol as lc
 from openpilot.selfdrive.controls.lib import butter_stop
 from openpilot.selfdrive.controls.lib import stop_law as SL
 from openpilot.selfdrive.controls.lib.longcontrol import CONTROL_N_T_IDX, LongControl, LongCtrlState
-from opendbc.car.hyundai.values import HyundaiFlags
+from opendbc.car.hyundai.values import CAR, HyundaiFlags
 from openpilot.common.realtime import DT_CTRL
 PLAN_T = np.asarray(CONTROL_N_T_IDX, dtype=float)
 FIX = os.path.join(os.path.dirname(__file__), "stop_law_fixtures")
@@ -294,11 +294,11 @@ def test_t3_non_palisade_identity(monkeypatch):
 
 def test_t4_canfd_identity(monkeypatch):
   silence_cloudlog(monkeypatch)
-  ctrl_on, _ = make_control(monkeypatch, flags=int(HyundaiFlags.CANFD))
+  ctrl_on, _ = make_control(monkeypatch, fingerprint=CAR.KIA_SPORTAGE_5TH_GEN, flags=int(HyundaiFlags.CANFD))
   trace_on, _ = run_stop(ctrl_on)
   monkeypatch.setattr(lc, "STOP_LAW_ENABLED", False)
   try:
-    ctrl_off, _ = make_control(monkeypatch, flags=int(HyundaiFlags.CANFD))
+    ctrl_off, _ = make_control(monkeypatch, fingerprint=CAR.KIA_SPORTAGE_5TH_GEN, flags=int(HyundaiFlags.CANFD))
     trace_off, _ = run_stop(ctrl_off)
   finally:
     monkeypatch.setattr(lc, "STOP_LAW_ENABLED", True)
@@ -2262,3 +2262,317 @@ def test_reported_jerk_is_the_plans_while_the_lead_is_lost_or_the_plan_brakes_ha
   c.commit(-0.8)
   _tick(c, v=5.0, d_rel=_late_d(5.0, 1.5), u_plan=-0.2)
   assert c.jerk(-0.8) == SL.T_JERK
+
+
+# --- the K5: its own table, a start behind a rolling lead, pid up to wheels stopped ---
+class K5Plant(NominalPlant):
+  """Brakes that answer a quarter second late."""
+  LAG = 25
+
+  def __init__(self, v0, a0):
+    super().__init__(v0, a0)
+    self.u_hist = [float(a0)] * (self.LAG + 1)
+
+  def step(self, u):
+    self.u_hist.append(float(u))
+    self.a += (self.u_hist[-1 - self.LAG] - self.a) * (SL.DT / 0.15)
+    self.v = max(0.0, self.v + self.a * SL.DT)
+    self.x += self.v * SL.DT
+
+
+def k5_control(monkeypatch, fingerprint=CAR.KIA_K5_DL3_24, **kw):
+  return make_control(monkeypatch, stop_cm=500, fingerprint=fingerprint, flags=int(HyundaiFlags.CANFD), **kw)[0]
+
+
+def run_k5(control, v0=3.0, room=6.0, lead=lambda t: 0.0, n=1200, a0=-0.8, lead_on=lambda t: True, **kw):
+  """The K5's stop with the lead at speed lead(t); room is counted from the 4.3 m rest gap. 0.3 s of ordinary braking first."""
+  plant, x_lead, out = K5Plant(v0, a0), 4.3 + room, []
+  for k in range(-30, n):
+    t = max(k, 0) * DT_CTRL
+    cs, plan, radar = tick_inputs(plant, x_lead, v_lead=lead(t), lead_status=lead_on(t), should_stop=plant.v < 0.5,
+                                  **{"a_target": 0.0 if k < 0 else -0.8, **kw})
+    cs.vEgoRaw, cs.wheelSpeeds = plant.v, SimpleNamespace(fl=plant.v, fr=plant.v, rl=plant.v, rr=plant.v)
+    if k == 0:
+      control.last_output_accel = a0
+      if control._stop_ctl is not None:
+        control._stop_ctl.uh = [a0] * SL.UH_KEEP
+    u, _, jerk = control.update(True, cs, plan, LIMITS, AGE, radar)
+    if k >= 0:
+      out.append(SimpleNamespace(t=t, v=plant.v, a=plant.a, gap=x_lead - plant.x, u=float(u), jerk=float(jerk), law=control.stop_law_last,
+                                 state=control.long_control_state, window=control._final_t is not None))
+      plant.step(float(u))
+      x_lead += lead(t) * DT_CTRL
+  return out
+
+
+def test_k5_has_its_own_table_and_the_palisade_keeps_its_own():
+  rows, gains, fb, u_max = SL.K5_TABLE
+  assert len(rows) == len(gains) == len(SL.T_V) and all(len(row) == len(SL.T_NEED) for row in rows)
+  for row in rows:
+    assert row[0] > 0.0 and all(a <= b for a, b in zip(row, row[1:], strict=False))
+  assert min(gains) > 0.0 and fb > 0.0 and SL.U_MIN < u_max < 0.0
+  k5, pali = SL.TableLaw(-0.5, [-0.5] * SL.UH_KEEP, table=SL.K5_TABLE), SL.TableLaw(-0.5, [-0.5] * SL.UH_KEEP)
+  assert (k5.rows, k5.gains, k5.fb, k5.u_max) == SL.K5_TABLE
+  assert (pali.rows, pali.gains, pali.fb, pali.u_max) == (SL.T_DECEL, SL.T_K, SL.T_FB, SL.U_LOCK_MAX)
+  c = SL.StopCtl().c
+  assert (c["LEAD_ROLL"], c["SLACK"], c["V_REST"], c["DV_BACK"], c["TABLE"]) == (0.0, 0.0, 0.0, -math.inf, None)
+  assert set(SL.K5_CFG) <= set(SL.CFG) and lc.STOP_LAW_CARS[CAR.HYUNDAI_PALISADE] == {}
+
+
+@pytest.mark.parametrize("v0, room", [(1.5, 1.5), (2.0, 3.0), (3.0, 6.0), (3.8, 9.0)])
+def test_k5_law_stays_in_pid_until_the_wheels_stand_still(monkeypatch, v0, room):
+  silence_cloudlog(monkeypatch)
+  rows = run_k5(k5_control(monkeypatch), v0, room)
+  first, rest = next(i for i, r in enumerate(rows) if r.law), next(i for i, r in enumerate(rows) if r.v == 0.0)
+  hand = next(i for i, r in enumerate(rows) if r.state == LongCtrlState.stopping)
+  assert all(r.law and r.state == LongCtrlState.pid for r in rows[first:hand])
+  assert rest < hand <= rest + 20                                                 # the wheels first, then the hold
+  assert rows[hand - 1].u <= -0.2 and any(r.window for r in rows[:hand]) and all(r.v == 0.0 for r in rows[rest:])
+  assert 3.8 <= rows[-1].gap <= 5.2 and np.median([r.a for r in rows[rest - 10:rest]]) >= -0.6
+  assert max(abs(b.u - a.u) for a, b in zip(rows[first:hand], rows[first + 1:hand], strict=False)) <= 0.15
+  assert rows[hand].u >= rows[hand - 1].u - 0.05                                   # no step into the hold
+
+
+def test_k5_law_starts_while_the_lead_still_rolls(monkeypatch):
+  silence_cloudlog(monkeypatch)
+  lead = lambda t: max(0.0, 1.4 - 0.6 * t)  # noqa: E731
+  rows = run_k5(k5_control(monkeypatch), 2.6, 3.0, lead)
+  first = next(r for r in rows if r.law)
+  assert first.t < 0.2 and lead(first.t) > 1.2
+  rest = next(i for i, r in enumerate(rows) if r.v == 0.0)
+  assert all(r.law for r in rows[20:rest]) and 3.5 <= rows[-1].gap <= 5.6
+  c = SL.StopCtl()
+  assert c.c["VL_IN"] < 1.2                                                      # the Palisade waits for a slower lead
+
+
+def test_k5_law_lets_go_when_the_lead_rolls_on(monkeypatch):
+  events = silence_cloudlog(monkeypatch)
+  control = k5_control(monkeypatch)
+  rows = run_k5(control, 2.0, 3.0, lambda t: max(0.8, 1.4 - 0.6 * t) if t < 2.0 else min(3.0, 0.8 + t - 2.0), n=400)
+  on = [i for i, r in enumerate(rows) if r.law]
+  assert on and on[-1] < 330 and on == list(range(on[0], on[-1] + 1))             # one start only
+  assert [kw["why"] for name, kw in events if name == "butterStopLawDrop"] == ["lead_go"]
+  assert min(r.v for r in rows[:on[-1]]) > 0.3 and min(r.gap for r in rows) > 3.5
+
+
+def _k5_ctl():
+  c = SL.StopCtl(**SL.K5_CFG)
+  _warm(c, u=-0.6)
+  return c
+
+
+def test_k5_law_lets_go_only_after_a_while_and_not_near_a_stopping_lead():
+  def ticks(vl, v=0.9):
+    c = _k5_ctl()
+    c.update(True, 1.5, -0.6, True, 7.0, 0.6, -0.7, INF)
+    assert c.law is not None
+    for i in range(200):
+      c.commit(-0.6)
+      if c.update(True, v, -0.3, True, 6.0, vl, -0.7, INF) is None:
+        return i, c.why
+    return None
+
+  n, why = ticks(0.8)
+  assert why == "lead_go" and 0.3 <= n * SL.DT <= 0.9                              # T_BACK and the lead filter
+  assert ticks(0.6) is None and ticks(0.3, v=0.4) is None                         # still closing in / a lead that stands
+
+
+def test_k5_counts_on_a_rolling_lead_and_forgives_a_small_overshoot():
+  def d_stop(d_rel, vl):
+    c = _k5_ctl()
+    c.update(True, 1.5, -0.6, True, d_rel, vl, -0.7, INF)
+    return c.d_stop
+
+  gap = SL.K5_CFG.get("GAP", SL.CFG["GAP"])
+  base = 9.0 - 1.5 * SL.CFG["T_RADAR"] - gap
+  assert d_stop(9.0, 0.0) == pytest.approx(base) and d_stop(9.0, 1.0) == pytest.approx(base + 1.1)
+  zero = gap + 1.5 * SL.CFG["T_RADAR"]
+  assert d_stop(zero - 0.6, 0.0) == pytest.approx(0.0) and d_stop(zero - 1.4, 0.0) == pytest.approx(-0.4)
+
+
+def test_k5_command_firms_up_slowly_once_the_wheels_stand_still():
+  c = _k5_ctl()
+  c.update(True, 1.2, -0.6, True, 6.0, 0.0, -0.7, INF)
+  c.commit(-0.2)
+  c.u_out = -0.2
+  us = []
+  for _ in range(150):
+    us.append(c.update(True, 0.05, 0.0, True, 5.0, 0.0, -0.7, INF))
+    c.commit(us[-1])
+  n = round((SL.REST_U + 0.2) / (-SL.REST_J * SL.DT))
+  assert np.diff([-0.2, *us]) == pytest.approx(np.where(np.arange(150) < n, -SL.REST_J * SL.DT, 0.0), abs=1e-6)
+  assert us[-1] == pytest.approx(SL.REST_U)
+
+
+def test_k5_without_a_lead_keeps_the_probe_table(monkeypatch):
+  silence_cloudlog(monkeypatch)
+  with_law = run_k5(k5_control(monkeypatch), 1.5, 1.5, lead_on=lambda t: False)
+  monkeypatch.setattr(lc, "STOP_LAW_ENABLED", False)
+  without = run_k5(k5_control(monkeypatch), 1.5, 1.5, lead_on=lambda t: False)
+  assert any(r.window for r in without) and not any(r.law for r in with_law)
+  assert [(r.u, r.state, r.window) for r in with_law] == [(r.u, r.state, r.window) for r in without]
+
+
+def test_k5_law_that_loses_its_lead_in_the_window_leaves_the_probe_table_in_charge(monkeypatch):
+  silence_cloudlog(monkeypatch)
+  control = k5_control(monkeypatch)
+  gone = []
+  rows = run_k5(control, 1.5, 1.5, lead_on=lambda t: not gone and not (control._final_t is not None and control._final_t > 0.1 and not gone.append(t)))
+  lost = next(i for i, r in enumerate(rows) if r.t >= gone[0])
+  end = next(i for i, r in enumerate(rows) if i > lost and not r.law)
+  assert (end - lost) * DT_CTRL <= SL.T_LOST + 0.05 and rows[end].window and rows[end].state == LongCtrlState.pid
+  assert rows[-1].v == 0.0 and rows[-1].state == LongCtrlState.stopping and all(r.u < 0.0 for r in rows[lost:])
+
+
+def _steps(rows):
+  return max(abs(a.u - b.u) for a, b in zip(rows[1:], rows, strict=False))
+
+
+def test_k5_hand_over_from_the_law_to_the_probe_table_has_no_step(monkeypatch):
+  silence_cloudlog(monkeypatch)
+  control = k5_control(monkeypatch)
+  rows = run_k5(control, 1.5, 1.5, lead_on=lambda t: control._final_t is None or control._final_t < 0.1)
+  drop = next(i for i in range(1, len(rows)) if rows[i - 1].law and not rows[i].law and rows[i].window)
+  assert _steps(rows[drop - 1:drop + 60]) <= lc.STOP_LAW_RELEASE_JERK * DT_CTRL + 1e-9
+
+
+def test_k5_lead_that_leaves_from_close_up_gets_no_jab(monkeypatch):
+  """Between 2 and 3 m the probe table's own lead guard would brake 1.5 for one tick and the stopping state would keep it."""
+  silence_cloudlog(monkeypatch)
+  rows = run_k5(k5_control(monkeypatch), 1.6, -0.9, lead=lambda t: 0.0 if t < 0.8 else min(3.0, 2.0 * (t - 0.8)))
+  drop = next(i for i in range(1, len(rows)) if rows[i - 1].law and not rows[i].law)
+  assert 2.0 < rows[drop].gap < 3.0 and rows[drop].v > 0.1
+  assert min(r.u for r in rows[drop:drop + 20]) > -0.6
+
+
+def test_k5_window_leaves_no_old_law_command_behind(monkeypatch):
+  """Lead lost, probe table in charge, then the plan goes: the release starts from the command of that moment."""
+  silence_cloudlog(monkeypatch)
+  control = k5_control(monkeypatch)
+  rows = run_k5(control, 1.5, 1.5, lead_on=lambda t: control._final_t is None or control._final_t < 0.1, n=165)
+  assert rows[-1].window and not rows[-1].law and control._stop_release is None
+
+
+def test_k5_stop_request_that_flickers_does_not_end_the_law(monkeypatch):
+  silence_cloudlog(monkeypatch)
+  control = k5_control(monkeypatch)
+  update, seen = control.update, []
+
+  def flicker(active, cs, plan, *args):
+    if control._final_t is not None and control._final_t > 0.1 and not seen:
+      seen.append(True)
+      plan.shouldStop = False
+    return update(active, cs, plan, *args)
+
+  monkeypatch.setattr(control, "update", flicker)
+  rows = run_k5(control, 1.6, 1.0)
+  first, rest = next(i for i, r in enumerate(rows) if r.law), next(i for i, r in enumerate(rows) if r.v == 0.0)
+  assert seen and all(r.law and r.state == LongCtrlState.pid for r in rows[first:rest])
+  assert _steps(rows[first + 1:rest]) <= SL.DU_LIM * SL.DT + 1e-6 and rows[-1].state == LongCtrlState.stopping
+
+
+def test_k5_does_not_brake_for_a_lead_that_just_left():
+  def run(cfg, near, start=True):
+    c = SL.StopCtl(**cfg)
+    _warm(c, u=-0.6)
+    us = []
+    for i in range(60):                                                          # near for .1 s, then only a car 8 m farther on
+      out = c.update(True, 2.0 if start or i >= 10 else 5.0, -0.6, True, near if i < 10 else near + 8.0, 0.0, -0.7, INF)
+      us.append(-0.6 if out is None else out)
+      c.commit(us[-1])
+    return c, us
+
+  c, us = run(SL.K5_CFG, 5.0)
+  held = us[10:58]
+  assert c.law is not None and min(held) >= us[9] - 1e-9                          # it never gets firmer on the old place
+  assert min(run({**SL.K5_CFG, "GHOST": False}, 5.0)[1][10:58]) < us[9] - 0.1
+  c = SL.StopCtl(**SL.K5_CFG)
+  _warm(c, u=-0.6)
+  starts = []
+  for i in range(80):                                                             # too fast for a start until the near lead is gone
+    c.update(True, 5.0 if i < 10 else 3.0, -0.6, True, 5.0 if i < 10 else 11.0, 0.0, -0.7, INF)
+    c.commit(-0.6)
+    starts.append(c.law is not None)
+  assert 10 + round(SL.CFG["JUMP_VERIFY_S"] / SL.DT) - 2 <= starts.index(True) <= 62
+
+
+def test_k5_law_stays_near_a_plan_that_brakes_hard():
+  """A car that cuts in at 2.6 m and rolls on: the law's own guard counts on it rolling, the plan does not."""
+  def cut_in(**cfg):
+    c = SL.StopCtl(**{**SL.K5_CFG, **cfg})
+    _warm(c, u=-0.4)
+    for _ in range(20):
+      c.update(True, 2.0, -0.5, True, 7.0, 1.2, -0.7, INF)
+    return c.update(True, 2.0, -0.5, True, 2.6, 1.2, -3.0, -3.0)
+
+  assert cut_in() == pytest.approx(-2.0) and cut_in(PLAN_OVER=INF) > -1.6
+
+
+def test_k5_law_goes_on_to_rest_inside_the_window_threshold(monkeypatch):
+  """Handed over at 3 m, the firm command the law has there would go on to rest: the hardest ends of the replay."""
+  silence_cloudlog(monkeypatch)
+  rows = run_k5(k5_control(monkeypatch), 1.6, -0.9)
+  first, rest = next(i for i, r in enumerate(rows) if r.law), next(i for i, r in enumerate(rows) if r.v == 0.0)
+  assert SL.K5_CFG["D_GUARD"] - SL.K5_CFG["G_ROOM"] < rows[rest].gap < lc.MIN_FINAL_GAP_ABS
+  assert all(r.law and r.state == LongCtrlState.pid for r in rows[first:rest]) and rows[-1].state == LongCtrlState.stopping
+  assert np.median([r.a for r in rows[rest - 10:rest]]) >= -0.8
+
+
+def test_k5_law_ends_right_behind_the_lead(monkeypatch):
+  silence_cloudlog(monkeypatch)
+  control = k5_control(monkeypatch)
+  rows = run_k5(control, 1.6, -0.6, lead=lambda t: -1.8 if 0.5 < t < 1.8 else 0.0)
+  near = next(i for i, r in enumerate(rows) if r.gap < lc.STOP_LAW_GAP_ABS and r.v < 0.5)
+  assert rows[near + 1].state == LongCtrlState.stopping and rows[-1].v == 0.0
+
+
+def test_k5_guard_does_not_slam_the_last_half_metre(monkeypatch):
+  """Next to its guard distance the K5 used to brake as hard as it can, for a decimetre of gap and a jolt at rest."""
+  silence_cloudlog(monkeypatch)
+
+  def stop(g_room):
+    monkeypatch.setitem(SL.K5_CFG, "G_ROOM", g_room)
+    rows = run_k5(k5_control(monkeypatch), 2.2, -0.5)
+    rest = next(i for i, r in enumerate(rows) if r.v == 0.0)
+    return np.median([r.a for r in rows[rest - 10:rest]]), rows[rest].gap
+
+  (a, gap), (a_old, gap_old) = stop(SL.K5_CFG["G_ROOM"]), stop(0.05)
+  assert a > -0.45 and a_old < -0.9 and gap > gap_old - 0.1
+
+
+def test_k5_guard_counts_on_a_rolling_lead():
+  """Queueing at walking pace 3.1 m behind a lead that rolls as fast: no jab at the brakes."""
+  def first(vl, **cfg):
+    c = SL.StopCtl(**{**SL.K5_CFG, **cfg})
+    _warm(c, u=-0.3)
+    return min(c.update(True, 1.2, -0.2, True, 3.1, vl, -0.4, INF) for _ in range(5))
+
+  assert first(0.9) >= -0.6
+  assert first(0.9, D_GUARD=3.0, LEAD_ROLL=0.0, G_ROOM=0.05) < -2.0
+
+
+@pytest.mark.parametrize("vl, plan, starts", [(0.8, -0.2, False), (0.8, -0.4, True), (0.0, -0.2, True)])
+def test_k5_start_behind_a_rolling_lead_needs_a_braking_plan(vl, plan, starts):
+  """A plan that hardly brakes behind a lead that still rolls is a queue moving up, not a stop."""
+  c = SL.StopCtl(**SL.K5_CFG)
+  _warm(c, u=-0.3)
+  assert any(c.update(True, 1.5, -0.3, True, 5.5, vl, plan, INF) is not None for _ in range(20)) is starts
+
+
+@pytest.mark.parametrize("cfg, near", [({}, 2.9), (SL.K5_CFG, 2.9), ({}, 1.5)])
+def test_no_start_while_the_filter_still_holds_a_nearer_lead(cfg, near):
+  """A near lead that turns off uncovers a far one; the filter keeps the near one for half a second."""
+  c = SL.StopCtl(**cfg)
+  _warm(c, u=-0.4)
+  for _ in range(30):
+    assert c.update(True, 1.3, 0.3, True, near, 0.05, -0.4, INF) is None
+  out = [c.update(True, 1.3, 0.3, True, 15.0, 0.1, -0.4, INF) for _ in range(120)]
+  assert all(u is None or u > -1.0 for u in out)
+
+
+@pytest.mark.parametrize("butter, window", [(0, True), (1, False)])
+def test_k5_law_is_off_with_butter_stop_or_the_window(monkeypatch, butter, window):
+  monkeypatch.setattr(lc, "FINAL_WINDOW_ENABLED", window)
+  assert k5_control(monkeypatch, butter=butter)._stop_ctl is None
+  monkeypatch.undo()
+  assert k5_control(monkeypatch).stop_law

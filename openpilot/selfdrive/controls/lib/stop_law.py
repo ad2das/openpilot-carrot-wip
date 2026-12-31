@@ -1,4 +1,4 @@
-"""ButterStop stop law for classic-CAN Hyundai/Kia: one continuous decel to the stop point behind a stopped lead.
+"""ButterStop stop law for the Palisade and the K5 (K5_CFG): one continuous decel to the stop point behind a stopped lead.
 
 TableLaw is the decel law in use: it reads the decel to aim at from a table over the speed and the needed decel.
 
@@ -115,6 +115,19 @@ T_ROOM = 0.7                                  # m
 T_DEN_MIN = 0.30                              # m
 T_J_HELD = 1.0                                # m/s^3, how fast the law may still firm the command after the standstill timer
 T_JERK = 1.0                                  # m/s^3, jerk LongControl reports while the law is not firming; the brakes ease in time
+
+# The K5's own table (T_DECEL, T_K, T_FB) and softest command, fitted on 51 of its stops. Its brakes answer .2-.3 s later
+# than the Palisade's, it has no standstill timer, and its lead is often still rolling when the stop begins. The fit
+# also counts every ease that is braked again: more feedback at 1.3-2.5 m/s stops no softer and pumps the brakes.
+K5_TABLE = (((0.25, 0.70, 0.75, 1.00, 1.40),
+             (0.15, 0.60, 0.75, 0.85, 1.00),
+             (0.05, 0.50, 0.90, 0.90, 1.00),
+             (0.15, 0.35, 1.00, 1.10, 1.15),
+             (0.10, 0.10, 0.85, 1.40, 1.45),
+             (0.45, 0.45, 0.80, 1.15, 1.80)),
+            (1.8, 0.6, 0.7, 0.5, 0.5, 0.6), 1.0, -0.1)
+REST_J = 1.0                                  # m/s^3, below V_REST the wheels stand still already: firm up, so that the car stays ...
+REST_U = -0.5                                 # m/s^2, ... down to this
 
 
 def dw(v):
@@ -312,7 +325,7 @@ class StopLaw:
     self.u_prev = u
 
 
-def table_decel(v, need):
+def table_decel(v, need, rows=T_DECEL, gains=T_K):
   """(decel to aim at, feedback gain) at speed v for the needed decel; bilinear, held at the edges."""
   i = 0
   while i < len(T_V) - 2 and v > T_V[i + 1]:
@@ -322,9 +335,9 @@ def table_decel(v, need):
   while j < len(T_NEED) - 2 and need > T_NEED[j + 1]:
     j += 1
   h = min(1.0, max(0.0, (need - T_NEED[j]) / (T_NEED[j + 1] - T_NEED[j])))
-  lo = T_DECEL[i][j] + (T_DECEL[i][j + 1] - T_DECEL[i][j]) * h
-  hi = T_DECEL[i + 1][j] + (T_DECEL[i + 1][j + 1] - T_DECEL[i + 1][j]) * h
-  return lo + (hi - lo) * g, T_K[i] + (T_K[i + 1] - T_K[i]) * g
+  lo = rows[i][j] + (rows[i][j + 1] - rows[i][j]) * h
+  hi = rows[i + 1][j] + (rows[i + 1][j + 1] - rows[i + 1][j]) * h
+  return lo + (hi - lo) * g, gains[i] + (gains[i + 1] - gains[i]) * g
 
 
 class TableLaw:
@@ -334,7 +347,8 @@ class TableLaw:
   locked = False
   th0 = th1 = 0.0
 
-  def __init__(self, a0, u_hist, tol_lock=0.0):
+  def __init__(self, a0, u_hist, tol_lock=0.0, table=None):
+    self.rows, self.gains, self.fb, self.u_max = table or (T_DECEL, T_K, T_FB, U_LOCK_MAX)
     self.uh = [float(x) for x in u_hist]
     if len(self.uh) < ND + 1:
       raise ValueError("u_hist needs at least ND + 1 samples")
@@ -344,9 +358,9 @@ class TableLaw:
 
   def step(self, v, a_m, d_stop):
     need = v * v / (2.0 * max(d_stop - X_CORR + T_ROOM, T_DEN_MIN))
-    decel, k = table_decel(v, need)
+    decel, k = table_decel(v, need, self.rows, self.gains)
     self.r = max(-decel, self.r - T_FIRM * max(need, 0.2) * DT)
-    u_cmd = min(U_LOCK_MAX, max(U_MIN, (self.r - C) / G + max(-T_FB, k * (self.r - a_m))))
+    u_cmd = min(self.u_max, max(U_MIN, (self.r - C) / G + max(-self.fb, k * (self.r - a_m))))
     lim = DU_LIM * DT
     self.u_prev += min(lim, max(-lim, u_cmd - self.u_prev))
     self.uh.append(self.u_prev)
@@ -377,7 +391,8 @@ CFG = dict(
   PG_V=0.25,           # m/s, once the command is held or the car is below this speed, ...
   PG_A=0.05,           # m/s^2, ... a plan asking for more than this ...
   PG_T=0.2,            # s, ... for this long ends the law (plan_go)
-  D_MIN=3.0,           # m, hard minimum gap: no start below it, and the guard stops the car short of it
+  D_MIN=3.0,           # m, hard minimum gap: no start below it, ...
+  D_GUARD=3.0,         # m, ... and the guard stops the car short of this one
   NEED_PLAN_BRAKE=True,  # start only while the plan itself brakes (a_target < 0)
   Q_PLAN=float("inf"),   # above this q the command is never softer than u_plan
   V_FLAG=0.794,        # m/s, the ESC standstill timer starts below this
@@ -397,7 +412,21 @@ CFG = dict(
   T_LATE=0.3,          # s, ... for this long
   V_LATE_EXIT=6.0,     # m/s, replaces V_EXIT until the car is down to V_ENTER
   GAP_LATE=0.1,        # m, extra rest gap of a stop started this way
+  G_ROOM=0.05,         # m, the guard never counts on less room than this: with none left it would brake as hard as it can
+  # Off here, on in K5_CFG: a start behind a lead that still rolls (VL_IN).
+  LEAD_ROLL=0.0,       # s, a rolling lead is taken to roll on for this long times its speed
+  A_ROLL=0.0,          # m/s^2, behind such a lead (>= VL_STILL) only a plan that brakes harder than this lets the law start
+  DV_BACK=-math.inf,   # m/s, a lead above VL_REIN that the car closes in on slower than this ...
+  T_BACK=0.4,          # s, ... for this long is not stopping: the law lets go until it is
+  SLACK=0.0,           # m, a car at most this far past its stop point brakes as if it had just reached it
+  V_REST=0.0,          # m/s, a speed reading below this means the wheels stand still
+  PLAN_OVER=math.inf,  # m/s^2, above 1 m/s the command is never softer than the ordinary path by more than this
+  GHOST=False,         # True: while the filter still holds the place of a nearer lead that just left, no start and no firming
+  TABLE=None,          # TableLaw's numbers, None = the Palisade's
 )
+K5_CFG = {"V_ENTER": 4.0, "V_LATE": 4.0, "V_EXIT": 4.5, "VL_IN": 1.5, "DV_ENTER": 0.2, "VL_OUT": 1.9, "LEAD_ROLL": 1.1,
+          "A_ROLL": -0.3, "DV_BACK": 0.2, "SLACK": 1.0, "V_REST": 0.10, "D_GUARD": 2.0, "G_ROOM": 0.5, "PLAN_OVER": 1.0,
+          "GHOST": True, "T_FLAG": math.inf, "TABLE": K5_TABLE}
 UH_KEEP = 64           # applied-command history kept for seeding the law (>= ND + 1)
 
 GAP_OFFSET = 0.7      # m, law rest gap = StopDistanceCarrot - GAP_OFFSET; 550 cm keeps the field-tuned 4.8 m
@@ -506,6 +535,7 @@ class StopCtl:
     self.x_creep_ref = None  # nearest filtered lead position since that slowest point (odometry frame)
     self.t_creep = 0.0
     self.t_plan_go = 0.0
+    self.t_back = 0.0        # time the lead has rolled on without the car closing in
     self.creep_lock = False  # set by a lead_go drop: no new start until idle, lead loss, v > V_EXIT or v_lead < VL_REIN
     self.t_late = 0.0        # time the late-approach gate has held
     self.late = False        # this stop started above V_ENTER ...
@@ -536,6 +566,7 @@ class StopCtl:
     self.x_creep_ref = None
     self.t_creep = 0.0
     self.t_plan_go = 0.0
+    self.t_back = 0.0
     self.t_late = 0.0
     self.late = False
     self.late_fast = False
@@ -558,7 +589,7 @@ class StopCtl:
     if not (lead_status and d_rel is not None and fin(d_rel) and fin(v_lead)):
       # Below V_ENTER_MIN the law could not start again when the lead is back a moment later: the brake would let go
       # just before rest. Keep a command that does brake for T_LOST, and go on to a harder one of the ordinary path.
-      if (self.law is not None and v <= c["V_ENTER_MIN"] and self.u_out <= U_LOCK_MAX + 1e-9
+      if (self.law is not None and v <= c["V_ENTER_MIN"] and self.u_out <= getattr(self.law, "u_max", U_LOCK_MAX) + 1e-9
           and self.t_lost < T_LOST - 1e-9):
         self.t_lost += DT
         if v < c["V_FLAG"]:
@@ -579,13 +610,15 @@ class StopCtl:
     d_eff = self.filt.update(d_rel, self.s_ego)
     self.d_eff = d_eff
     gap = c["GAP"] + (c["GAP_LATE"] if self.late else 0.0)
-    d_stop = d_eff - v * c["T_RADAR"] - gap
+    d_stop = d_eff - v * c["T_RADAR"] - gap + c["LEAD_ROLL"] * max(v_lead, 0.0)
+    d_stop = max(d_stop, min(0.0, d_stop + c["SLACK"]))
     den = d_stop - X_CORR
     if den < DEN_FLOOR:
       den = DEN_FLOOR
     q = (v * v / (2.0 * den)) / (-A_H)
     self.d_stop = d_stop
     self.q = q
+    ghost = c["GHOST"] and self.filt.far_t > 0.0
     if self.law is None:
       if self.creep_lock and (v > c["V_EXIT"] or v_lead < c["VL_REIN"]):
         self.creep_lock = False
@@ -595,11 +628,16 @@ class StopCtl:
       else:
         self.t_late = 0.0
       late = v > c["V_ENTER"] and self.t_late >= c["T_LATE"] - 1e-9
-      if not (c["V_ENTER_MIN"] < v and (v <= c["V_ENTER"] or late) and lead_stopping and d_rel >= c["D_MIN"]
-              and q >= c["Q_ENTER"] and (a_target < 0.0 or not c["NEED_PLAN_BRAKE"])
+      if ghost:
+        return None
+      if not (c["V_ENTER_MIN"] < v and (v <= c["V_ENTER"] or late) and lead_stopping and min(d_rel, d_eff) >= c["D_MIN"]
+              and q >= c["Q_ENTER"] and (a_target < (0.0 if v_lead < c["VL_STILL"] else c["A_ROLL"]) or not c["NEED_PLAN_BRAKE"])
               and len(self.uh) >= ND + 1 and not self.creep_lock):
         return None
-      self.law = (TableLaw if TABLE_LAW else StopLaw)(a, self.uh[-UH_KEEP:], c["TOL_LOCK"])
+      if TABLE_LAW:
+        self.law = TableLaw(a, self.uh[-UH_KEEP:], c["TOL_LOCK"], c["TABLE"])
+      else:
+        self.law = StopLaw(a, self.uh[-UH_KEEP:], c["TOL_LOCK"])
       self.catch = RollCatch(c["GAP"])
       self.t_flag = 0.0
       self.frozen = False
@@ -638,6 +676,11 @@ class StopCtl:
         self.t_creep = 0.0
       if (v_lead >= vl_thr and self.t_creep >= c["T_CREEP"] - 1e-9
           and self.filt.x_f - self.x_creep_ref >= c["DX_CREEP"]):
+        self._drop("lead_go")
+        return None
+      # Started behind a rolling lead that rolls on: a car no longer closing in has nothing to stop for.
+      self.t_back = self.t_back + DT if v_lead > c["VL_REIN"] and v - v_lead < c["DV_BACK"] else 0.0
+      if self.t_back >= c["T_BACK"] - 1e-9:
         self._drop("lead_go")
         return None
       if v > (c["V_LATE_EXIT"] if self.late_fast else c["V_EXIT"]):
@@ -700,20 +743,26 @@ class StopCtl:
         self.ease_acted = True
     else:
       u = self.law.step(v, a, d_stop)
-    # Lead guard: only when stopping short of D_MIN needs more than |A_H|. It never eases. An early start inside its q
+    if v < c["V_REST"]:
+      u = max(REST_U, self.u_out - REST_J * DT) if self.u_out > REST_U else self.u_out
+    # Lead guard: only when stopping short of D_GUARD needs more than |A_H|. It never eases. An early start inside its q
     # window is already firming toward more than g at DU_LIM, so the guard would only turn that ramp into a step.
-    room = d_min_live - c["D_MIN"]
-    g = -v * v / (2.0 * (room if room > 0.05 else 0.05))
+    room = d_min_live - c["D_GUARD"] + c["LEAD_ROLL"] * max(v_lead, 0.0)
+    g = -v * v / (2.0 * max(room, c["G_ROOM"]))
     if g < A_H and g < u and not (self.late_fast and q <= c["Q_LATE_HI"]):
       u = g
       self.ease_aborted = True
       self.n_guard += 1
+    if ghost:
+      u = max(u, self.u_out)
     # Plan floor: in a late approach (q above Q_PLAN, or started early and still above V_ENTER) the command is never
     # softer than the ordinary path.
     self.plan_won = (q > c["Q_PLAN"] or self.late_fast) and u_plan < u
     if self.plan_won:
       u = u_plan
       self.n_plan += 1
+    elif v > 1.0 and u_plan + c["PLAN_OVER"] < u:   # a cut-in that the plan brakes hard for
+      u = u_plan + c["PLAN_OVER"]
     self.u_out = u
     return u
 

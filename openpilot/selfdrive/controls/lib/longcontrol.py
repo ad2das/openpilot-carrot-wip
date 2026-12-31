@@ -24,7 +24,7 @@ from openpilot.selfdrive.controls.lib.butter_stop import (
   final_profile_travel, final_roll_limit, plan_stop_distance, probe_accel, probe_firm_scale, probe_weak,
   rest_ramp_floor, rest_speed,
 )
-from openpilot.selfdrive.controls.lib.stop_law import StopCtl, stop_law_gap, CATCH_U_LO, EASE_VL_CLOSE, T_LOST
+from openpilot.selfdrive.controls.lib.stop_law import StopCtl, stop_law_gap, CATCH_U_LO, EASE_VL_CLOSE, K5_CFG, T_LOST
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
@@ -56,11 +56,13 @@ FIRM_RELEASE_JERK = 2.0    # m/s^3, cap relax rate on a soft exit
 FIRM_A = 0.8               # m/s^2, ButterStop final-stop firm-finish decel on classic-CAN Hyundai/Kia
 FINAL_STOP_ENABLED = True  # ButterStop's final stop (firm finish / K5 probe); tests patch this to get the plain-ButterStop arm
 
-# ButterStop stop law (stop_law.py), Palisade only: owns the pid command for a stop behind a stopped
-# or nearly stopped lead from 3.5 m/s down to the ESC standstill flag and steers one continuous decel
-# to it. The taper floor and the firm finish stand aside while it runs. Fitted on the Palisade twin.
+# ButterStop stop law (stop_law.py): owns the pid command for a stop behind a stopped or nearly stopped
+# lead from 3.5 m/s down to the ESC standstill flag (K5: from 4 m/s until the wheels stop, inside the final
+# window too) and steers one continuous decel to it. The taper floor, the firm finish and the K5 probe
+# table stand aside while it runs. Each car has its own numbers, fitted on its own logged stops.
 STOP_LAW_ENABLED = True                         # tests patch this to get the pre-law ButterStop arm
-STOP_LAW_CARS = (HYUNDAI_CAR.HYUNDAI_PALISADE,)
+STOP_LAW_CARS = {HYUNDAI_CAR.HYUNDAI_PALISADE: {}, HYUNDAI_CAR.KIA_K5_DL3_24: K5_CFG}   # car -> StopCtl settings
+STOP_LAW_GAP_ABS = 1.0  # m, a lead nearer than this ends the pid state of a running stop law (its guard aims at D_GUARD)
 STOP_LAW_RELEASE_JERK = 2.0                     # m/s^3, relax rate back to the ordinary command after the law lets go
 STOP_LAW_RELEASE_GO_JERK = 4.0                  # m/s^3, faster brake release when plan actively requests acceleration
 STOP_LAW_GO_JERK = 3.0                          # m/s^3, positive accel slew after brake release finishes (no 1-tick surge)
@@ -446,11 +448,12 @@ class LongControl:
     # nothing from this switch.
     self.early_req = self.final_stop and self._early_req_capable and EARLY_REQ_ENABLED
     self.firm_a = FIRM_A if (self.final_stop and self._early_req_capable) else 0.0
-    self.stop_law = self.final_stop and self._early_req_capable and self._stop_law_car and STOP_LAW_ENABLED
+    self.stop_law = (self.final_stop and self._stop_law_car and STOP_LAW_ENABLED
+                     and (self._early_req_capable or (self._final_window_capable and FINAL_WINDOW_ENABLED)))
     if not self.stop_law:
       self._stop_ctl = None
     elif self._stop_ctl is None:
-      self._stop_ctl = StopCtl()
+      self._stop_ctl = StopCtl(**STOP_LAW_CARS[self.CP.carFingerprint])
       if not self._probe_init_logged and probe_h_enabled():
         cloudlog.event("butterStopProbeInit", mode=int(PROBE_H_MODE), phase=int(self._probe_phase),
                        uTarget=float(PROBE_H_TARGET_U), rate1=float(PROBE_H_RATE1),
@@ -738,11 +741,14 @@ class LongControl:
     # lead threshold: the 4 m fcw radius would end it while the distance guard
     # is still able to stop the car inside the lead gap, and the ordinary
     # stopping state that follows is exactly the hard end this removes.
+    # A running K5 stop law goes on inside that threshold: its own guard keeps the distance, and the
+    # firm command it has there would go on to rest in the stopping state.
     # Partial stand-ins (no leadOne, or a lead without dRel) are never close.
     _lead = getattr(radarState, "leadOne", None)
     _d_rel = float(getattr(_lead, "dRel", float("inf")))
     _lead_on = bool(getattr(_lead, "status", False))
-    final_close = _lead_on and _d_rel < MIN_FINAL_GAP_ABS
+    law_on = self.stop_law_last and self._final_window_capable
+    final_close = _lead_on and _d_rel < (STOP_LAW_GAP_ABS if law_on else MIN_FINAL_GAP_ABS)
     if self._final_t is not None:
       sensors_ok = self._probe_firm_step(CS) and self._probe_rest_step(CS)
       if not (active and should_stop and self.final_window):
@@ -767,10 +773,11 @@ class LongControl:
         cloudlog.event("butterStopFinalEnd", reason=exit_reason, vEgo=v_log, t=float(self._final_t),
                        extra=float(self._probe_extra), low=float(self._probe_low_extra))
         self._final_t = None
-        self._final_done = True
+        # A stop request that only flickers does not end the stop for a running law.
+        self._final_done = not (law_on and active and exit_reason == "inactive")
     elif (not self._final_done and self.final_window and active and should_stop
           and self.long_control_state == LongCtrlState.pid
-          and CS.aEgo > self.stopping_accel and CS.vEgo <= PROBE_V_MAX
+          and (CS.aEgo > self.stopping_accel or self.stop_law_last) and CS.vEgo <= PROBE_V_MAX
           and not final_close):
       self._final_t = 0.0
       self._final_v0 = max(float(CS.vEgo), 0.05)
@@ -796,7 +803,9 @@ class LongControl:
                      sTarget=float(self._final_s_target))
     if CS.vEgo > 1.0:
       self._final_done = False
-    final_hold = self._final_t is not None
+    # The K5 stop law keeps the pid state from its start on; the window takes over from it at PROBE_V_MAX.
+    law_hold = law_on and not self._final_done and not final_close
+    final_hold = self._final_t is not None or law_hold
 
     # ButterStop final stop on classic-CAN Hyundai/Kia: hand the stop to the car
     # before its ESC standstill timer runs out. Only with a lead whose gap
@@ -1162,7 +1171,27 @@ class LongControl:
         # relief, no butter floor and no depart guard inside it.
         self.coasting.reset()
         output_accel = self._final_window_accel(CS, long_plan, radarState)
+        stop_u = None
+        if self._stop_ctl is not None:
+          stop_u = self._stop_law_accel(active, CS, long_plan, t_since_plan, radarState, output_accel)
+        self.stop_law_last = stop_u is not None
+        if stop_u is not None:
+          # A running stop law goes on to rest; the probe table and its extras wait in case it lets go.
+          output_accel = stop_u
+          self._probe_weak_t = self._probe_extra = self._probe_low_extra = 0.0
+        elif self._stop_release is not None:
+          # The law has let go: move from its last command to the probe table's, no step either way.
+          step = STOP_LAW_RELEASE_JERK * DT_CTRL
+          if abs(output_accel - self._stop_release) <= step:
+            self._stop_release = None
+          else:
+            output_accel = self._stop_release = self._stop_release + math.copysign(step, output_accel - self._stop_release)
         self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
+        if self._stop_ctl is not None:
+          self._stop_ctl.commit(float(self.last_output_accel))
+          if self.stop_law_last:
+            self._stop_release = float(self.last_output_accel)
+            j_target_now = self._stop_ctl.jerk(j_target_now)
         return self.last_output_accel, a_target_ff, j_target_now
       target = getattr(long_plan, 'cruiseCoastingTarget', 0.0)
       percent = getattr(long_plan, 'cruiseCoastingPercent', 0)
@@ -1196,7 +1225,7 @@ class LongControl:
       if self._stop_ctl is not None:
         stop_u = self._stop_law_accel(active, CS, long_plan, t_since_plan, radarState, output_accel)
       self.stop_law_last = stop_u is not None
-      self._roll_catch = self._stop_ctl.catch if stop_u is not None else None
+      self._roll_catch = self._stop_ctl.catch if stop_u is not None and self._early_req_capable else None
       self._butter_lost_n = int(round(self._stop_ctl.t_lost / DT_CTRL)) if stop_u is not None else 0   # goes on in stopping
       self._stop_law_eased = (stop_u is not None and self._stop_ctl.ease_armed
                               and self._stop_ctl.ease_acted and not self._stop_ctl.ease_aborted)
