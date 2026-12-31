@@ -59,7 +59,6 @@ def publisher_fixture(source=None):
   output = SimpleNamespace(**{field: [] for field in LIST_FIELDS.values()},
                            **{field: None for field in LEAD_FIELDS.values()})
   radar.controller = SimpleNamespace(update=lambda **kwargs: output)
-  radar.min_picture_light = 0.0
   radar.radar_state = log.RadarState.new_message()
   radar.radar_state_valid = False
   return radar, output, Inputs(), car.RadarData.new_message(), empty_lead

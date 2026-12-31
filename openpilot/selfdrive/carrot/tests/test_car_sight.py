@@ -303,33 +303,24 @@ def test_radard_takes_new_looks_only():
     updated = {"carrotTlv": True}
     valid = {"liveCalibration": True, "carrotTlv": True}
     alive = {"liveCalibration": True}
-  look = SimpleNamespace(carFrameId=7, cars=[SimpleNamespace(x1=1.0, y1=2.0, x2=3.0, y2=4.0, score=0.5)], carsX0=640.0, carsY0=420.0, carsLight=20.0)
+  look = SimpleNamespace(carFrameId=7, cars=[SimpleNamespace(x1=1.0, y1=2.0, x2=3.0, y2=4.0, score=0.5)], carsX0=640.0, carsY0=420.0, carsLight=5.0)
   status = log.LiveCalibrationData.Status
   sm = Messages(carrotTlv=look, liveCalibration=SimpleNamespace(rpyCalib=[0.0, 0.1, 0.2], calStatus=status.calibrated))
-  assert radard._car_picture(sm, 0.0) == CarPicture(7, ((1.0, 2.0, 3.0, 4.0, 0.5),), 640.0, 420.0, (0.0, 0.1, 0.2))
+  assert radard._car_picture(sm) == CarPicture(7, ((1.0, 2.0, 3.0, 4.0, 0.5),), 640.0, 420.0, (0.0, 0.1, 0.2))
   sm["liveCalibration"].rpyCalib = []
-  assert radard._car_picture(sm, 0.0) is None
+  assert radard._car_picture(sm) is None
   sm["liveCalibration"].rpyCalib = [0.0, 0.1, 0.2]
   sm["liveCalibration"].calStatus = status.recalibrating
-  assert radard._car_picture(sm, 0.0) is None
+  assert radard._car_picture(sm) is None
   sm["liveCalibration"].calStatus = status.calibrated
   look.carFrameId = 0
-  assert radard._car_picture(sm, 0.0) is None
+  assert radard._car_picture(sm) is None
   boxes, look.carFrameId, look.cars = look.cars, 7, 3
-  assert radard._car_picture(sm, 0.0) is None      # and no exception
+  assert radard._car_picture(sm) is None      # and no exception
   look.cars = boxes
   look.carFrameId = 7
   for flags, name in ((sm.updated, "carrotTlv"), (sm.valid, "carrotTlv"), (sm.valid, "liveCalibration"), (sm.alive, "liveCalibration")):
-    assert radard._car_picture(sm, 0.0) is not None
+    assert radard._car_picture(sm) is not None
     flags[name] = False
-    assert radard._car_picture(sm, 0.0) is None
+    assert radard._car_picture(sm) is None
     flags[name] = True
-  assert radard._car_picture(sm, 20.0) is not None and radard._car_picture(sm, 20.1) is None
-
-
-def test_the_pictures_of_the_k5_do_not_count_in_the_dark():
-  radard = pytest.importorskip("openpilot.selfdrive.carrot.radar.radard_dpath")
-  k5 = SimpleNamespace(brand="hyundai", flags=int(radard.HyundaiFlags.CANFD))
-  assert radard.min_picture_light(k5) == radard.DARK_BELOW
-  assert radard.min_picture_light(SimpleNamespace(brand="hyundai", flags=0)) == 0.0
-  assert radard.min_picture_light(SimpleNamespace(brand="toyota", flags=int(radard.HyundaiFlags.CANFD))) == 0.0

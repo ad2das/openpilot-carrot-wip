@@ -12,7 +12,7 @@ from openpilot.common.realtime import Priority, config_realtime_process
 from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
 from openpilot.selfdrive.carrot.radar_motion.native import BACKEND as MOTION_BACKEND
 from openpilot.common.swaglog import cloudlog
-from opendbc.car.hyundai.values import HyundaiExtFlags, HyundaiFlags
+from opendbc.car.hyundai.values import HyundaiExtFlags
 from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
 from openpilot.selfdrive.carrot.radar_motion.car_sight import CarPicture
 from openpilot.selfdrive.carrot.radar_motion.coordinates import device_yaw_to_radar
@@ -28,7 +28,6 @@ CORNER_RADAR_FLAGS = int(
   | HyundaiExtFlags.CORNER_RADAR_OBJECTS_430
 )
 PRODUCTION_CUT_IN_SENSITIVITY = 3
-DARK_BELOW = 30.0   # carrotTlv.carsLight: 99 % of the K5's pictures from 18 to 6 h, 1 % of those from 8 to 16 h
 EMPTY_LEAD = {
   "dRel": 0.0,
   "yRel": 0.0,
@@ -85,16 +84,9 @@ def _model_measurement_time_s(sm: messaging.SubMaster) -> float:
   return float(timestamp_eof_ns if timestamp_eof_ns > 0 else model_log_ns) * 1e-9
 
 
-def min_picture_light(CP: car.CarParams) -> float:
-  """Pictures and the CAN FD radar have too few recordings in the dark to trust them together. The boxes are in the log."""
-  return DARK_BELOW if CP.brand == "hyundai" and CP.flags & HyundaiFlags.CANFD else 0.0
-
-
-def _car_picture(sm: messaging.SubMaster, min_light: float) -> CarPicture | None:
+def _car_picture(sm: messaging.SubMaster) -> CarPicture | None:
   """A new look of the road camera at the cars ahead. None whenever tlvd or its car network does not run."""
   if not sm.updated["carrotTlv"] or not sm.valid["carrotTlv"] or not sm["carrotTlv"].carFrameId:
-    return None
-  if sm["carrotTlv"].carsLight < min_light:
     return None
   if not sm.alive["liveCalibration"] or not sm.valid["liveCalibration"]:
     return None
@@ -119,7 +111,6 @@ class DPathRadarD:
       CP.radarUnavailable,
       params.get_int("EnableRadarTracks"),
     )
-    self.min_picture_light = min_picture_light(CP)
     self.controller = DPathRadarController(
       prefer_corner_radar=corner_radar_enabled(
         CP,
@@ -157,7 +148,7 @@ class DPathRadarD:
       model=sm["modelV2"],
       yaw_rate_rad_s=_yaw_rate(sm["livePose"]),
       radar_to_model_time_s=model_time_s - radar_time_s,
-      car_picture=_car_picture(sm, self.min_picture_light),
+      car_picture=_car_picture(sm),
     )
     self.radar_state.leadOne = output.lead_one or empty_lead()
     self.radar_state.leadTwo = output.lead_two or empty_lead()

@@ -91,6 +91,7 @@ radar cars. Same architecture, input and output heads as the light detector (0.5
 - With the whole rule on these drives (2,201 km, a photo every 1.1 s, the car looks every 0.4 s) the slow-down for 61 cars starts
   earlier than by the radar alone while engaged, without a pedal or a blinker. By eye on the photos 56 are in our lane, 1 is not,
   4 are unclear. The int8 network leaves out one of the unclear ones.
-- The K5 has too few recordings in the dark (10 cases, 6 to 7 right). `radard_dpath.min_picture_light` keeps its pictures out
-  there, the boxes are in the log. Use them to prove it before that limit goes.
+- The K5 in the dark, unseen drives: far cars found 84 / 80 / 78 % (Palisade 87 / 86 / 76 %), the usual error of the side is the
+  same, errors above 1.7 m are 12 % (Palisade 8 %). It slows earlier for 8 more cars there, by eye 6 in our lane, 1 not (for
+  0.05 s), 1 unclear, all in 2 drives. `carsLight` in the log tells which looks were dark.
 - 9,000 further steps with more night labels found 77 / 75 / 68 % at night and changed nothing in the drives.
