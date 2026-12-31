@@ -64,9 +64,9 @@ class Probe:
   publication: dict | None = None
 
 
-def _geometry(track, odo, width, path_x, path_y, now):
+def _geometry(track, odo, width, path_x, path_y, now, ahead_x):
   d = tracker.track_distance_m(track, odo)
-  offset = tracker.lateral_offset_m(track.cx, width, track.focal_px, d)
+  offset = tracker.lateral_offset_m(track.cx, width, track.focal_px, d, ahead_x)
   item = {"id": int(track.track_id), "distance_m": round(float(d), 2),
           "path_error_m": round(float(abs(offset - tracker.path_lateral_m(d, path_x, path_y))), 2),
           "box": list(map(float, track.box)), "support": int(track.det_support(now))}
@@ -82,14 +82,14 @@ def _blocked(probe: Probe) -> dict | None:
   # path, odometry and arrow rules to identify a suppressed far confirmation.
   if probe.selection is None:
     return None
-  near, confirmed, width, path_x, path_y, odo = probe.selection
+  near, confirmed, width, path_x, path_y, odo, ahead_x = probe.selection
   far = tracker.select_relevant(confirmed, probe.index, image_width=width, path_x=path_x, path_y=path_y,
-                                left_intent=probe.left, odo=odo, min_distance_m=tracker.RELEVANT_MAX_DISTANCE_M,
+                                left_intent=probe.left, odo=odo, ahead_x=ahead_x, min_distance_m=tracker.RELEVANT_MAX_DISTANCE_M,
                                 max_distance_m=tracker.RELEVANT_FAR_MAX_DISTANCE_M)
   if far is None or tracker.track_distance_m(near, odo) > tracker.RELEVANT_MAX_DISTANCE_M:
     return None
-  return {"near": _geometry(near, odo, width, path_x, path_y, probe.now),
-          "far": _geometry(far[0], odo, width, path_x, path_y, probe.now),
+  return {"near": _geometry(near, odo, width, path_x, path_y, probe.now, ahead_x),
+          "far": _geometry(far[0], odo, width, path_x, path_y, probe.now, ahead_x),
           "far_confirmed_cls": int(far[1]), "far_confidence": round(float(far[2]), 5)}
 
 

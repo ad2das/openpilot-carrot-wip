@@ -133,6 +133,17 @@ def test_pipeline_passes_ego_odometry_to_confirmed_selection():
   assert out.track_id == single_track(pipe).track_id
 
 
+@pytest.mark.parametrize("ahead_x, state", [(CENTER_X, tracker.SignalState.red), (849.0, tracker.SignalState.none)])
+def test_pipeline_measures_the_side_from_the_heading(ahead_x, state):
+  """A light in the middle of the picture, 110 m away: the K5, which heads for column 849, passes it 4.8 m to the left."""
+  geom = geometry("far")
+  pipe = pipeline.FramePipeline(_StubBackend([model_box_at(110.0, geom)], [0.9], [int(tracker.LampClass.RED)]), decode.PlaceholderDecoder())
+  pipe.ego = tracker.EgoFrame(odo=tracker.EgoOdometry(), focal_px=FOCAL, foe_x=ahead_x, foe_y=HORIZON, image_w=W, image_h=H)
+  for i in range(3):
+    pipe.infer("far", geom, image_width=W, now=0.6 * i)
+  assert pipe.last_state == state
+
+
 def test_pipeline_passes_ego_odometry_to_candidate_selection():
   distance_m = 210.0
   geom = geometry("far")

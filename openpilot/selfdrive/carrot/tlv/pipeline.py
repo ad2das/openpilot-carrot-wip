@@ -882,7 +882,8 @@ class FramePipeline:
     self.red_vote_onset_strict = onset_strict
     confirmed = self._confirmed(now, onset_strict)
     view_args = {"image_width": image_width, "path_x": path_x, "path_y": path_y, "left_intent": left_intent,
-                 "odo": self.ego.odo if self.ego is not None else None}
+                 "odo": self.ego.odo if self.ego is not None else None,
+                 "ahead_x": self.ego.foe_x if self.ego is not None else None}
     # A warning lamp pair (two looks at least) or something else than a signal must not hide the signal behind it.
     near = [c for c in live if not (c[0].twin(now, 2) or c[0].held)]
     self._update_left_light(confirmed, near, now, v_ego_kph, view_args)
@@ -909,8 +910,7 @@ class FramePipeline:
         if len(confirmed) > 1:
           self.probe.competitors = confirmed
       elif relevant is not None and confirmed:
-        self.probe.selection = (relevant[0], confirmed, image_width, path_x, path_y,
-                                self.ego.odo if self.ego is not None else None)
+        self.probe.selection = (relevant[0], confirmed, image_width, path_x, path_y, view_args["odo"], view_args["ahead_x"])
 
     # W139c red continuity: remember when the relevant track last confirmed red.
     if confirmed_relevant is not None and int(confirmed_relevant[1]) in tracker.RED_FAMILY:

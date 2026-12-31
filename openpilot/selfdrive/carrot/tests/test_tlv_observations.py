@@ -248,7 +248,7 @@ def test_persistent_blocker_does_not_spend_both_slots():
   near, far = _target(1, 70), _target(2, 160)
   for i in range(10):
     probe = observations.Probe(.9 + i / 10., i, True, False, False, 1)
-    probe.selection = (near, [(far, L.RED, .95)], 1928, (), (), None)
+    probe.selection = (near, [(far, L.RED, .95)], 1928, (), (), None, None)
     row = _observe(hist, probe, [near, far])
     assert "blocked" in row
     assert hist.wants_image(row, probe.now) == (i == 0)
@@ -313,7 +313,7 @@ def test_block_deferred_until_an_observed_pair_repeats():
   near, far = _target(1, 70), _target(2, 160)
   for i in range(3):
     probe = observations.Probe(.9 + i / 10., i, i > 0, False, False, 1)
-    probe.selection = (near, [(far, L.RED, .95)], 1928, (), (), None)
+    probe.selection = (near, [(far, L.RED, .95)], 1928, (), (), None, None)
     row = _observe(hist, probe, [near, far])
     assert hist.wants_image(row, probe.now) == (i == 1)
     if i == 1:

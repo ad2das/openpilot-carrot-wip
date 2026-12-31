@@ -6,6 +6,7 @@ import math
 
 import pytest
 
+from openpilot.common.transformations.camera import get_view_frame_from_calib_frame
 from openpilot.selfdrive.carrot.tlv import crops, pipeline, tracker
 
 W, H = crops.REFERENCE_WIDTH, crops.REFERENCE_HEIGHT
@@ -144,9 +145,10 @@ def test_predict_box_without_anchor_is_the_track_box():
 
 
 def test_vanishing_point_with_calib_yaw():
-  yaw = 0.01
+  yaw = -0.0435  # the K5
   x, y = crops.vanishing_point([0.0, 0.0, yaw], FOCAL, W, H)
-  assert x == pytest.approx(0.5 * W - FOCAL * math.tan(yaw), abs=1e-6)
+  ahead = get_view_frame_from_calib_frame(0.0, 0.0, yaw, 0.0)[:, 0]
+  assert x == pytest.approx(0.5 * W + FOCAL * ahead[0] / ahead[2], abs=1e-6) and x < 0.5 * W - 100
   assert y == pytest.approx(crops.horizon_row([0.0, 0.0, yaw], FOCAL, W, H))
   assert crops.vanishing_point(None, FOCAL, W, H) == (0.5 * W, 0.5 * H)
   assert crops.vanishing_point([0.0, 0.0, float("nan")], FOCAL, W, H)[0] == pytest.approx(0.5 * W)

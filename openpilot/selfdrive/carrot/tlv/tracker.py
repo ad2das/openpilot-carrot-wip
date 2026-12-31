@@ -966,9 +966,10 @@ def track_distance_m(track: Track, odo: EgoOdometry | None = None) -> float:
   return estimate_distance_m(track.height, track.focal_px)
 
 
-def lateral_offset_m(center_x_px: float, image_width: int, focal_px: float, distance_m: float) -> float:
-  """Lateral (left-positive? camera axis offset) position in metres at distance_m."""
-  return (center_x_px - 0.5 * image_width) * distance_m / focal_px
+def lateral_offset_m(center_x_px: float, image_width: int, focal_px: float, distance_m: float, ahead_x: float | None = None) -> float:
+  """Metres to the right of the car's heading at distance_m. ahead_x: the column the car is heading for (EgoFrame.foe_x);
+  without it the middle of the picture, 4.3 m off at 100 m on the K5, whose camera looks 2.5 degrees to the right."""
+  return (center_x_px - (0.5 * image_width if ahead_x is None else ahead_x)) * distance_m / focal_px
 
 
 def path_lateral_m(distance_m: float, path_x, path_y) -> float:
@@ -982,7 +983,7 @@ def path_lateral_m(distance_m: float, path_x, path_y) -> float:
 
 def select_relevant(confirmed: list[tuple[Track, int, float]], frame_idx: int, *,
                     image_width: int, path_x, path_y, left_intent: bool,
-                    odo: EgoOdometry | None = None,
+                    odo: EgoOdometry | None = None, ahead_x: float | None = None,
                     max_lateral_m: float = 4.0, max_distance_m: float = RELEVANT_MAX_DISTANCE_M,
                     min_distance_m: float = 2.0) -> tuple[Track, int, float] | None:
   """Track nearest to the projected model path at its estimated distance.
@@ -1003,7 +1004,7 @@ def select_relevant(confirmed: list[tuple[Track, int, float]], frame_idx: int, *
     distance = track_distance_m(track, odo)
     if not (min_distance_m <= distance <= max_distance_m):
       continue
-    lateral = lateral_offset_m(track.cx, image_width, track.focal_px, distance)
+    lateral = lateral_offset_m(track.cx, image_width, track.focal_px, distance, ahead_x)
     error = abs(lateral - path_lateral_m(distance, path_x, path_y))
     if error > max_lateral_m:
       continue

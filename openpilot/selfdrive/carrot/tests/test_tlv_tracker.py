@@ -208,6 +208,17 @@ def test_select_relevant_prefers_path_center():
   ) is None
 
 
+def test_select_relevant_measures_from_the_heading():
+  # The K5 camera looks 2.5 degrees to the right: the car heads for column 849, 115 px left of the middle.
+  # 100 m ahead (9.4 px tall): a light over our lane, and one 4.3 m to the right.
+  ours = make_confirmed_track((840.0, 400.0, 858.0, 409.4))
+  right = make_confirmed_track((955.0, 400.0, 973.0, 409.4))
+  kwargs = dict(image_width=1928, path_x=(0.0, 150.0), path_y=(0.0, 0.0), left_intent=False)
+  assert select_relevant(ours + right, 8, **kwargs)[0] is right[0][0]
+  assert select_relevant(ours + right, 8, **kwargs, ahead_x=849.0)[0] is ours[0][0]
+  assert select_relevant(right, 8, **kwargs, ahead_x=849.0) is None
+
+
 def test_select_relevant_left_intent_prefers_arrow():
   plain_box = (944.0, 400.0, 984.0, 440.0)        # on the path
   arrow_box = (1100.0, 400.0, 1140.0, 440.0)      # ~1.2 m right of the path
