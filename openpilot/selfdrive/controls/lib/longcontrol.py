@@ -85,6 +85,19 @@ LAUNCH_BOOST_RATE = 2.0                         # 1/s, change of the weight (lea
 LAUNCH_LIMIT_V = [12.0 / 3.6, 16.0 / 3.6, 26.0 / 3.6, 30.0 / 3.6]   # m/s
 LAUNCH_LIMIT_ACCEL = [2.5, 2.0, 2.0, 2.5]       # m/s^2, 2.5 is the ordinary limit of the car
 
+# The K5 answers an even request unevenly, all within first gear: half as much again as asked for right after the wheels
+# move, little more than half of it two seconds later, and more than asked for after another second (59 starts, with and
+# without a lead). The first surge also takes the car past its target speed, so our own control backs off just before the
+# hole. Ask for less at first and for a little more in the hole; the request takes about half a second to act.
+LAUNCH_SHAPE_CARS = (HYUNDAI_CAR.KIA_K5_DL3_24,)
+LAUNCH_SHAPE_V = [0.0, 0.6, 1.2, 2.0, 3.0, 4.2]           # m/s
+LAUNCH_SHAPE_ACCEL = [-0.4, -0.25, -0.05, 0.15, 0.05, 0.0]  # m/s^2, added to the request
+# (asking for less, asking for more): more only when the plan wants a brisk start and the lead is clearly leaving
+LAUNCH_SHAPE_PLAN = ([0.5, 0.9], [0.9, 1.3])    # m/s^2 the plan asks for, nothing below, full above
+LAUNCH_SHAPE_LEAD_DV = ([0.5, 2.0], [1.5, 2.5]) # m/s the lead is faster than us, nothing below, full above
+LAUNCH_SHAPE_MIN = 0.6                          # m/s^2, never take the request below this
+LAUNCH_SHAPE_RATE = 3.0                         # 1/s, change of the weight
+
 # On-road A/B probe for confirmed post-standstill hold (Arm H, Palisade StopLaw only).
 # PROBE_H_PHASE_OVERRIDE: None = per-boot 0/1 parity, 0/1 = fixed.
 # 0 = OFF (C55 identity), 1 = ALTERNATE A/H per direct StopLaw->stopping episode, 2 = FORCE_H, 3 = FORCE_A (tests/replay)
@@ -247,6 +260,20 @@ def launch_boost_weight(v_ego, steering_deg, lead, previous):
   return min(max(weight, previous - step), previous + step)
 
 
+def launch_shape_weight(v_ego, steering_deg, lead, a_target, more, previous):
+  """0..1: how much of the launch shape applies now. Behind a lead only while it gets away and does not brake."""
+  weight = 0.0
+  if abs(steering_deg) <= LAUNCH_BOOST_MAX_STEER:
+    weight = float(np.interp(a_target, LAUNCH_SHAPE_PLAN[more], [0.0, 1.0]))
+    if getattr(lead, "status", False):
+      if more and float(lead.dRel) < DEPART_MIN_DREL:
+        weight = 0.0
+      away = float(lead.vLead) - float(v_ego) + min(0.0, float(getattr(lead, "aLeadK", 0.0)))
+      weight *= float(np.interp(away, LAUNCH_SHAPE_LEAD_DV[more], [0.0, 1.0])) if math.isfinite(away) else 0.0
+  step = LAUNCH_SHAPE_RATE * DT_CTRL
+  return min(max(weight, previous - step), previous + step)
+
+
 def long_control_state_trans(CP, active, long_control_state, v_ego,
                              should_stop, brake_pressed, cruise_standstill, a_ego, stopping_accel, radarState,
                              final_hold=False, early_handoff=False):
@@ -313,6 +340,8 @@ class LongControl:
     self._final_window_capable = CP.brand == "hyundai" and bool(CP.flags & HyundaiFlags.CANFD)
     self._stop_law_car = getattr(CP, "carFingerprint", None) in STOP_LAW_CARS
     self._launch_boost_car = getattr(CP, "carFingerprint", None) in LAUNCH_BOOST_CARS
+    self._launch_shape_car = getattr(CP, "carFingerprint", None) in LAUNCH_SHAPE_CARS
+    self._launch_shape = [0.0, 0.0]               # weights of asking for less and for more
     self._launch_boost = 0.0
     self._launch_from_rest = False
     self._stop_ctl = None
@@ -1174,6 +1203,7 @@ class LongControl:
         # The ButterStop final stop owns the command for the whole window: no coasting
         # relief, no butter floor and no depart guard inside it.
         self.coasting.reset()
+        self._launch_from_rest, self._launch_shape = False, [0.0, 0.0]
         output_accel = self._final_window_accel(CS, long_plan, radarState)
         stop_u = None
         if self._stop_ctl is not None:
@@ -1380,9 +1410,23 @@ class LongControl:
                                                    getattr(radarState, "leadOne", None), self._launch_boost)
         output_accel += self._launch_boost * float(np.clip(LAUNCH_BOOST_GAIN * (output_accel - LAUNCH_BOOST_FREE_ACCEL), 0.0, LAUNCH_BOOST_MAX))
         output_accel = min(output_accel, float(np.interp(CS.vEgo, LAUNCH_LIMIT_V, LAUNCH_LIMIT_ACCEL)))
+      elif self._launch_shape_car:
+        if CS.vEgo < DEPART_START_V:
+          self._launch_from_rest = True
+        elif CS.vEgo > LAUNCH_SHAPE_V[-1] or a_target_ff < 0.0:
+          self._launch_from_rest = False          # speeding up again while rolling is not a start
+        if not self._launch_from_rest or self._stop_release is not None or self._stop_go_cap is not None:
+          self._launch_shape = [0.0, 0.0]         # the ramps after a stop limit the jerk, nothing goes on top of them
+        else:
+          self._launch_shape = [launch_shape_weight(CS.vEgo, getattr(CS, "steeringAngleDeg", 0.0), getattr(radarState, "leadOne", None),
+                                                    a_target_ff, more, self._launch_shape[more]) for more in (0, 1)]
+          extra = float(np.interp(CS.vEgo, LAUNCH_SHAPE_V, LAUNCH_SHAPE_ACCEL))
+          extra = min(extra * self._launch_shape[extra > 0.0], max(output_accel, 0.0))    # adds nothing to braking
+          output_accel = max(output_accel + extra, min(output_accel, LAUNCH_SHAPE_MIN))
 
     if self.long_control_state != LongCtrlState.pid:
       self._launch_boost = 0.0
+      self._launch_shape = [0.0, 0.0]
       self._launch_from_rest = False
       self._firm_cap = None
       self._stop_release = None

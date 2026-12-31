@@ -1,4 +1,5 @@
-"""Launch boost: behind a lead that gets away the Palisade falls short of the request, so LongControl asks for more."""
+"""Launch boost: behind a lead that gets away the Palisade falls short of the request, so LongControl asks for more.
+Launch shape: the K5 answers an even request with a surge, a hole and a surge, so LongControl evens it out."""
 from types import SimpleNamespace
 
 import numpy as np
@@ -34,13 +35,20 @@ def settled(monkeypatch, fingerprint, *args, **kwargs):
   return ticks(started(monkeypatch, fingerprint), *args, n=300, **kwargs)[-1]
 
 
+def ordinary(monkeypatch, *args, **kwargs):
+  """A car without any launch correction."""
+  with monkeypatch.context() as m:
+    m.setattr(lc, "LAUNCH_SHAPE_CARS", ())
+    return settled(m, "KIA_K5_DL3_24", *args, **kwargs)
+
+
 def boosted(request):
   return request + min(lc.LAUNCH_BOOST_GAIN * (request - lc.LAUNCH_BOOST_FREE_ACCEL), 0.4)
 
 
 @pytest.mark.parametrize("kph", (2.0, 6.0, 10.0))
 def test_a_start_behind_a_lead_asks_for_more_on_the_palisade_only(monkeypatch, kph):
-  assert settled(monkeypatch, "KIA_K5_DL3_24", kph, 1.2) == pytest.approx(1.2, abs=0.02)
+  assert ordinary(monkeypatch, kph, 1.2) == pytest.approx(1.2, abs=0.02)
   assert settled(monkeypatch, "HYUNDAI_PALISADE", kph, 1.2) == pytest.approx(boosted(1.2), abs=0.02)
 
 
@@ -53,12 +61,12 @@ def test_a_start_behind_a_lead_asks_for_more_on_the_palisade_only(monkeypatch, k
 ])
 def test_everything_else_is_unchanged(monkeypatch, kph, a_target, kwargs):
   assert settled(monkeypatch, "HYUNDAI_PALISADE", kph, a_target, **kwargs) == \
-    settled(monkeypatch, "KIA_K5_DL3_24", kph, a_target, **kwargs)
+    ordinary(monkeypatch, kph, a_target, **kwargs)
 
 
 @pytest.mark.parametrize(("a_target", "added"), [(0.9, 0.36), (1.0, 0.4), (1.5, 0.4)])
 def test_boost_has_an_upper_limit(monkeypatch, a_target, added):
-  more = settled(monkeypatch, "HYUNDAI_PALISADE", 6.0, a_target) - settled(monkeypatch, "KIA_K5_DL3_24", 6.0, a_target)
+  more = settled(monkeypatch, "HYUNDAI_PALISADE", 6.0, a_target) - ordinary(monkeypatch, 6.0, a_target)
   assert more == pytest.approx(added, abs=0.01)
 
 
@@ -126,7 +134,7 @@ def test_boost_restarts_from_zero_when_control_was_off(monkeypatch):
 def test_the_push_between_second_and_third_gear_is_limited(monkeypatch, kph, limit, lead):
   args = {"speed_error": 0.9, "lead": lead, "limits": CAR_LIMITS}
   assert settled(monkeypatch, "HYUNDAI_PALISADE", kph, 2.0, **args) == pytest.approx(limit, abs=0.01)
-  assert settled(monkeypatch, "KIA_K5_DL3_24", kph, 2.0, **args) == pytest.approx(CAR_LIMITS[1], abs=0.01)
+  assert ordinary(monkeypatch, kph, 2.0, **args) == pytest.approx(CAR_LIMITS[1], abs=0.01)
 
 
 @pytest.mark.parametrize(("kph", "a_target", "speed_error"), [
@@ -135,7 +143,7 @@ def test_the_push_between_second_and_third_gear_is_limited(monkeypatch, kph, lim
 ])
 def test_the_limit_touches_nothing_else(monkeypatch, kph, a_target, speed_error):
   args = {"speed_error": speed_error, "lead": False, "limits": CAR_LIMITS}
-  assert settled(monkeypatch, "HYUNDAI_PALISADE", kph, a_target, **args) == settled(monkeypatch, "KIA_K5_DL3_24", kph, a_target, **args)
+  assert settled(monkeypatch, "HYUNDAI_PALISADE", kph, a_target, **args) == ordinary(monkeypatch, kph, a_target, **args)
 
 
 class SlowTorque:
@@ -172,3 +180,80 @@ def test_the_slow_car_starts_quicker_and_does_not_surge_more(monkeypatch):
   assert np.argmax(v1 > 10.0) < np.argmax(v0 > 10.0) - 10          # more than 0.1 s earlier
   assert np.argmax(v1 > 20.0) < np.argmax(v0 > 20.0) - 10
   assert a1.max() <= a0.max() + 0.05
+
+
+def shape(kph):
+  return float(np.interp(kph * KPH, lc.LAUNCH_SHAPE_V, lc.LAUNCH_SHAPE_ACCEL))
+
+
+@pytest.mark.parametrize("kph", (0.0, 1.0, 3.0, 7.2, 10.0, 13.0))
+@pytest.mark.parametrize("lead", (True, False))
+def test_the_k5_start_is_evened_out(monkeypatch, kph, lead):
+  assert settled(monkeypatch, "KIA_K5_DL3_24", kph, 1.4, lead=lead) == pytest.approx(1.4 + shape(kph), abs=0.02)
+  assert settled(monkeypatch, "HYUNDAI_PALISADE", kph, 1.4, lead=False) == pytest.approx(1.4, abs=0.02)
+
+
+@pytest.mark.parametrize("kph", (1.0, 7.2))
+@pytest.mark.parametrize(("a_target", "kwargs"), [
+  (0.5, {}), (0.3, {}), (0.0, {}), (-0.6, {}), (-3.0, {}),                        # creeping and braking
+  (1.4, {"away": 0.5}), (1.4, {"away": -2.0}), (1.4, {"away": float("nan")}),     # the lead does not get away
+  (1.4, {"steer": 46.0}), (1.4, {"steer": -46.0}),
+])
+def test_the_shape_leaves_everything_else_alone(monkeypatch, kph, a_target, kwargs):
+  assert settled(monkeypatch, "KIA_K5_DL3_24", kph, a_target, **kwargs) == ordinary(monkeypatch, kph, a_target, **kwargs)
+
+
+def test_the_shape_belongs_to_a_start_from_rest(monkeypatch):
+  control, _ = make_control(monkeypatch, fingerprint="KIA_K5_DL3_24")
+  assert ticks(control, 1.5, 1.4, n=300)[-1] == pytest.approx(1.4, abs=0.02)      # never stood still
+  control = started(monkeypatch, "KIA_K5_DL3_24")
+  ticks(control, 16.0, 1.4)                                                       # that start is over
+  assert ticks(control, 7.2, 1.4, n=300)[-1] == pytest.approx(1.4, abs=0.02)
+  control = started(monkeypatch, "KIA_K5_DL3_24")
+  assert ticks(control, 7.2, 1.4, n=300)[-1] == pytest.approx(1.4 + shape(7.2), abs=0.02)
+  ticks(control, 7.2, -0.1)                                                       # slowed down on the way
+  assert ticks(control, 7.2, 1.4, n=300)[-1] == pytest.approx(1.4, abs=0.02)
+
+
+@pytest.mark.parametrize("ramp", ("_stop_release", "_stop_go_cap"))
+def test_the_shape_waits_for_the_ramps_after_a_stop(monkeypatch, ramp):
+  control = started(monkeypatch, "KIA_K5_DL3_24")
+  ticks(control, 1.0, 1.4, n=300)
+  assert control._launch_shape == pytest.approx([1.0, 1.0])
+  setattr(control, ramp, 0.0 if ramp == "_stop_go_cap" else -0.5)
+  assert ticks(control, 1.0, 1.4)[0] <= lc.STOP_LAW_GO_JERK * lc.DT_CTRL
+  assert control._launch_shape == [0.0, 0.0]
+
+
+def test_no_extra_pull_close_behind_a_lead(monkeypatch):
+  assert settled(monkeypatch, "KIA_K5_DL3_24", 7.2, 1.4, gap=3.9) == ordinary(monkeypatch, 7.2, 1.4, gap=3.9)
+  assert settled(monkeypatch, "KIA_K5_DL3_24", 7.2, 1.4, gap=4.1) == pytest.approx(1.4 + shape(7.2), abs=0.02)
+
+
+def test_the_shape_never_holds_a_start_back_below_a_gentle_one(monkeypatch):
+  for request in np.arange(0.5, 2.0, 0.1):
+    got = settled(monkeypatch, "KIA_K5_DL3_24", 0.0, float(request))
+    assert got >= min(request, lc.LAUNCH_SHAPE_MIN) - 0.02
+
+
+def test_a_lead_that_brakes_takes_the_extra_pull_out(monkeypatch):
+  def lead(a):
+    return SimpleNamespace(status=True, dRel=8.0, vLead=2.0 + 2.5, aLeadK=a)
+  assert lc.launch_shape_weight(2.0, 0.0, lead(0.0), 1.4, 1, 1.0) == pytest.approx(1.0)
+  assert lc.launch_shape_weight(2.0, 0.0, lead(1.0), 1.4, 1, 1.0) == pytest.approx(1.0)
+  assert lc.launch_shape_weight(2.0, 0.0, lead(-2.0), 1.4, 1, 1.0) == pytest.approx(1.0 - lc.LAUNCH_SHAPE_RATE * lc.DT_CTRL)
+
+
+@pytest.mark.parametrize(("a_target", "away"), [(0.9, 4.0), (1.4, 1.5)])
+def test_a_lead_that_leaves_slowly_gets_no_extra_pull(monkeypatch, a_target, away):
+  assert settled(monkeypatch, "KIA_K5_DL3_24", 7.2, a_target, away=away) == ordinary(monkeypatch, 7.2, a_target, away=away)
+  assert settled(monkeypatch, "KIA_K5_DL3_24", 0.0, a_target, away=away) < ordinary(monkeypatch, 0.0, a_target, away=away) - 0.1
+
+
+def test_the_shape_moves_the_request_without_steps(monkeypatch):
+  control = started(monkeypatch, "KIA_K5_DL3_24")
+  before = ticks(control, 7.2, 1.4, n=300)
+  after = ticks(control, 7.2, 1.4, n=100, away=0.0)
+  assert after[-1] == pytest.approx(1.4, abs=0.02)
+  limit = max(map(abs, lc.LAUNCH_SHAPE_ACCEL)) * lc.LAUNCH_SHAPE_RATE * lc.DT_CTRL
+  assert np.abs(np.diff(np.r_[before[-1], after])).max() <= limit + 1e-3
