@@ -80,6 +80,10 @@ LAUNCH_BOOST_FADE_V = [10.0 / 3.6, 14.0 / 3.6]  # m/s, full below, none above
 LAUNCH_BOOST_LEAD_DV = [0.5, 2.0]               # m/s the lead is faster than us, none below, full above
 LAUNCH_BOOST_MAX_STEER = 45.0                   # deg, the plan limits the acceleration in a turn on purpose
 LAUNCH_BOOST_RATE = 2.0                         # 1/s, change of the weight (lead lost or swapped)
+# The gearbox takes second gear near 16 km/h (the car surges) and third near 28 km/h (a third of the push is gone within
+# half a second). The harder the car pulls in between, the harder that drop, so ask for a little less there.
+LAUNCH_LIMIT_V = [12.0 / 3.6, 16.0 / 3.6, 26.0 / 3.6, 30.0 / 3.6]   # m/s
+LAUNCH_LIMIT_ACCEL = [2.5, 2.0, 2.0, 2.5]       # m/s^2, 2.5 is the ordinary limit of the car
 
 # On-road A/B probe for confirmed post-standstill hold (Arm H, Palisade StopLaw only).
 # PROBE_H_PHASE_OVERRIDE: None = per-boot 0/1 parity, 0/1 = fixed.
@@ -1375,6 +1379,7 @@ class LongControl:
           self._launch_boost = launch_boost_weight(CS.vEgo, getattr(CS, "steeringAngleDeg", 0.0),
                                                    getattr(radarState, "leadOne", None), self._launch_boost)
         output_accel += self._launch_boost * float(np.clip(LAUNCH_BOOST_GAIN * (output_accel - LAUNCH_BOOST_FREE_ACCEL), 0.0, LAUNCH_BOOST_MAX))
+        output_accel = min(output_accel, float(np.interp(CS.vEgo, LAUNCH_LIMIT_V, LAUNCH_LIMIT_ACCEL)))
 
     if self.long_control_state != LongCtrlState.pid:
       self._launch_boost = 0.0

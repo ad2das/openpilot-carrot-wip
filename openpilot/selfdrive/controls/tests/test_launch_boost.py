@@ -8,9 +8,10 @@ from openpilot.selfdrive.controls.tests.test_stop_law import AGE, LIMITS, Nomina
 from openpilot.selfdrive.controls.lib import longcontrol as lc
 
 KPH = 1 / 3.6
+CAR_LIMITS = (-4.0, 2.5)
 
 
-def ticks(control, kph, a_target, away=3.0, n=1, lead=True, speed_error=0.0, active=True, gap=30.0, steer=0.0):
+def ticks(control, kph, a_target, away=3.0, n=1, lead=True, speed_error=0.0, active=True, gap=30.0, steer=0.0, limits=LIMITS):
   """Commands of the real LongControl at a fixed speed; the lead is `away` m/s faster than us."""
   plant = NominalPlant(kph * KPH, a_target)
   out = []
@@ -18,7 +19,7 @@ def ticks(control, kph, a_target, away=3.0, n=1, lead=True, speed_error=0.0, act
     cs, plan, radar = tick_inputs(plant, gap, v_lead=plant.v + away, lead_status=lead, a_target=a_target,
                                   v_target_now=plant.v + speed_error, should_stop=False)
     cs.steeringAngleDeg = steer
-    out.append(float(control.update(active, cs, plan, LIMITS, AGE, radar)[0]))
+    out.append(float(control.update(active, cs, plan, limits, AGE, radar)[0]))
   return np.array(out)
 
 
@@ -118,6 +119,23 @@ def test_boost_restarts_from_zero_when_control_was_off(monkeypatch):
   ticks(control, 6.0, 1.2, active=False)
   assert control._launch_boost == 0.0
   assert ticks(control, 6.0, 1.2, n=300)[-1] == pytest.approx(1.2, abs=0.02)      # taken over while rolling
+
+
+@pytest.mark.parametrize(("kph", "limit"), [(14.0, 2.25), (16.0, 2.0), (20.0, 2.0), (26.0, 2.0), (28.0, 2.25)])
+@pytest.mark.parametrize("lead", (True, False))
+def test_the_push_between_second_and_third_gear_is_limited(monkeypatch, kph, limit, lead):
+  args = {"speed_error": 0.9, "lead": lead, "limits": CAR_LIMITS}
+  assert settled(monkeypatch, "HYUNDAI_PALISADE", kph, 2.0, **args) == pytest.approx(limit, abs=0.01)
+  assert settled(monkeypatch, "KIA_K5_DL3_24", kph, 2.0, **args) == pytest.approx(CAR_LIMITS[1], abs=0.01)
+
+
+@pytest.mark.parametrize(("kph", "a_target", "speed_error"), [
+  (11.9, 2.0, 0.9), (30.1, 2.0, 0.9), (60.0, 2.0, 0.9),                           # other speeds
+  (20.0, 1.9, 0.0), (20.0, 0.5, 0.3), (20.0, -1.0, 0.0), (20.0, -3.5, -0.4),      # ordinary requests and braking
+])
+def test_the_limit_touches_nothing_else(monkeypatch, kph, a_target, speed_error):
+  args = {"speed_error": speed_error, "lead": False, "limits": CAR_LIMITS}
+  assert settled(monkeypatch, "HYUNDAI_PALISADE", kph, a_target, **args) == settled(monkeypatch, "KIA_K5_DL3_24", kph, a_target, **args)
 
 
 class SlowTorque:
