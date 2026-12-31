@@ -14,6 +14,10 @@ keeps its lane where the lane was about 0.9 s ago, 2-4 m off at 100-175 m.
 Measured on both front radars (Palisade Mando, K5 CAN-FD) against the road
 driven afterwards. That test corrects the delay and also asks that the car has
 been on our path ever since the radar found it.
+
+The farther away, the more often the radar puts a car of the next lane on our
+path. While there is time left before lead range, both tests therefore ask for
+more: waiting a little costs hardly any comfort, a needless slow-down does.
 """
 
 from __future__ import annotations
@@ -52,6 +56,13 @@ FAR_CLOSING_CORRECTED_HISTORY_DPATH_M = 1.1
 FAR_CLOSING_CORRECTED_RAW_DPATH_M = 2.5
 # With another car this much nearer on our path, wait until the far one matters.
 FAR_CLOSING_CORRECTED_NEARER_LEAD_M = 15.0
+# More than this left until the car is in lead range: wait for better evidence.
+FAR_CLOSING_TIME_TO_SPARE_S = 3.0
+# With time to spare: mean |dPath| since the radar found the car, measured or corrected.
+FAR_CLOSING_STRAIGHT_HISTORY_DPATH_M = 1.3
+FAR_CLOSING_CORRECTED_CERTAIN_DPATH_M = 0.55
+# A car that came from the next lane: the corrected position has to be on our path too, or close to the measured one.
+FAR_CLOSING_STRAIGHT_MAX_DISAGREEMENT_M = 1.3
 FAR_CLOSING_CONFIRMATION_S = 0.6
 FAR_CLOSING_DPATH_SAMPLES = 10
 FAR_CLOSING_VLEAD_SAMPLES = 20
@@ -78,6 +89,7 @@ class _Track:
   d_paths: deque = field(default_factory=lambda: deque(maxlen=FAR_CLOSING_DPATH_SAMPLES))
   v_leads: deque = field(default_factory=lambda: deque(maxlen=FAR_CLOSING_VLEAD_SAMPLES))
   since_s: float | None = None
+  abs_raw_d_path_sum: float = 0.0
   abs_d_path_sum: float = 0.0
   samples: int = 0
   on_path_since_s: float | None = None
@@ -199,11 +211,15 @@ class FarClosingTracker:
         if track.since_s is None:
           track.since_s = time_s
         track.d_paths.append(projection.d_path + lag)
+        track.abs_raw_d_path_sum += abs(projection.d_path)
         track.abs_d_path_sum += abs(projection.d_path + lag)
         track.samples += 1
       raw_d_path = sum(track.raw_d_paths) / len(track.raw_d_paths)
       d_path = sum(track.d_paths) / max(1, len(track.d_paths))
       closing = v_ego - point.v_lead
+      time_to_spare = point.d_rel - FAR_CLOSING_MIN_ENTRY_DREL_M > FAR_CLOSING_TIME_TO_SPARE_S * closing
+      # The better of both: a bend spoils the measured position, a wrong yaw rate the corrected one.
+      history_sum = min(track.abs_raw_d_path_sum, track.abs_d_path_sum)
       near_straight = abs(projection.center_y) <= RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M
       track.v_leads.append((time_s, point.v_lead))
       # A car that clearly speeds up opens the gap by itself.
@@ -227,6 +243,13 @@ class FarClosingTracker:
           time_s - track.on_path_since_s >= FAR_CLOSING_CONFIRMATION_S - 1e-6
           and point.d_rel >= FAR_CLOSING_MIN_ENTRY_DREL_M
           and need >= FAR_CLOSING_STRAIGHT_MIN_NEED_MPS2
+          and (
+            history_sum <= FAR_CLOSING_STRAIGHT_HISTORY_DPATH_M * track.samples
+            or (not time_to_spare and (
+              abs(d_path) <= FAR_CLOSING_ENTRY_DPATH_M
+              or abs(raw_d_path - d_path) <= FAR_CLOSING_STRAIGHT_MAX_DISAGREEMENT_M
+            ))
+          )
         )
 
       correction_ok = (yaw_known or near_straight) and abs(projection.d_path) <= FAR_CLOSING_CORRECTED_RAW_DPATH_M
@@ -238,6 +261,7 @@ class FarClosingTracker:
           and time_s - track.since_s >= FAR_CLOSING_CONFIRMATION_S - 1e-6
           and len(track.d_paths) == FAR_CLOSING_DPATH_SAMPLES
           and track.abs_d_path_sum <= FAR_CLOSING_CORRECTED_HISTORY_DPATH_M * track.samples
+          and (not time_to_spare or history_sum <= FAR_CLOSING_CORRECTED_CERTAIN_DPATH_M * track.samples)
           and FAR_CLOSING_MIN_ENTRY_DREL_M <= point.d_rel <= FAR_CLOSING_CORRECTED_MAX_ENTRY_DREL_M
           and need >= FAR_CLOSING_CORRECTED_MIN_NEED_MPS2
           and not _nearer_lead(point, leads)

@@ -152,6 +152,88 @@ def test_bend_test_starts_at_150_m():
   assert next(car for _, car in run(3.0, d0=172.0) if car is not None).point.d_rel > 160.0
 
 
+def cut_in(d_end, dv, side=3.2, yaw=0.0):
+  """A car crosses from the next lane on to our path within 2 s and gets there at d_end; returns the distance of the first report."""
+  v_lead = V_EGO - dv
+  before = 3.0
+  out = run(12.0, d0=d_end + dv * before, v_lead=v_lead, y=lambda t: side * min(1.0, max(0.0, (before - t) / 2.0)), yaw_rate_rad_s=yaw)
+  return next((car.point.d_rel for t, car in out if car is not None), None)
+
+
+@pytest.mark.parametrize("side", [3.2, -3.2])
+def test_far_cut_in_waits_while_there_is_time_to_spare(side):
+  # 12 m/s: 3 s before lead range is 136 m. It comes on to our path at 145 m.
+  assert cut_in(145.0, 12.0, side) == pytest.approx(136.0, abs=1.0)
+  # Fast approach: no time to spare, so it takes the usual confirmation only.
+  assert cut_in(145.0, 18.0, side) >= 145.0 - 18.0 * 0.8
+
+
+@pytest.mark.parametrize("yaw,reported", [
+  (0.0145, False),    # the corrected position stays 1.3-2 m off: the radar shows it on our path too early
+  (0.0045, True),     # both agree: only wait
+])
+def test_car_from_the_next_lane_needs_both_positions(yaw, reported):
+  # Straight model path, but we turn slightly: 0.9 s * yaw * d of correction.
+  tracker, first_d, d, v_lead = FarClosingTracker(), None, 174.0, V_EGO - 12.0
+  for i in range(200):
+    y = 3.4 if i < 48 else 0.0
+    d -= 12.0 * DT
+    if d <= 105.0:
+      break
+    car = tracker.update(i * DT, V_EGO, (point(d, v_lead, y),), STRAIGHT, yaw_rate_rad_s=yaw)
+    if car is not None and first_d is None:
+      first_d = d
+  assert first_d is None if not reported else first_d == pytest.approx(135.0, abs=1.5)
+
+
+@pytest.mark.parametrize("measured,corrected", [
+  (0.6, -0.9),    # leaving a bend: more than 1.3 m apart, but both in our lane
+  (1.2, 1.6),     # near the edge of our lane, but the two agree
+])
+def test_cut_in_is_reported_when_time_runs_out(measured, corrected):
+  tracker, first_d, d, v_lead = FarClosingTracker(), None, 174.0, V_EGO - 12.0
+  for i in range(200):
+    d -= 12.0 * DT
+    if d <= 100.0:
+      break
+    lag_unit = lateral_lag_correction(project_to_model_path(STRAIGHT, d, 0.0), d, V_EGO, 0.001) / 0.001
+    y_unit = project_to_model_path(STRAIGHT, d, 1.0).d_path
+    raw = 3.4 if i < 60 else measured
+    car = tracker.update(i * DT, V_EGO, (point(d, v_lead, raw / y_unit),), STRAIGHT, yaw_rate_rad_s=(corrected - measured) / lag_unit)
+    if car is not None and first_d is None:
+      first_d = d
+  assert first_d == pytest.approx(130.0, abs=6.0)
+
+
+@pytest.mark.parametrize("measured,corrected_off,at_once", [
+  (0.2, 0.3, True),
+  (0.2, 0.9, True),     # one good history is enough
+  (0.9, 0.2, True),
+  (0.8, 0.9, False),    # neither is certain: wait until 3 s before lead range
+])
+def test_corrected_test_with_time_to_spare_needs_one_certain_history(measured, corrected_off, at_once):
+  # Below 0.3 m/s2 of need until 114 m, so that only the corrected test can start.
+  dv = 7.0
+  d0, v_lead = 149.0, V_EGO - dv
+  tracker, first_d = FarClosingTracker(), None
+  for i in range(200):
+    d = d0 - dv * i * DT
+    if d <= 100.0:
+      break
+    projection = project_to_model_path(STRAIGHT, d, 0.0)
+    unit = lateral_lag_correction(projection, d, V_EGO, 0.001) / 0.001
+    y_unit = project_to_model_path(STRAIGHT, d, 1.0).d_path - projection.d_path
+    yaw = (corrected_off - measured) / unit
+    car = tracker.update(i * DT, V_EGO, (point(d, v_lead, measured / y_unit),), STRAIGHT, yaw_rate_rad_s=yaw)
+    if car is not None and first_d is None:
+      first_d = d
+  assert first_d is not None
+  if at_once:
+    assert first_d > d0 - dv * 0.75
+  else:
+    assert first_d == pytest.approx(100.0 + 3.0 * dv, abs=0.5)
+
+
 def test_lane_change_confirms_again():
   tracker = FarClosingTracker()
   assert first(run(1.0, tracker=tracker)) is not None
