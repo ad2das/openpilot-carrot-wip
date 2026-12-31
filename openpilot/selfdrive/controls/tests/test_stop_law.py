@@ -2317,6 +2317,7 @@ def test_k5_has_its_own_table_and_the_palisade_keeps_its_own():
   c = SL.StopCtl().c
   assert (c["LEAD_ROLL"], c["SLACK"], c["V_REST"], c["DV_BACK"], c["TABLE"]) == (0.0, 0.0, 0.0, -math.inf, None)
   assert set(SL.K5_CFG) <= set(SL.CFG) and lc.STOP_LAW_CARS[CAR.HYUNDAI_PALISADE] == {}
+  assert SL.REST_U == pytest.approx(lc.probe_accel(0.0) - lc.PROBE_LOW_MAX) == -0.8   # the same firm hold with and without the law
 
 
 @pytest.mark.parametrize("v0, room", [(1.5, 1.5), (2.0, 3.0), (3.0, 6.0), (3.8, 9.0)])

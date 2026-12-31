@@ -610,7 +610,7 @@ def test_r7_737_command_firms_below_guard_v(monkeypatch):
             if row["open"] and row["rest"] < PROBE_GUARD_V and row["extra"] == 0.0]
     assert near, (name, "no near-rest open rows")
     for row in near:
-      assert -0.30 - 1e-9 <= row["out"] <= -0.14 + 1e-9, (name, row["t"], row["rest"], row["out"])
+      assert -0.80 - 1e-9 <= row["out"] <= -0.14 + 1e-9, (name, row["t"], row["rest"], row["out"])
 
     # Up to the logged hand-off the request only ever firms up.
     pre = [row for row in near if row["t"] <= hand_t + 1e-9]
@@ -626,7 +626,7 @@ def test_r7_737_command_firms_below_guard_v(monkeypatch):
                 if row["open"] and int(row["row"]["lcs_logged"]) == 1
                 and row["out"] > row["logged_u"] + REPLAY_TOL]
     assert not stronger, (name, stronger[:8])
-    assert PROBE_LOW_MAX == pytest.approx(0.16)
+    assert PROBE_LOW_MAX == pytest.approx(0.66)
 
 
 def test_the_extra_never_exceeds_the_constant(monkeypatch):

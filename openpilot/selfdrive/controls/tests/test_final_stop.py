@@ -541,7 +541,7 @@ def test_z3_one_turning_wheel_resets_the_zero_clock(monkeypatch):
 
 
 def test_z4_near_rest_extra_builds_and_floors(monkeypatch):
-  """At 0.08 m/s the extra grows -PROBE_LOW_JERK * DT_CTRL per tick and floors on tick 54."""
+  """At 0.08 m/s the extra grows -PROBE_LOW_JERK * DT_CTRL per tick and floors on tick 66."""
   monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
   control, _ = _window_control(monkeypatch, values={"ButterStop": 1})
   control.long_control_state = LongCtrlState.pid
@@ -549,10 +549,9 @@ def test_z4_near_rest_extra_builds_and_floors(monkeypatch):
   assert control._final_t is not None
 
   v = 0.08
-  # 0.16 / (0.3 * 0.01) = 53.3 ticks of ramp, so the extra is still ramping at tick 53 and
-  # saturates on tick 54.
+  # 0.66 / (1.0 * 0.01) = 66 ticks of ramp.
   floor_tick = int(np.ceil(PROBE_LOW_MAX / (PROBE_LOW_JERK * DT_CTRL)))
-  assert floor_tick == 54, floor_tick
+  assert floor_tick == 66, floor_tick
   for tick in range(1, 120):
     out = _stop_frame(control, v, a_ego=-0.10, speeds=_decaying_speeds(v),
                       vraw=v, wheels=(v, v, v, v))[0]
@@ -588,7 +587,7 @@ def test_z5_near_rest_extra_never_builds_at_or_above_guard_v_or_at_zero(monkeypa
 
 
 def test_z6_near_rest_extra_is_held_and_reset(monkeypatch):
-  """Built to -0.06 at 0.08, it is held through 20 ticks at 0.12 and cleared by the next window."""
+  """Built to -0.20 at 0.08, it is held through 20 ticks at 0.12 and cleared by the next window."""
   monkeypatch.setattr(lc, "cloudlog", SimpleNamespace(event=lambda *a, **k: None))
   control, _ = _window_control(monkeypatch, values={"ButterStop": 1})
   control.long_control_state = LongCtrlState.pid
@@ -599,7 +598,7 @@ def test_z6_near_rest_extra_is_held_and_reset(monkeypatch):
     _stop_frame(control, 0.08, a_ego=-0.10, speeds=_decaying_speeds(0.08),
                 vraw=0.08, wheels=(0.08,) * 4)
   built = control._probe_low_extra
-  assert built == pytest.approx(-0.06, abs=1e-9), built
+  assert built == pytest.approx(-0.20, abs=1e-9), built
 
   for _ in range(20):
     _stop_frame(control, 0.12, a_ego=-0.10, speeds=_decaying_speeds(0.12),

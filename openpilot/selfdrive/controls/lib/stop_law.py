@@ -127,7 +127,7 @@ K5_TABLE = (((0.25, 0.70, 0.75, 1.00, 1.40),
              (0.45, 0.45, 0.80, 1.15, 1.80)),
             (1.8, 0.6, 0.7, 0.5, 0.5, 0.6), 1.0, -0.1)
 REST_J = 1.0                                  # m/s^3, below V_REST the wheels stand still already: firm up, so that the car stays ...
-REST_U = -0.5                                 # m/s^2, ... down to this
+REST_U = -0.8                                 # m/s^2, ... down to this, as firm as the final window (butter_stop.PROBE_LOW_MAX)
 
 
 def dw(v):

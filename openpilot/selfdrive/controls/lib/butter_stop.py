@@ -111,8 +111,10 @@ PROBE_FIRM_FADE_V = (0.05, 0.20)   # m/s; the extra fades out between these spee
 # time so the car reaches zero instead of fading out.
 PROBE_ZERO_V = 0.01      # m/s; vEgo, vEgoRaw and every wheel at or below this = wheels stopped (stopping.py ZERO_SPEED)
 PROBE_ZERO_T = 0.10      # s of continuous zero before the window hands the stop to the car
-PROBE_LOW_JERK = 0.3     # m/s^3; extra braking per second while below PROBE_GUARD_V and not yet at zero
-PROBE_LOW_MAX = 0.16     # m/s^2; most of that extra (probe -0.14 - 0.16 = -0.30 near rest)
+# The K5's creep takes about .3 of what is asked for: held at -.30 it rolled again in 3 of 11 stops (12-22..12-26) and
+# dragged on at .03 m/s for seconds in 2 more. A speed reading of .10 means the wheels stand still, so firming up is not felt.
+PROBE_LOW_JERK = 1.0     # m/s^3; extra braking per second while below PROBE_GUARD_V and not yet at zero
+PROBE_LOW_MAX = 0.66     # m/s^2; most of that extra (probe -0.14 - 0.66 = -0.80 near rest)
 
 
 def rest_speed(CS) -> float:
