@@ -75,6 +75,7 @@ FAR_CLOSING_SEEN_OWN_LANE = 2.0
 FAR_CLOSING_SEEN_MAX_ENTRY_DISAGREEMENT_M = 1.7
 FAR_CLOSING_SEEN_MAX_HOLD_DISAGREEMENT_M = 2.5
 FAR_CLOSING_SEEN_MAX_ENTRY_OFFSET_M = 1.4     # in the newest look: beyond this a car is changing the lane
+FAR_CLOSING_SEEN_MAX_HOLD_OFFSET_M = 1.5
 # One look is enough if the network is sure, otherwise the car has to be seen for a while.
 FAR_CLOSING_SEEN_SURE_SCORE = 0.7
 FAR_CLOSING_SEEN_FOR_S = 0.8
@@ -169,7 +170,7 @@ def nearer_provisional_car(
 
 def _seen_in_our_lane(seen: LaneEvidence, raw_d_path: float, d_path: float, active: bool) -> bool:
   if active:
-    return seen.own_lane >= 0.0 and abs(seen.offset - d_path) < FAR_CLOSING_SEEN_MAX_HOLD_DISAGREEMENT_M
+    return abs(seen.newest_offset) < FAR_CLOSING_SEEN_MAX_HOLD_OFFSET_M and abs(seen.offset - d_path) < FAR_CLOSING_SEEN_MAX_HOLD_DISAGREEMENT_M
   return (
     seen.own_lane >= FAR_CLOSING_SEEN_OWN_LANE and abs(seen.newest_offset) < FAR_CLOSING_SEEN_MAX_ENTRY_OFFSET_M
     # Neither the measured nor the corrected side fits: rather a box taken for the wrong car.

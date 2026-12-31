@@ -347,6 +347,7 @@ class TlvRunner:
     self.page_size = resources.default_page_size()
     self._cpu_reason: str | None = None
     self._mem = resources.MemoryDecision()
+    self._mem_available: int | None = None
     self._hard_exit_reason: str | None = None
     self._rss_bytes = 0
     self._last_proc_poll = 0.0
@@ -617,6 +618,8 @@ class TlvRunner:
       return
     if self._mem.suspend_reason is not None:
       self.cars.close(self._mem.suspend_reason, wait=False)
+    elif self._mem_available is not None and self._mem_available < cars.KEEP_FREE_BYTES:
+      self.cars.close(f"memory:{self._mem_available // resources.MB}MB", wait=False)
     elif (kind == "detect" and self.last_view == "far" and self._geom is not None and self._status()[0] == STATUS_RUNNING
           and self.cars.due(now, self._v_ego_kph(), time.monotonic() - now)
           and self.budget.credit_now() >= cars.SPARE_CREDIT_S):
@@ -741,7 +744,7 @@ class TlvRunner:
     if rss_bytes is None:
       return
     self._rss_bytes = rss_bytes
-    self._mem = self.mem_guard.update(now, rss_bytes, mem_available)
+    self._mem, self._mem_available = self.mem_guard.update(now, rss_bytes, mem_available), mem_available
     if self._mem.run_gc:
       gc.collect()
     if self._mem.drop_caches:

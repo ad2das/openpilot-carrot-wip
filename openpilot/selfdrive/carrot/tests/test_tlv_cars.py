@@ -13,7 +13,7 @@ import pytest
 
 from openpilot.selfdrive.carrot.tests import test_tlv_dsp_backend as dsp_tests
 from openpilot.selfdrive.carrot.tests.test_tlv_relevant_box import _make_publish_runner
-from openpilot.selfdrive.carrot.tlv import backends, cars, crops, tlvd
+from openpilot.selfdrive.carrot.tlv import backends, cars, crops, resources, tlvd
 from openpilot.selfdrive.carrot.tlv.decode import RawHeadDecoder
 
 GEOM = crops.far_geometry(604.0, 1928, 1208, 2648.0)
@@ -382,7 +382,7 @@ def _looking_runner(credit: float = 1.9, **changes):
   runner.cars = SimpleNamespace(on=True, due=lambda now, kph, tick_s: kph >= 60.0, look=lambda *args: looks.append(args),
                                 close=lambda reason, wait: looks.append((reason, wait)))
   runner.backend = SimpleNamespace(active="dsp")
-  runner._mem = SimpleNamespace(suspend_reason=None)
+  runner._mem, runner._mem_available = SimpleNamespace(suspend_reason=None), None
   runner.last_view, runner._geom, runner._last_camera_id = "far", GEOM, 42
   runner._status = lambda: (tlvd.STATUS_RUNNING, "")
   runner._v_ego_kph = lambda: 100.0
@@ -418,6 +418,14 @@ def test_short_memory_ends_the_cars():
   runner, looks = _looking_runner(_mem=SimpleNamespace(suspend_reason="mem_low:590MB"))
   runner._look_for_cars(3.0, "detect")
   assert looks == [("mem_low:590MB", False)]
+  # The cars go first, long before the lights have to pause.
+  assert cars.KEEP_FREE_BYTES > resources.MemoryGuard().mem_rearm_bytes
+  runner, looks = _looking_runner(_mem_available=cars.KEEP_FREE_BYTES - 1)
+  runner._look_for_cars(3.0, "detect")
+  assert looks == [("memory:699MB", False)]
+  runner, looks = _looking_runner(_mem_available=cars.KEEP_FREE_BYTES)
+  runner._look_for_cars(3.0, "detect")
+  assert looks == [(3.0, PICTURE, GEOM, 42)]
 
 
 def test_the_message_has_a_frame_id_only_with_a_new_look():

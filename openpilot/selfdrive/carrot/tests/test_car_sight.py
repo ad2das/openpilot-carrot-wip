@@ -150,8 +150,9 @@ def test_a_car_on_its_way_out_of_our_lane_is_not_reported():
   def seen(newest):
     return LaneEvidence(own_lane=3.0, offset=0.8, newest_offset=newest, newest_s=2.0, since_s=1.0, score=0.9)
   assert far_closing._seen_in_our_lane(seen(-1.3), 0.5, 0.5, False)
-  assert not far_closing._seen_in_our_lane(seen(-1.5), 0.5, 0.5, False)
-  assert far_closing._seen_in_our_lane(seen(-1.5), 0.5, 0.5, True)      # once reported the whole series decides
+  assert not far_closing._seen_in_our_lane(seen(-1.45), 0.5, 0.5, False)
+  assert far_closing._seen_in_our_lane(seen(-1.45), 0.5, 0.5, True)      # a little further once reported
+  assert not far_closing._seen_in_our_lane(seen(-1.55), 0.5, 0.5, True)
 
 
 def test_released_when_the_pictures_end_or_put_it_in_the_next_lane():
@@ -159,6 +160,8 @@ def test_released_when_the_pictures_end_or_put_it_in_the_next_lane():
   assert max(t for t, car in stopped if car is not None) == pytest.approx(0.8 + far_closing.FAR_CLOSING_SEEN_MAX_AGE_S, abs=0.1)
   gone = drive(5.0, seen=lambda t: 0.1 if t < 1.0 else None)
   assert max(t for t, car in gone if car is not None) == pytest.approx(0.8 + 4 * 0.4 + 3 * DT, abs=0.1)
+  leaving = drive(5.0, seen=lambda t: 0.1 if t < 1.0 else 1.6)
+  assert max(t for t, car in leaving if car is not None) == pytest.approx(1.2 + 3 * DT, abs=0.1)
   moved = drive(5.0, seen=lambda t: 0.1 if t < 1.0 else 2.6)
   assert max(t for t, car in moved if car is not None) == pytest.approx(1.2 + 3 * DT, abs=0.1)
 

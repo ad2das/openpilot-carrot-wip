@@ -436,7 +436,8 @@ class LongitudinalPlanner:
     # The limit for a car the camera confirmed runs beside the other one and never weakens it.
     self._far_closing_previous = self.far_closing_decel.update(
       uncapped, self._far_closing_previous, get_far_closing_accel(radar_state, passing), enabled, self.dt)
-    seen = self.far_seen_decel.update(uncapped, previous, get_far_closing_accel(radar_state, passing, "leadFarSeen"), enabled, self.dt)
+    # Only the other one stands in for a lead that is not confirmed yet, so only that one stays while passing.
+    seen = self.far_seen_decel.update(uncapped, previous, None if passing else get_far_closing_accel(radar_state, name="leadFarSeen"), enabled, self.dt)
     self.output_a_target = self._far_limited_previous = min(self._far_closing_previous, seen)
     if self.far_closing_decel.cap is not None or self.far_seen_decel.cap is not None:
       self.coasting_target = 0.0
