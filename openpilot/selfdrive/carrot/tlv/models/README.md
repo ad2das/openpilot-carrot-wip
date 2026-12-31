@@ -26,9 +26,15 @@ models retain their configured shapes.
 answers one question about a light that was read as red: is it something else than a signal (lamps
 of trucks and buses, message boards, shop lights, signs, beacons)? Input `crop`: uint8 RGB `[n,3,80,176]`,
 made by `board_net.crop_into`. Output `score`: `[n]`, above 0 something else is more likely.
-`Track.other` keeps a new red from starting when two and more scores of the last 2 s and their mean are above 1.
-It never lifts a red; below 30 km/h and right after its own yellow a red counts whatever the scores say. The score
-is also written into the vote records (`board_score`, time of the frame in `board_ms`).
+`Track.other` keeps a new red from starting when two and more scores of the last 2 s and their mean are above 1. From
+50 km/h a mean above 0 is enough, and a third picture is taken at once unless the first two show a signal (none above 0,
+or a mean below -2). `no_signal` ends the red that is on. It takes the scores of all lights this red came from together:
+four of the last 2 s, not one below 1 and with a mean above 2.5, and never after a single picture of the light looked at
+last. A looser rule (three pictures, mean above 0) would have met 4 of 929 real signals from 50 km/h (one at night in rain);
+this one meets none, not even with all scores 2 higher.
+The red of a light that was yellow is held back only after two such sure scores.
+Below 30 km/h a red counts whatever the scores say. The score is also written into the vote records (`board_score`,
+time of the frame in `board_ms`).
 About 30 ms per light are expected on the C3X: the network before it took 10 ms there (2,841 frames of 12-29 and 12-30)
 and 3.3 times less than this one on a PC. `board_ms` in the vote records shows the real time.
 Ten convolutions, trained for 16,000 steps with the answers of a larger network (ConvNeXt-T).
@@ -38,11 +44,12 @@ Ten convolutions, trained for 16,000 steps with the answers of a larger network 
   test on; the numbers below are from networks that did not see the days they were tested on.
 - One picture, limit 1, one day in four left out: 0.83 and 0.63 % of the signals lost, 82 and 96 % of the other
   things found (two of the four groups of days; all four with 6,000 steps: 0.63 % and 91.5 %).
-- The recorded votes of 17 days through the real rules, one look every 0.5 s (6,000 steps): red while the car drove
-  through without slowing 1,362 s before, about 530 s with the network (494 to 557 s). All 90 stops at a red stayed; the
-  largest delay of a labelled one was 0.6 s. Few pictures were saved, so a look often has to use a picture again: its score
-  is then drawn from 27,212 pairs of pictures of one light 0.3 to 1.0 s apart. With the same score twice it would be
-  426 s; if a missing picture counts as no look, 1,035 s.
+- The recorded votes of 17 days (1,839 km) through the real `FramePipeline.infer`, networks with 6,000 steps, seconds of
+  red at 30 km/h and more. With the first rule (two scores above 1 at any speed, never ends a red): 585 s at lights that are
+  no signal, 1,551 s at signals. With the rules above: 203 s and 1,550 s. All 93 stops at a red stayed. Five real reds
+  begin 0.3 to 1.0 s later, one of them (12-29 21:00:20) in all three draws, none is gone. Few pictures were saved, so a look often has to use a
+  picture again: its score is then drawn from 27,212 pairs of pictures of one light 0.3 to 1.0 s apart. The scores of
+  two pictures 0.1 s apart differ as much as those of two half a second apart.
 - Known real red lights that it holds back, label them as signals before the next training: 12-18 18:13:38 (night, 85 km/h,
   one round lamp, red 2.8 s later, 109 m before the car had almost stopped), 12-25 17:26:25 (K5, red with a green arrow, blurred).
 - It is right from the first look: in the first 0.15 s of a red 92 % of the other things are found, later 90 to 97 %.

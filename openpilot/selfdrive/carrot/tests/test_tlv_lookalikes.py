@@ -242,7 +242,7 @@ def _drive(picture, seconds=3., v=8., cls=L.RED, h=22, box=None, pipe=None, star
     track.anchor_box, track.box, track.anchor_s, track.anchor_psi, track.last_frame = box, box, odo.s, odo.psi, pipe.frame_idx
     pipe.preprocess.capture_nv12(data, W, H, W, W * H, _geom("far"))
     pipe.capture_luma(y, W)
-    pipe._relocalize = lambda *a, **k: setattr(pipe, "_verified_ids", {7})
+    pipe._relocalize = lambda *a, **k: setattr(pipe, "_verified_ids", {t.track_id for t in pipe.tracker.tracks})
     out = pipe.infer("far", _geom("far"), image_width=W, now=now, detect=False, v_ego_kph=(v or 0.) * 3.6, observe=True)
     states.append(int(out.state))
   return states, track, pipe
@@ -367,6 +367,15 @@ def test_the_picture_network_keeps_a_red_from_starting(cls, score, red):
   assert not pipe.last_red_likely and {c for _, c, _ in track.votes} == {int(cls)}
 
 
+@pytest.mark.parametrize("v,scores,first", [(20., (3.9, -1.4, 3.), None), (20., (3.9, -1.4, -4.), 2), (20., (.4,), None), (20., (2., -2.5, -1.), 2),
+                                            (20., (-1.,), 2), (20., (-1., 1.6, 1.6), None), (20., (-.14, 3., -2.7), 2), (20., (-1., -1., None), 2), (20., (-1., .5, None), 5),
+                                            (13., (3.9, -1.4, 3.), 2), (13., (.4,), 2), (13., (-1., -1., 2.5), 2)])
+def test_a_fast_car_waits_until_the_pictures_speak_for_a_signal(v, scores, first):
+  """12-29 21:48:38: one picture of the truck looked like a signal. A third is taken at once. In a town such a red counts at once."""
+  states = _drive(red_lamp(7.), v=v, seconds=1.5, pipe=_pipe(*scores))[0]
+  assert (states.index(int(S.red)) if int(S.red) in states else None) == first
+
+
 @pytest.mark.parametrize("truck_s", [99., .15])
 def test_a_truck_lamp_does_not_hide_the_signal_behind_it(truck_s):
   """Neither when the red starts nor later, whether its own light stays red or goes out."""
@@ -404,11 +413,102 @@ def test_the_picture_network_is_not_asked_when_slow():
   assert _drive(red_lamp(7.), v=5., seconds=1., pipe=pipe)[0][-1] == int(S.red) and pipe.board_net.calls == 0
 
 
-def test_the_picture_network_never_lifts_a_red():
-  pipe = _pipe(-3., -3., -3., 5.)
-  states, track, _ = _drive(red_lamp(7.), pipe=pipe)
-  assert states[2:] == [int(S.red)] * 28 and not track.held and track.other(52.9)
+@pytest.mark.parametrize("v,scores", [(9., (-3., -3., -3., 2.4)), (9., (-3., -3., -3., 5., 5., 5., .9)), (8., (-3., -3., -3., 5.))])
+def test_doubts_do_not_end_a_red(v, scores):
+  pipe = _pipe(*scores)
+  states, track, _ = _drive(red_lamp(7.), v=v, pipe=pipe)
+  assert states[2:] == [int(S.red)] * 28 and not track.held
   assert pipe.board_net.calls == 7 and not track.proven(52.9)   # it goes on looking: this red is no reason to brake early
+
+
+@pytest.mark.parametrize("cls,before", [(L.RED, None), (L.RED_LEFT, None), (L.RED, L.YELLOW)])
+def test_four_sure_looks_end_a_red(cls, before):
+  """12-23 19:41, 12-29 21:48: the lamps of a truck, taken for a signal by the first pictures."""
+  pipe = _pipe(-3., -3., 4., cls=before or cls)
+  if before:
+    assert _drive(red_lamp(7.), v=9., seconds=.7, pipe=pipe, start=49.3)[0][-1] == int(S.yellow)
+    pipe.classifier.cls, pipe.board_net = int(cls), Scores(-3., -3., 4.)
+  states, track, _ = _drive(red_lamp(7.), v=9., seconds=6., pipe=pipe)
+  red = [state in (int(S.red), int(S.redLeft)) for state in states]
+  end = red.index(True) + red[red.index(True):].index(False)
+  assert 20 <= end <= 27 and not any(red[end:]) and states[-1] == int(S.none) and track.held and not pipe.last_red_likely
+
+
+@pytest.mark.parametrize("v,scores,end", [(20., (None, None, None, 4.), 5), (13., (None, None, None, 4.), 14), (20., (-3., -3., 4.), 21),
+                                          (20., (None, None, None, 4., .9, 4., 4., .9), None), (20., (-3., -3., 4., 4., -4.), None),
+                                          (20., (None, None, None, -.4, 1.2, 2.6, -3.2), None)])
+def test_a_fast_car_drops_a_red_once_the_pictures_surely_speak_against_it(v, scores, end):
+  """The last one is the signal of K5 10-24 18:43:07 in the rain."""
+  states = _drive(red_lamp(7.), v=v, seconds=2.6, pipe=_pipe(*scores))[0]
+  assert states[2:end] == [int(S.red)] * len(states[2:end]) and states[-1] == int(S.none if end else S.red)
+
+
+def _lamp(i):
+  return tracker.Track(track_id=i, first_frame=0, last_frame=0, cls=int(L.RED), score=.9, box=_box(22), view="far", focal_px=FOCAL)
+
+
+@pytest.mark.parametrize("first,end", [((None, None, None), 7), ((-3., -3.), 21)])
+def test_the_lamps_of_a_truck_do_not_hand_on_a_red(first, end):
+  """K5 12-25 18:50:16: fifteen lamps, each followed for .1 to 1 s, kept one red for 10 s. One that looked like a signal keeps it for 2 s."""
+  pipe = _pipe(*first, 4.)
+  states = []
+  for i in range(7):
+    pipe.tracker.tracks = [_lamp(10 + i)]
+    states += _drive(red_lamp(7.), v=25., seconds=.4, pipe=pipe, start=50. + .4 * i)[0]
+  assert states[2:end] == [int(S.red)] * (end - 2) and set(states[end:]) == {int(S.none)}
+
+
+def test_a_light_that_never_gave_the_red_does_not_end_it():
+  """PAL 12-14 13:39:28: the scores of a candidate ended the red of the light beside it."""
+  pipe = _drive(red_lamp(7.), v=20., seconds=1., pipe=_pipe(-4.))[2]
+  other = _lamp(8)
+  other.looks.extend((50.5 + .1 * i, 4.) for i in range(4))
+  pipe.tracker.tracks.append(other)
+  pipe.last_track_id, machine = 8, pipe.machine
+  assert _drive(red_lamp(7.), v=20., seconds=.1, pipe=pipe, start=51.)[0] == [int(S.red)] and pipe.machine is machine
+
+
+def test_time_alone_does_not_end_a_red():
+  light = _lamp(7)
+  light.looks.extend([(50., -4.), (51., 3.), (51.5, 3.)])
+  assert not any(tracker.no_signal([light], now) for now in (51.5, 51.9, 52.1, 52.4))
+  light.looks.append((52.1, 3.))
+  assert not tracker.no_signal([light], 52.1) and not tracker.no_signal([], 52.1)
+  light.looks.append((52.6, 3.))
+  assert tracker.no_signal([light], 52.6)
+
+
+def test_two_lights_looked_at_in_the_same_frame():
+  truck, light = _lamp(1), _lamp(2)
+  truck.looks.extend((50. + .1 * i, 3.5) for i in range(4))
+  light.looks.append((50.3, 2.9))
+  assert not tracker.no_signal([truck, light], 50.3) and not tracker.no_signal([light, truck], 50.3)
+
+
+@pytest.mark.parametrize("signal,ends,ends_later", [((2.9,), False, True), ((2.9, 2.9), True, True), ((1.5, -2.), False, False), ((-.1,), False, False)])
+def test_the_light_in_view_must_show_by_itself_that_it_is_none(signal, ends, ends_later):
+  """The lamps of a truck gave the red first, then the signal behind it: one bad picture of the signal must not end the red."""
+  truck, light = _lamp(1), _lamp(2)
+  truck.looks.extend([(50., 3.5), (50.5, 3.4)])
+  light.looks.extend((51. + .1 * i, score) for i, score in enumerate(signal))
+  assert tracker.no_signal([truck, light], 51.2) == ends
+  truck.looks.append((51.2, 3.5))   # a third picture of the truck decides, unless the light behind it looks like a signal
+  assert tracker.no_signal([truck, light], 51.2) == ends_later
+
+
+def test_a_weak_red_beside_the_truck_goes_on():
+  """The strict rules are for a red out of nothing: a signal read with .5 to .6 counts right after the lamps of the truck."""
+  pipe, now, state = _pipe(-3., -3., 4.), 50., S.none
+  while state != S.none or now < 50.5:
+    state, now = _drive(red_lamp(7.), v=20., seconds=.1, pipe=pipe, start=now)[0][0], now + .1
+  assert now < 52.5 and not pipe.red_vote_onset_strict
+
+
+def test_a_signal_is_taken_up_after_the_red_of_a_truck_ended():
+  pipe = _pipe(-3., -3., 4.)
+  assert _drive(red_lamp(7.), v=9., pipe=pipe)[0][-1] == int(S.none)
+  pipe.board_net, pipe.tracker.tracks = Scores(-4.), []
+  assert _drive(red_lamp(7.), v=9., seconds=1., pipe=pipe, start=53.)[0].index(int(S.red)) == 2
 
 
 @pytest.mark.parametrize("scores,first", [((9., -3.), 2), ((-3., 9., -3.), 2), ((-1., 9., 9.), 2), ((4., 4., -3.), 11)])
@@ -417,11 +517,21 @@ def test_a_red_is_taken_up_soon_after_wrong_scores(scores, first):
   assert _drive(red_lamp(7.), v=9., pipe=_pipe(*scores))[0].index(int(S.red)) == first
 
 
-def test_a_red_after_its_yellow_counts_whatever_the_network_says():
-  _, _, pipe = _drive(red_lamp(7.), v=9., seconds=1., pipe=_pipe(5., cls=L.YELLOW))
+@pytest.mark.parametrize("scores,red", [((2.4,), True), ((5., .9), True), ((5.,), False)])
+def test_a_red_after_its_yellow_counts_unless_the_network_is_sure(scores, red):
+  _, _, pipe = _drive(red_lamp(7.), v=9., seconds=1., pipe=_pipe(*scores, cls=L.YELLOW))
   assert pipe.machine.state == S.yellow
   pipe.classifier.cls = int(L.RED)
-  assert _drive(red_lamp(7.), v=9., seconds=1., pipe=pipe, start=51.)[0][-1] == int(S.red)
+  assert (int(S.red) in _drive(red_lamp(7.), v=9., seconds=1., pipe=pipe, start=51.)[0]) == red
+
+
+def test_doubtful_pictures_do_not_end_the_red_after_a_yellow_at_speed():
+  """K5 12-26 15:26:38: a signal among many signs, scores .4, 1.4, 2.4."""
+  _, _, pipe = _drive(red_lamp(7.), v=20., seconds=1., pipe=_pipe(.4, 1.4, 2.4, cls=L.YELLOW))
+  assert pipe.machine.state == S.yellow
+  pipe.classifier.cls, pipe.board_net = int(L.RED), Scores(.4, 1.4, 2.4)
+  states = _drive(red_lamp(7.), v=20., seconds=2.5, pipe=pipe, start=51.)[0]
+  assert set(states[states.index(int(S.red)):]) == {int(S.red)}
 
 
 def test_the_yellow_of_one_light_says_nothing_about_another():

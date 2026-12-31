@@ -92,10 +92,20 @@ BOARD_MIN_V_MPS = 50. / 3.6
 SIGN_MIN_LOOKS = 2
 # The picture network (board_net.py) scores each red vote: above 0 something else than a
 # signal is more likely. Two scores above this, and the mean of the last seconds too, keep
-# a new red from starting. One wrong picture does nothing. They never lift a red.
+# a new red from starting. One wrong picture does nothing. From 50 km/h a mean above 0 is enough, and as long as the first
+# two do not clearly show a signal a third is taken at once: a picture 0.1 s later says as much as one half a second later.
 LOOK_WINDOW_S = 2.
 OTHER_MIN_LOOKS = 2
 OTHER_MIN_SCORE = 1.
+DECIDED_LOOKS = 3
+DECIDED_SCORE = -2.
+NEXT_LOOK_S = .3             # no third look by then (the light is too small or cut off): the first two decide
+# With this mean and not one score below OTHER_MIN_SCORE, two looks count more than the yellow before the red, and four end
+# a red. All lights the red came from count together: the lamps of a truck take turns, each is followed
+# for half a second only. Less sure looks must not end it: in rain some signals scored above 0 (10-24 18:43:07).
+SURE_SCORE = 2.5
+SURE_AFTER_YELLOW_LOOKS = 2
+SURE_IN_RED_LOOKS = 4
 # A proven signal may be braked for early (tlv_stop_tiers.EARLY_A_START): its pictures look like a
 # signal, and its elevation grows with the metres driven as that of a light standing 2.5-9 m above the camera
 # does. The lamps of a truck ahead stay where they are.
@@ -321,6 +331,25 @@ def _settle_inherited_red(track: Track, now: float, cls: int, prob: float) -> No
       _drop_inherited_red(track)
 
 
+def surely_other(scores: list[float], min_looks: int) -> bool:
+  return len(scores) >= min_looks and min(scores) > OTHER_MIN_SCORE and sum(scores) > SURE_SCORE * len(scores)
+
+
+def likely_other(scores: list[float]) -> bool:
+  """More speaks against a signal than for it. From three pictures on one alone does not decide."""
+  return sum(scores) > 0. and (len(scores) < DECIDED_LOOKS or sum(score > 0. for score in scores) >= 2)
+
+
+def no_signal(lights, now: float) -> bool:
+  """The pictures of all lights a red came from surely show something else than a signal, none of them speaks for one."""
+  lights = [light for light in lights if light.recent_scores(now)]
+  last = max((light.looks[-1][0] for light in lights), default=-math.inf)
+  if (now - last > NEXT_LOOK_S   # never because an old picture has just left the window
+      or any(light.looks[-1][0] == last and len(light.recent_scores(now)) < OTHER_MIN_LOOKS for light in lights)):
+    return False
+  return surely_other([score for light in lights for score in light.recent_scores(now)], SURE_IN_RED_LOOKS)
+
+
 @dataclass
 class Track:
   track_id: int
@@ -431,11 +460,23 @@ class Track:
   def recent_scores(self, now: float) -> list[float]:
     return [score for t, score in self.looks if t > now - LOOK_WINDOW_S]
 
-  def other(self, now: float) -> bool:
-    """The recent pictures show something else than a signal: a truck, a board, a shop."""
+  def undecided(self, now: float) -> bool:
+    """The first pictures do not clearly show a signal, and the next one is on its way."""
     scores = self.recent_scores(now)
+    if not scores or max(scores) <= 0.:
+      return False
+    return len(scores) < DECIDED_LOOKS and sum(scores) > DECIDED_SCORE * len(scores) and now - self.looks[-1][0] <= NEXT_LOOK_S
+
+  def other(self, now: float, likely: bool = False) -> bool:
+    """The recent pictures show something else than a signal: a truck, a board, a shop. `likely`: it need not be sure."""
+    scores = self.recent_scores(now)
+    if likely:
+      return likely_other(scores) or self.undecided(now)
     return (sum(score > OTHER_MIN_SCORE for score in scores) >= OTHER_MIN_LOOKS
             and sum(scores) > OTHER_MIN_SCORE * len(scores))
+
+  def surely_other(self, now: float) -> bool:
+    return surely_other(self.recent_scores(now), SURE_AFTER_YELLOW_LOOKS)
 
   def standing(self, now: float) -> bool:
     """The light comes closer as fast as the car drives. 1 / elevation = distance / height falls by 1 / height per metre."""

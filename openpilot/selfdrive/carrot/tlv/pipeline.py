@@ -85,6 +85,7 @@ TWIN_MAX_YAW_RPS = 0.05
 SIGN_MEMORY_S = 1.5
 # Below this the network holds nothing back: a missed red would cost more there than a wrong one.
 JUDGE_MIN_V_MPS = 30. / 3.6
+JUDGE_FAST_MPS = 50. / 3.6    # from here on a red waits until its pictures speak for a signal
 LOOK_S = .48  # the picture network looks at a red light twice at once and then every half second
 MIN_ELEVATION = .006   # a light nearer to the horizon says nothing about its distance
 
@@ -290,9 +291,10 @@ class FramePipeline:
     self._stopped_since: float | None = None
     self._left_light_id = -1
     self._left_red: tuple[float, float] | None = None  # the red last followed: (time, distance)
+    self._red_lights: dict[int, tracker.Track] = {}  # the lights the red that is on came from
     self._left_stood = self._left_under_way = False
     self.stopped_match_votes = 0
-    self._look_for_twins = self._look_for_boards = self._look_for_lookalikes = self._look_at_reds = False
+    self._look_for_twins = self._look_for_boards = self._look_for_lookalikes = self._look_at_reds = self._fast = False
     self.stopped_match: dict | None = None
     self._stale_box_ids: set[int] = set()
     self.standstill_box_votes = 0
@@ -332,6 +334,7 @@ class FramePipeline:
     self._stopped_since = None
     self._left_light_id = -1
     self._left_red = None
+    self._red_lights.clear()
     self._left_stood = self._left_under_way = False
     self.stopped_match = None
 
@@ -666,11 +669,14 @@ class FramePipeline:
   def _score_reds(self, reds, geom: crops.ViewGeometry, now: float) -> None:
     """What the picture network says about each red vote, see tracker.OTHER_MIN_SCORE."""
     if not self._look_for_lookalikes:
-      reds = [red for red in reds if red[0] == self.last_track_id or self.tracker.track_by_id(red[0]).held]
+      # While a red is on: the light we follow, those held back and, at speed, the first two looks at a new one.
+      reds = [red for red in reds if red[0] == self.last_track_id or self.tracker.track_by_id(red[0]).held
+              or self._fast and len(self.tracker.track_by_id(red[0]).looks) < tracker.OTHER_MIN_LOOKS]
     tracks = [self.tracker.track_by_id(tid) for tid, _ in reds]
     looked = [track.looks[-1][0] if track.looks else -math.inf for track in tracks]
     due = [i for i in sorted(range(len(reds)), key=lambda i: (reds[i][0] != self.last_track_id, looked[i]))
-           if len(tracks[i].recent_scores(now)) < tracker.OTHER_MIN_LOOKS or now - looked[i] >= LOOK_S]
+           if len(tracks[i].recent_scores(now)) < tracker.OTHER_MIN_LOOKS or now - looked[i] >= LOOK_S
+           or self._fast and tracks[i].undecided(now)]
     started = time.perf_counter()
     try:
       scores = self.board_net.looks(self.preprocess, [reds[i][1] for i in due], geom) if due else []
@@ -823,7 +829,7 @@ class FramePipeline:
                   and now - self._stopped_since >= STANDSTILL_BOX_MIN_S
                   and self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft))
     pending = self._relocalize(now, detect, check_jump=check_jump)
-    # Never while the state is red: these checks keep a red from starting, they do not lift one.
+    # Never while the state is red: these checks keep a red from starting. Only the picture network can end one.
     self._look_at_reds = self.ego is not None and self.ego.odo.straight_at(now, TWIN_MIN_V_MPS, math.inf)
     self._look_for_lookalikes = (self._look_at_reds
                                  and self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft))
@@ -838,15 +844,26 @@ class FramePipeline:
         track.board_times.clear()
       if not self._look_for_lookalikes:
         track.sign_times.clear()
-    corrected = self._classify_tracks(now, geom, pending)
     judge = self.ego is not None and self.ego.odo.straight_at(now, JUDGE_MIN_V_MPS, math.inf)
+    self._fast = judge and self.ego.odo.straight_at(now, JUDGE_FAST_MPS, math.inf)
+    corrected = self._classify_tracks(now, geom, pending)
     for track in self.tracker.tracks:
       # During a red nothing new is held back, and what was stays so until the network finds a signal.
       if self._look_for_lookalikes or track.held and len(track.recent_scores(now)) >= tracker.OTHER_MIN_LOOKS:
-        track.held = track.other(now)
-      # The light that was yellow is a signal: its red counts whatever the network says.
-      if not judge or track.was_yellow and self.machine.state == tracker.SignalState.yellow:
+        track.held = track.other(now, likely=self._fast)
+      # The light that was yellow is a signal: its red counts unless the network is very sure.
+      if not judge or (track.was_yellow and self.machine.state == tracker.SignalState.yellow
+                       and not track.surely_other(now)):
         track.held = False
+    if not judge or self.machine.state not in (tracker.SignalState.red, tracker.SignalState.redLeft):
+      self._red_lights.clear()
+    elif tracker.no_signal(self._red_lights.values(), now):
+      # This red is none. A signal beside these lights is taken up in the same frame: `_last_red_pub_s` stays.
+      for track in self._red_lights.values():
+        track.held = track.other(now, likely=self._fast)
+      self._red_lights.clear()
+      self.machine = tracker.SignalStateMachine()
+      self.last_red_likely, self._left_red = False, None
     if pending is not None:
       if corrected:
         self.refine_locks -= 1
@@ -898,6 +915,7 @@ class FramePipeline:
     # W139c red continuity: remember when the relevant track last confirmed red.
     if confirmed_relevant is not None and int(confirmed_relevant[1]) in tracker.RED_FAMILY:
       self._last_red_confirm_s = now
+      self._red_lights[confirmed_relevant[0].track_id] = confirmed_relevant[0]
       self._left_red = (now, tracker.track_distance_m(confirmed_relevant[0], view_args["odo"]))
     # While the machine is red and the red was confirmed recently, a strong red
     # vote on the current relevant candidate refreshes the lamp so the 2 s off
