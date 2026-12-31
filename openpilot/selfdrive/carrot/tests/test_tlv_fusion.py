@@ -166,7 +166,7 @@ class FakeSM(dict):
 
 
 def tlv_message(state: str = "green", conf: float = 0.75, status: str = "running", box=BOX,
-                go_after_red: bool = False, rel_id: int = 1, rel_box=BOX):
+                go_after_red: bool = False, rel_id: int = 1, rel_box=BOX, vote: int | None = None):
   msg = log.Event.new_message()
   msg.init("carrotTlv")
   t = msg.carrotTlv
@@ -174,6 +174,7 @@ def tlv_message(state: str = "green", conf: float = 0.75, status: str = "running
   t.state = state
   t.stateConf = conf
   t.relevantTrackId = rel_id
+  t.relevantVoteCls = {"red": 0, "yellow": 1, "green": 2, "redLeft": 3, "greenLeft": 4, "left": 6}.get(state, -1) if vote is None else vote
   t.goAfterRed = go_after_red
   # W138: the fusion follows relevantBox, not dets[0]; dets is kept so tests can
   # prove the two are independent.
@@ -1693,16 +1694,87 @@ def test_yellow_after_stale_or_other_green_is_ignored(monkeypatch):
   stale._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green")))
   clock[0] += 3.5
   for _ in range(10):
-    stale._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow")))
+    stale._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", rel_id=2)))
     clock[0] += 0.1
   assert stale.traffic_state == 0
   other = make_serv(2)
-  other._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", rel_box=(100.0, 100.0, 140.0, 140.0))))
+  other._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", rel_id=2, rel_box=(100.0, 100.0, 140.0, 140.0))))
   clock[0] += 0.5
   for _ in range(10):
     other._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow")))
     clock[0] += 0.1
   assert other.traffic_state == 0
+
+
+def test_the_green_of_a_light_already_passed_does_not_make_an_amber_a_stop(monkeypatch):
+  # 12-24 17:12:09: the state was still green from the last light while the followed one was a
+  # flashing amber. Its yellow then counted as that green changing: a stop for 14.6 s.
+  clock = _yellow_clock(monkeypatch)
+  serv = make_serv(2)
+  serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", rel_id=1)))
+  for vote in (-1, 1, 7, 1):   # the amber is new: its first message carries no vote
+    clock[0] += 0.4
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", rel_id=2, rel_box=(100, 500, 140, 540), vote=vote)))
+  for _ in range(20):
+    clock[0] += 0.1
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", rel_id=2, rel_box=(100, 500, 140, 540))))
+  assert serv.traffic_state == 0
+
+
+@pytest.mark.parametrize("new_id_at", [99, 4])
+def test_a_near_light_may_move_while_its_yellow_is_confirmed(monkeypatch, new_id_at):
+  # 72 km/h, 45 -> 23 m before the light: the yellow needs 6 votes and the light climbs a quarter of the picture.
+  # Its track can get a new number in that time.
+  clock = _yellow_clock(monkeypatch)
+  serv = make_serv(2)
+  serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", rel_box=(950, 300, 990, 320))))
+  for k in range(1, 12):
+    clock[0] += 0.1
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", vote=1, rel_id=1 + (k >= new_id_at),
+                                                            rel_box=(950, 300 - 25 * k, 990, 320 - 25 * k))))
+  for _ in range(5):
+    clock[0] += 0.1
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", rel_id=1 + (12 >= new_id_at), rel_box=(950, 5, 990, 25))))
+  assert (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+
+
+def test_a_yellow_counts_when_that_light_itself_was_green(monkeypatch):
+  # K5 12-25 19:22:35: two lights of one crossing are followed in turn, the yellow comes from the first one.
+  clock = _yellow_clock(monkeypatch)
+  for gap, stop in ((8.0, (1, 1)), (11.0, (0, 0))):
+    serv = make_serv(2)
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", rel_id=8)))
+    clock[0] += gap
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", rel_id=1, rel_box=(100, 100, 140, 140))))
+    for _ in range(5):
+      clock[0] += 0.1
+      serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", rel_id=8)))
+    assert (serv.traffic_state, serv.traffic_state_src) == stop
+
+
+def test_a_pause_of_the_detector_ends_the_green_of_a_track_number(monkeypatch):
+  # Track numbers start again after a pause: the next number 1 is another light, here a flashing amber.
+  clock = _yellow_clock(monkeypatch)
+  serv = make_serv(2)
+  serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green")))
+  for _ in range(9):
+    clock[0] += 0.5
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("none", status="suspended")))
+  for _ in range(5):
+    clock[0] += 0.1
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", rel_box=(100, 500, 140, 540))))
+  assert serv.traffic_state == 0
+
+
+def test_a_look_at_the_green_behind_the_crossing_keeps_the_yellow(monkeypatch):
+  # K5 12-25 23:56:18, 30 m before the line: the far green light was followed for 0.9 s, then the near one turned red.
+  clock = _yellow_clock(monkeypatch)
+  serv = make_serv(2)
+  serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green")))
+  for vote in (1, 1) + (2,) * 9 + (1, 1):
+    clock[0] += 0.1
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", vote=vote)))
+  assert (serv.traffic_state, serv.traffic_state_src) == (1, 1) and serv.tlv_hold_until == pytest.approx(clock[0] + 0.8)
 
 
 def test_yellow_run_ends_after_a_gap(monkeypatch):

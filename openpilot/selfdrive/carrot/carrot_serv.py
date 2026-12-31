@@ -161,9 +161,14 @@ TLV_TOP_EXIT_MAX_S = 120.0
 # 10-22 flashing amber: a TLV yellow feeds traffic_light() (yellow = stop) only as a phase
 # change, i.e. when the same light (same +-0.2 spot) was a confirmed green within
 # TLV_YELLOW_AFTER_GREEN_S, and then only while that yellow run continues (gaps <
-# TLV_YELLOW_RUN_GAP_S). A yellow that never followed a green (flashing amber) is ignored.
+# TLV_YELLOW_RUN_GAP_S). A yellow that never followed a green (flashing amber) is ignored. The
+# state outlives the light it came from, so only a light with a green vote of its own carries it on
+# (or a new track in its place). That vote also makes its yellow a phase change when another light
+# of the crossing was followed in between (K5 12-25 19:22:35).
 TLV_YELLOW_AFTER_GREEN_S = 3.0
 TLV_YELLOW_RUN_GAP_S = 1.0
+TLV_OWN_GREEN_S = 10.0
+TLV_GO_VOTE_CLASSES = (2, 4, 6)    # LampClass GREEN, GREEN_LEFT, LEFT
 TLV_YELLOW_SPOT = 0.2
 # W148: no TLV on expressways (NAVER roadCategory 0 = Expressway, 1 = CityExpressway; without a phone the car's own
 # navigation: 812 km of K5 logs on its freeway class hold no stop and no traffic light).
@@ -208,6 +213,7 @@ class CarrotServ:
   tlv_stop_go = 0
   tlv_fast_go_count = 0
   tlv_last_red_top = None
+  tlv_own_green = {}        # track id -> last time that light was followed with a green vote (replaced, never changed in place)
   tlv_top_exit = None
   tlv_last_stopped = None
   tlv_xstate_left_at = -1e9
@@ -662,6 +668,7 @@ class CarrotServ:
     if not (sm.seen['carrotTlv'] and sm.alive['carrotTlv'] and sm.valid['carrotTlv']):
       self._release_unlatch()
       self.tlv_det_support = 0
+      self.tlv_own_green = {}   # a restarted detector counts its tracks from the start
       return
     if self.tlv_release_latched and (not self._tlv_fresh_source(sm, 'carrotTlv', now)
                                      or self.tlv_release_left != self._tlv_left_intent(sm)):
@@ -672,6 +679,7 @@ class CarrotServ:
     status_raw = int(msg.status.raw)
     if status_raw != 1:  # Status.running only
       self._release_unlatch()
+      self.tlv_own_green = {}   # a pause can reset the tracks too
       # WHOLE1: tlvd suspends itself (status 2) on CPU contention for 1.1-1.2 s
       # and publishes status=suspended (no detections) every loop, so the last
       # accepted red never reaches this branch and used to fall out of
@@ -770,9 +778,14 @@ class CarrotServ:
       return
     x = 0.5 * (float(rb.x1) + float(rb.x2)) / TLV_FRAME_W
     y = 0.5 * (float(rb.y1) + float(rb.y2)) / TLV_FRAME_H
+    own_green = {k: t for k, t in self.tlv_own_green.items() if now - t <= TLV_OWN_GREEN_S}
     if state_raw in TLV_GREEN_FAMILY_STATES:
-      self.tlv_last_green = (now, x, y)
-    if color == TLV_COLOR_YELLOW and not self._tlv_yellow_after_green(now, x, y):
+      if int(msg.relevantVoteCls) in TLV_GO_VOTE_CLASSES:
+        own_green[track_id] = now
+      if track_id in own_green or self._tlv_same_spot(getattr(self, "tlv_last_green", None), now, x, y, TLV_YELLOW_RUN_GAP_S):
+        self.tlv_last_green = (now, x, y)
+    self.tlv_own_green = own_green
+    if color == TLV_COLOR_YELLOW and not self._tlv_yellow_after_green(now, x, y, track_id in own_green):
       self.tlv_det_support = 0
       return
     # Same-track green (W74D): a TLV green/left may only feed the confirmed
@@ -849,15 +862,16 @@ class CarrotServ:
       return
     self.tlv_hold_until = now + TLV_HOLD_S
 
-  def _tlv_yellow_after_green(self, now: float, x: float, y: float) -> bool:
+  @staticmethod
+  def _tlv_same_spot(p, now: float, x: float, y: float, max_age_s: float) -> bool:
+    return p is not None and now - p[0] <= max_age_s and abs(p[1] - x) < TLV_YELLOW_SPOT and abs(p[2] - y) < TLV_YELLOW_SPOT
+
+  def _tlv_yellow_after_green(self, now: float, x: float, y: float, own_green: bool = False) -> bool:
     """True when this TLV yellow is a green->yellow phase change of the same light, or the
     continuation of such a yellow run. Flashing amber never follows a green, so it is False."""
-    def near(p):
-      return abs(p[1] - x) < TLV_YELLOW_SPOT and abs(p[2] - y) < TLV_YELLOW_SPOT
-    green = getattr(self, "tlv_last_green", None)
-    run = getattr(self, "tlv_last_yellow", None)
-    ok = ((green is not None and now - green[0] <= TLV_YELLOW_AFTER_GREEN_S and near(green)) or
-          (run is not None and now - run[0] <= TLV_YELLOW_RUN_GAP_S and near(run)))
+    ok = (own_green or
+          self._tlv_same_spot(getattr(self, "tlv_last_green", None), now, x, y, TLV_YELLOW_AFTER_GREEN_S) or
+          self._tlv_same_spot(getattr(self, "tlv_last_yellow", None), now, x, y, TLV_YELLOW_RUN_GAP_S))
     self.tlv_last_yellow = (now, x, y) if ok else None
     return ok
 

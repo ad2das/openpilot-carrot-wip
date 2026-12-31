@@ -119,6 +119,40 @@ def test_state_machine_korean_order():
   assert m.update(1.0, SignalState.yellow, 0.7) == (SignalState.redLeft, 0.75)
 
 
+def test_state_machine_steady_green_ends_a_yellow():
+  # 12-26 15:29:51: the yellow of a light already passed held for 18 s under the next green one.
+  for go in (SignalState.green, SignalState.greenLeft, SignalState.left):
+    m = SignalStateMachine()
+    m.update(0.0, SignalState.yellow, 0.7)
+    for t in (1.0, 1.4, 1.9):
+      assert m.update(t, go, 0.8) == (SignalState.yellow, 0.7)
+    assert m.update(2.0, go, 0.8) == (go, 0.8)
+    assert m.update(2.1, SignalState.yellow, 0.7) == (SignalState.yellow, 0.7)
+    assert m.update(2.2, go, 0.8)[0] == SignalState.yellow   # the time starts again
+
+
+def test_state_machine_short_green_does_not_end_a_yellow():
+  m = SignalStateMachine()
+  m.update(0.0, SignalState.yellow, 0.7)
+  for t in (1.0, 2.0, 3.0):   # broken by the yellow each time
+    assert m.update(t, SignalState.green, 0.8)[0] == SignalState.yellow
+    assert m.update(t + 0.9, SignalState.yellow, 0.7)[0] == SignalState.yellow
+  assert m.update(4.0, SignalState.green, 0.8)[0] == SignalState.yellow
+  assert m.update(4.5, None)[0] == SignalState.yellow   # no vote: the time starts again
+  assert m.update(5.1, SignalState.green, 0.8)[0] == SignalState.yellow
+  assert m.update(5.9, SignalState.left, 0.8)[0] == SignalState.yellow   # the arrow alone: also
+  assert m.update(6.8, SignalState.left, 0.8)[0] == SignalState.yellow
+  assert m.update(6.85, SignalState.red, 0.8)[0] == SignalState.red
+
+
+def test_state_machine_green_with_and_without_the_arrow_is_one_light():
+  m = SignalStateMachine()
+  m.update(0.0, SignalState.yellow, 0.7)
+  for t, go in ((1.0, SignalState.green), (1.4, SignalState.greenLeft), (1.8, SignalState.green)):
+    assert m.update(t, go, 0.8)[0] == SignalState.yellow
+  assert m.update(2.0, SignalState.greenLeft, 0.8)[0] == SignalState.greenLeft
+
+
 def test_state_machine_green_to_red_without_yellow():
   # W81 incident (187_06484, night): the classifier confirmed RED at 0.9998 but
   # the state machine stayed green because the yellow frame was never seen.

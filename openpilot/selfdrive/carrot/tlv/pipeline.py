@@ -904,6 +904,11 @@ class FramePipeline:
       green_confirmed, lamp_state, machine_conf = False, None, 0.0
       if self.probe is not None:
         self.probe.vetoed_id, self.probe.confirmed_id = self.probe.confirmed_id, -1
+    # The strict rules for a new red also skip red + yellow as a veto of a green. After a yellow it stays one.
+    if (green_confirmed and confirmed_relevant is not None and self.machine.state == tracker.SignalState.yellow
+        and any(c == tracker.LampClass.RED_YELLOW and t > now - tracker.GREEN_CONFIRM_WINDOW_S
+                for t, c, _ in confirmed_relevant[0].votes)):
+      green_confirmed, lamp_state, machine_conf = False, self.machine.state, self.last_conf
     machine_red = self.machine.state in (tracker.SignalState.red, tracker.SignalState.redLeft)
     release_track = relevant[0] if relevant is not None and machine_red and not green_confirmed else None
     self._update_release(release_track, now, left_intent)

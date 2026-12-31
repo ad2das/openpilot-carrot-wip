@@ -949,15 +949,23 @@ def select_relevant_tiered(confirmed: list[tuple[Track, int, float]], frame_idx:
                          max_distance_m=RELEVANT_FAR_MAX_DISTANCE_M, **kwargs)
 
 
+# No light goes from yellow to green, so a go that lasts this long after a yellow comes from
+# the next light (or the yellow was a flashing amber). Without it the yellow, which the car
+# stops for, stayed for as long as that green was followed: 18 s on 12-26. Just before a red the
+# green light behind the crossing can take the place of the near yellow one (0.3 s on 12-25).
+YELLOW_TO_GO_S = 1.0
+
+
 class SignalStateMachine:
   """Korean signal order: green->yellow->red (green->red also accepted when yellow is
-  missed), red->green/left/redLeft, timeout to off."""
+  missed), red->green/left/redLeft, timeout to off. A steady go ends a yellow (YELLOW_TO_GO_S)."""
 
   def __init__(self, off_timeout_s: float = 2.0) -> None:
     self.off_timeout_s = float(off_timeout_s)
     self.state = SignalState.none
     self.conf = 0.0
     self.last_lamp_time: float | None = None
+    self.go_run: tuple[bool, float] | None = None   # go refused because the state is yellow: arrow only, and since when
 
   @staticmethod
   def _allowed(cur: SignalState, new: SignalState) -> bool:
@@ -977,6 +985,13 @@ class SignalStateMachine:
     return False
 
   def update(self, now_s: float, lamp_state: SignalState | None, conf: float = 0.0) -> tuple[SignalState, float]:
+    arrow = lamp_state == SignalState.left
+    if self.state != SignalState.yellow or not (arrow or lamp_state in (SignalState.green, SignalState.greenLeft)):
+      self.go_run = None
+    elif self.go_run is None or self.go_run[0] != arrow:   # green and green + left take turns on one light (GO_GROUPS)
+      self.go_run = (arrow, now_s)
+    other_light = self.go_run is not None and now_s - self.go_run[1] >= YELLOW_TO_GO_S
+
     if lamp_state is None or lamp_state == SignalState.none:
       if self.state != SignalState.none and self.last_lamp_time is not None:
         if now_s - self.last_lamp_time >= self.off_timeout_s:
@@ -985,7 +1000,7 @@ class SignalStateMachine:
           self.last_lamp_time = None
       return self.state, self.conf
 
-    if lamp_state == self.state or self._allowed(self.state, lamp_state):
+    if lamp_state == self.state or other_light or self._allowed(self.state, lamp_state):
       self.state = lamp_state
       self.conf = float(conf)
     # Rejected transitions (order violated) hold the current state; the lamp is

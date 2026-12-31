@@ -5,6 +5,7 @@ published in the last ONSET_GATE_S; a red already in progress keeps today's
 rules. Default arguments reproduce the pre-W175 behaviour exactly.
 """
 import numpy as np
+import pytest
 
 from openpilot.selfdrive.carrot.tlv import decode, pipeline, tracker
 
@@ -206,3 +207,24 @@ def test_last_red_pub_s_counts_the_republished_red():
   pipe.infer("far", _far_geom(), image_width=W, now=now + 3.0, detect=False)
   assert pipe._last_red_pub_s == now + 0.5
   assert tracker.onset_strict_active(pipe.machine.state, pipe._last_red_pub_s, now + 3.0) is True
+
+
+@pytest.mark.parametrize("red_yellow_at, state", [(None, "green"), (-0.5, "yellow"), (-1.7, "green")])
+def test_red_yellow_keeps_a_yellow_from_turning_green(red_yellow_at, state):
+  """The machine is yellow and the green was refused for longer than YELLOW_TO_GO_S: only a green without
+  red + yellow in its window ends the yellow, as for a red -> green."""
+  from openpilot.selfdrive.carrot.tlv import backends
+  now = 10.0
+  pipe = pipeline.FramePipeline(_ScriptedBackend([]), decode.PlaceholderDecoder(),
+                                classifier=backends.StubClassifier(cls=GREEN, prob=0.9))
+  pipe.machine.state = tracker.SignalState.yellow
+  pipe.machine.conf = pipe.last_conf = 0.75
+  pipe.machine.last_lamp_time = now
+  pipe.machine.go_run = (False, now - 1.1)
+  votes = _votes(now, GREEN, 0.9, (-1.0, -0.7, -0.4, -0.1))
+  if red_yellow_at is not None:
+    votes = tuple(sorted(votes + ((now + red_yellow_at, RED_YELLOW, 0.95),)))
+  pipe.tracker.tracks = [_candidate_track(votes=votes)]
+  out = pipe.infer("far", _far_geom(), image_width=W, now=now, detect=False)
+  assert out.state == tracker.SignalState[state]
+  assert pipe.confirmed_go_track_id == (7 if state == "green" else -1)
