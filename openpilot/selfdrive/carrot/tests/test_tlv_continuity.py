@@ -9,7 +9,7 @@ track is a "strong red vote" when the latest vote is red with p >= 0.6 within th
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.carrot.tlv import crops, decode, pipeline, tracker
+from openpilot.selfdrive.carrot.tlv import decode, pipeline, tracker
 
 W, H = 1928, 1208
 RED = int(tracker.LampClass.RED)
@@ -290,9 +290,9 @@ def test_the_next_crossing_does_not_take_over_while_the_followed_red_turns_green
   assert seen[44][0] == tracker.SignalState.green and pipe.tracker.go_after_red(1, 4.5)
 
 
-def test_the_next_crossing_is_kept_out_only_for_a_standing_car_that_goes_straight():
+def test_the_next_crossing_is_kept_out_only_at_a_stop():
   assert 2 in {track_id for _, track_id in _drive_change(20.0)[1]}
-  assert (tracker.SignalState.greenLeft, 2) in _drive_change(0.0, left_intent=True)[1][:30]   # 1 s after the change
+  assert {track_id for _, track_id in _drive_change(0.0, left_intent=True)[1][5:45]} == {1}
 
 
 def test_what_is_kept_out_during_the_change():
@@ -301,14 +301,167 @@ def test_what_is_kept_out_during_the_change():
   near.red_confirmed_s, pipe.last_track_id, pipe._standstill_since = 10.0, 1, 5.0
   pipe.tracker.tracks = [near, far, beside]
   go, red, other = (far, GREEN, 1.0), (far, RED, 1.0), (beside, GREEN, 1.0)
+  view = {"image_width": W, "path_x": None, "path_y": None, "left_intent": False}
+
+  def kept(confirmed, lights, now=11.0, v_ego_kph=0.0):
+    pipe._own_reds = set()
+    return pipe._without_next_crossing(confirmed, lights, lights, now, view, v_ego_kph)
   live = [(near, GREEN, 0.9)]
-  assert pipe._without_next_crossing([go, other], [*live, go], 11.0, False) == ([other], live)   # another head of the same light counts
-  assert pipe._without_next_crossing([red], [*live, go], 11.0, False) == ([red], [*live, go])    # a red always counts
-  assert pipe._without_next_crossing([go], live, 13.5, False) == ([go], live)                    # no colour for 3 s
-  assert pipe._without_next_crossing([go], [], 11.0, False) == ([go], [])                        # the light is out of sight
-  assert pipe._without_next_crossing([go, *live], live, 11.0, False) == (live, live)             # the start needs this one
+  assert kept([go, other], [*live, go]) == ([other], live, live)     # another head of the same light counts
+  far.votes.append((10.9, RED, 0.9))
+  assert kept([red], [*live, go]) == ([red], [*live, go], [*live, go])     # a red always counts
+  far.votes.append((11.0, GREEN, 0.9))
+  assert kept([red], [*live, go]) == ([], live, live)                # its newest look is green: the start would be next
+  assert kept([go], live, now=13.5) == ([go], live, live)            # no colour for 3 s
+  assert kept([go], live, v_ego_kph=15.0) == ([go], live, live)
+  assert kept([go], live, v_ego_kph=None) == ([go], live, live)
+  assert kept([go], []) == ([go], [], [])                            # the light is out of sight
+  assert kept([go, *live], live) == (live, live, live)               # the start needs this one
+  near.votes.extend((10.6 + i * 0.1, GREEN, 0.9) for i in range(4))
+  assert kept([go, *live], live) == (live, live, live)               # the followed light has to start the car itself
+  pipe.last_track_id = 3
+  assert kept([go], live) == ([go], live, live)                      # another one that is surely green holds nothing back
+  near.votes.append((11.0, GREEN, 0.6))
+  assert kept([go], live) == ([], live, live)
   near.box = (948.0, 300.0, 965.0, 333.0)
-  assert pipe._without_next_crossing([go], live, 11.0, False) == ([go], live)                    # a light for people on foot
+  assert kept([go], live) == ([go], live, live)                      # a light for people on foot
+
+
+def test_what_holds_its_place_while_the_car_rolls():
+  pipe = _pipe_with_confirmed_red(10.0)
+  ahead, right, far = _light(1, NEAR, ()), _light(3, (1418.0, 300.0, 1452.0, 333.0), ()), _light(2, FAR, ())     # right: 5 m
+  ahead.red_confirmed_s = right.red_confirmed_s = 10.0
+  pipe.tracker.tracks = [ahead, right, far]
+  view, go = {"image_width": W, "path_x": None, "path_y": None, "left_intent": False}, (far, GREEN, 1.0)
+
+  def kept(own, standing, v_ego_kph):
+    pipe._standstill_since = 5.0 if standing else None
+    return pipe._without_next_crossing([go], [(own, RED, 0.9)], [], 10.1, view, v_ego_kph)[0]
+  assert kept(ahead, False, 12.0) == [] and pipe._own_reds == set()     # only a light of the stop stays known (12-14 07:54)
+  assert kept(right, False, 12.0) == [go]                               # a light of the other road in a turn (12-24 17:54)
+  assert kept(right, True, 0.0) == [] and pipe._own_reds == {3}
+  assert kept(right, False, 6.0) == [] and pipe._own_reds == {3}        # the car creeps forward
+  assert kept(right, False, 16.0) == [go] and pipe._own_reds == set()
+
+
+# Lights in metres, as the camera sees them: (to the right, ahead, colour over time, upright). The first one is the own light.
+def _starts(lights, left_intent=False, v_ego_kph=lambda now: 0.0, until=6.0, looks=None):
+  """[(time, index of the light)] of every start signal, as tlvd publishes it (released or goAfterRed)."""
+  pipe = _pipe_with_confirmed_red(-9.0)
+  pipe.machine = tracker.SignalStateMachine()
+  pipe._classify_tracks = lambda *a, **k: False
+  tracks, starts = {}, []
+  for i in range(1, round(until * 10) + 1):
+    now = i * 0.1
+    for n, (x, ahead, colour, upright) in enumerate(lights):
+      vote = colour(now)
+      if vote is None:
+        continue
+      if n not in tracks:
+        high = 2648.0 * tracker.HOUSING_HEIGHT_M / ahead
+        cx, wide = W / 2 + x / ahead * 2648.0, high * (0.5 if upright else 2.8)
+        tracks[n] = _light(n + 1, (cx - wide / 2, 200.0, cx + wide / 2, 200.0 + high), ())
+      if looks is not None:
+        vote = looks(vote)
+      if vote is not None:
+        tracks[n].votes.append((now, int(vote), 0.95))
+    pipe.tracker.tracks = list(tracks.values())
+    out = pipe.infer("far", _far_geom(), image_width=W, now=now, detect=False, v_ego_kph=v_ego_kph(now), left_intent=left_intent)
+    light = pipe.tracker.track_by_id(pipe.last_track_id)
+    if light is not None and pipe.tracker.go_after_red(light.track_id, now) and (
+        (out.released and pipe.release_track_id == light.track_id and pipe.release_left_intent == left_intent)
+        or (pipe.confirmed_go_track_id == light.track_id and pipe.current_go_evidence(light, now, left_intent))):
+      starts.append((round(now, 1), light.track_id - 1))
+  return starts
+
+
+def _turns(go, at, since=0.0, red=RED):
+  return lambda now: None if now < since else red if now < at else go
+
+
+ARROW = int(tracker.LampClass.GREEN_LEFT)
+OWN_X, NEXT_X, NEXT_AHEAD = (-3.5, -1.0, 1.0, 3.5, 5.5), (-3.0, 0.0, 3.0), (42.0, 62.0, 150.0)
+
+
+@pytest.mark.parametrize("left_intent", (False, True))
+@pytest.mark.parametrize("own_x", OWN_X)
+@pytest.mark.parametrize("late", (0, 1, 2))      # both from the start; the own light appears later; the next crossing's one does
+def test_no_start_at_the_next_crossing_while_the_own_light_is_red(own_x, late, left_intent):
+  go = ARROW if left_intent else GREEN
+  for x in NEXT_X:
+    for ahead in NEXT_AHEAD:
+      lights = [(own_x, 28.0, _turns(go, 99.0, since=1.0 if late == 1 else 0.0), False),
+                (x, ahead, _turns(go, 3.0, since=1.0 if late == 2 else 0.0), False)]
+      assert _starts(lights, left_intent) == [], (x, ahead)
+      assert _starts(lights, left_intent, v_ego_kph=lambda now: 6.0 if 2.5 <= now < 3.5 else 0.0) == [], (x, ahead, "the car creeps")
+
+
+@pytest.mark.parametrize(("own_x", "left_intent"), [(x, left) for x in OWN_X for left in (False, True) if x < 4.0 or not left])
+def test_the_own_green_starts_the_car_beside_the_light_of_the_next_crossing(own_x, left_intent):
+  go = ARROW if left_intent else GREEN
+  for x in NEXT_X:
+    for ahead in NEXT_AHEAD:
+      for at in (2.0, 3.0):      # the next crossing turns green before or together with the own light
+        found = _starts([(own_x, 28.0, _turns(go, 3.0), False), (x, ahead, _turns(go, at), False)], left_intent)
+        assert found and found[0] == (3.3, 0), (x, ahead, at, found[:1])
+    # A red that stays counts: nearer than 120 m it can hold the car. A farther one does not.
+    found = _starts([(own_x, 28.0, _turns(go, 3.0), False), (x, 150.0, _turns(go, 99.0), False)], left_intent)
+    assert found and found[0][0] <= 4.6 and found[0][1] == 0, (x, found[:1])
+
+
+def test_a_misread_look_does_not_open_the_way_for_the_next_crossing():
+  # One green look and a red is not confirmed for 1.2 s. Once a second: never again.
+  own = (1.0, 28.0, lambda now: GREEN if round(now * 10) % 10 == 5 else RED, False)
+  assert _starts([own, (0.0, 62.0, _turns(GREEN, 3.0), False)], until=12.0) == []
+  # The own light was never confirmed when the next crossing turns green.
+  own = (1.9, 16.0, lambda now: GREEN if now < 0.55 and round(now * 10) in (2, 5) else RED, False)
+  assert _starts([own, (-0.8, 41.0, _turns(GREEN, 1.05), False)]) == []
+
+
+def test_a_farther_red_counts_when_the_followed_one_is_out_of_reach():
+  pipe = _pipe_with_confirmed_red(10.0)
+  near, far = _light(1, NEAR, [(10.0, RED, 0.9)]), _light(2, FAR, [(10.0, RED, 0.9)])
+  near.red_confirmed_s, pipe.last_track_id, pipe._standstill_since, pipe._slow = 10.0, 1, 5.0, True
+  pipe.tracker.tracks = [near, far]
+  view, lights = {"image_width": W, "path_x": None, "path_y": None, "left_intent": False}, [(near, RED, 0.9), (far, RED, 0.9)]
+  for left, followed in ((948.0, 1), (1418.0, 1), (1800.0, 2)):     # straight ahead, 5 m and 9 m to the right
+    near.box, pipe._own_reds = (left, 300.0, left + 34.0, 333.0), {1}
+    confirmed, kept, _ = pipe._without_next_crossing(lights, lights, [], 10.1, view, 0.0)
+    assert pipe._select_relevant(confirmed, kept, view)[0].track_id == followed, left
+
+
+def test_two_heads_of_one_crossing_start_the_car_at_once():
+  # 12-14 07:54: the near head 24 m ahead on the left, the followed one 36 m ahead. 12-14 14:10: one on the right, cut off by the edge.
+  for near_x in (-3.9, 5.5):
+    for lag in (0.0, 0.2, 0.4):
+      found = _starts([(near_x, 24.0, _turns(GREEN, 3.0 + lag), False), (0.0, 36.0, _turns(GREEN, 3.0), False)])
+      assert found and found[0][0] <= 3.5 + lag, (near_x, lag, found[:1])
+
+
+def test_a_light_for_people_on_foot_gives_no_start_at_the_own_red():
+  for x in (-2.0, 0.5, 3.0):
+    for ahead in (15.0, 22.0, 40.0, 60.0):
+      assert _starts([(1.0, 28.0, _turns(GREEN, 99.0), False), (x, ahead, _turns(GREEN, 3.0), True)]) == [], (x, ahead)
+
+
+def test_made_up_stops():
+  """Two to four lights at random places, misread and missed looks, an arrival: never a start at another light while the own one is red."""
+  for seed in range(120):
+    r = np.random.default_rng(seed)
+    left_intent = bool(r.random() < 0.3)
+    go = ARROW if left_intent else GREEN
+    ahead, at = r.uniform(12.0, 40.0), r.choice((99.0, r.uniform(3.0, 6.0)))
+    lights = [(r.uniform(-3.5, 5.5), ahead, _turns(go, at), False)]
+    for _ in range(r.integers(1, 4)):
+      since = r.choice((0.0, r.uniform(0.0, 3.0)))
+      lights.append((r.uniform(-3.9, 3.9), ahead * r.uniform(1.5, 4.0), _turns(r.choice((GREEN, ARROW)), since + r.uniform(1.0, 6.0), since), False))
+    missed, misread, arrival = r.choice((0.0, 0.1, 0.3)), r.choice((0.0, 0.03)), r.choice((0.0, r.uniform(0.3, 2.0)))
+
+    def looks(vote, r=r, missed=missed, misread=misread):
+      u = r.random()
+      return None if u < missed else r.choice((RED, GREEN, ARROW)) if u > 1.0 - misread else vote
+    found = _starts(lights, left_intent, v_ego_kph=lambda now, arrival=arrival: 12.0 if now < arrival else 0.0, until=9.0, looks=looks)
+    assert [f for f in found if f[0] < at and f[1] != 0] == [], seed
 
 
 def test_a_light_5_m_to_the_right_is_followed_only_when_slow():

@@ -43,8 +43,7 @@ STANDSTILL_BOX_VOTE_PROB = 0.80
 STOPPED_MATCH_MAX_KPH = 0.3
 STOPPED_MATCH_MAX_AGE_S = 0.3
 STOPPED_MATCH_MIN_PROB = 0.95
-# A light at most this high beside the followed one stands at the next crossing (before_turn.BEYOND_HEIGHT).
-NEXT_CROSSING_HEIGHT = 0.65
+OWN_RED_MAX_KPH = 15.0
 CHANGING_MAX_S = 3.0          # after the last confirmed red
 # W134 Addendum C: the real-frame device CPU estimate for 4 refines (~12.9 ms)
 # exceeds the 12 ms budget, so refine only the 2 relevance-first tracks.
@@ -292,6 +291,7 @@ class FramePipeline:
     # when moving or when the speed is unknown), the resulting duration, and
     # the tracks voting on a stale box this frame (non-green votes discarded).
     self._standstill_since: float | None = None
+    self._own_reds: set[int] = set()
     self._standstill_s = 0.0
     self._stopped_since: float | None = None
     self._left_light_id = -1
@@ -893,7 +893,7 @@ class FramePipeline:
     near = [c for c in live if not (c[0].twin(now, 2) or c[0].held)]
     self._update_left_light(confirmed, near, now, v_ego_kph, view_args)
     self._slow = v_ego_kph is not None and v_ego_kph < tracker.RIGHT_MAX_KPH
-    confirmed, near = self._without_next_crossing(confirmed, near, now, left_intent)
+    confirmed, near, live = self._without_next_crossing(confirmed, near, live, now, view_args, v_ego_kph)
     confirmed_relevant = self._select_relevant(confirmed, near, view_args)
     relevant = confirmed_relevant
     lamp_state = tracker.lamp_state_for(confirmed_relevant[1]) if confirmed_relevant is not None else None
@@ -993,23 +993,49 @@ class FramePipeline:
       gated=self.last_gated,
     )
 
-  def _without_next_crossing(self, confirmed: list, near: list, now: float, left_intent: bool) -> tuple[list, list]:
-    """The red the car stands at takes 1.4 s to be confirmed as green, and the start needs the green of that same light.
-    A light at the next crossing must not take its place, unless it is red (12-30 10:43: 62 m instead of 28 m ahead, and
-    the car did not start). While the followed light is red itself, a farther red does not either: the car would start at the
-    green of that one. An upright light is one for people on foot, near and tall (12-14 15:10): it holds no place."""
+  def _without_next_crossing(self, confirmed: list, near: list, live: list, now: float, view_args: dict,
+                             v_ego_kph: float | None) -> tuple[list, list, list]:
+    """A car at its own red must not start at the green of the next crossing, whichever of the lights is followed. Every red of
+    its own road holds its place, also while it changes (it takes 1.4 s to be confirmed as green; 12-30 10:43 the light 62 m
+    ahead took over from the one at 28 m): a light more than PAIR_MAX_SIZE times smaller counts only while it is red itself.
+    An upright light is one for people on foot, near and tall (12-14 15:10): it neither holds a place nor gives a start."""
     followed = self.tracker.track_by_id(self.last_track_id)
-    if (left_intent or self._standstill_since is None or followed is None or followed.red_confirmed_s is None
-        or now - followed.red_confirmed_s > CHANGING_MAX_S or not any(c[0] is followed for c in near)
-        or followed.height > followed.box[2] - followed.box[0]):
-      return confirmed, near
-    reds = [c[0] for c in confirmed if int(c[1]) in tracker.RED_FAMILY]
-    if any(red is followed for red in reds):
-      reds = []
+    gate = {**view_args, "max_distance_m": tracker.RIGHT_MAX_DISTANCE_M}
+    standing = self._standstill_since is not None
+    if standing:   # in a turn the lights of the other road pass by there (12-24 17:54)
+      gate["max_right_m"] = tracker.RIGHT_LATERAL_M
+
+    def level(track) -> bool:
+      return track.height <= track.box[2] - track.box[0]
+
+    def holds(track) -> bool:
+      red_s = track.red_confirmed_s
+      # One look misread as green, and a red is not confirmed for 1.2 s.
+      if track.track_id in self._own_reds or track.classifier_red_likely(now):
+        red_s = max((t for t, cls, _ in track.votes if cls in tracker.RED_FAMILY), default=red_s)
+      # Two heads of this crossing can differ as much in size (12-14 07:54): one that is surely green holds nothing back.
+      return (level(track) and red_s is not None and now - red_s <= CHANGING_MAX_S
+              and (track is followed or not track.released()))
+
+    own = []
+    if v_ego_kph is not None and v_ego_kph < OWN_RED_MAX_KPH:
+      own = [c[0] for c in near if holds(c[0]) and (c[0] is followed or c[0].track_id in self._own_reds or
+                                                    tracker.select_relevant([c], self.frame_idx, **gate) is not None)]
+    # The lights of this stop stay known when the car creeps forward.
+    ids = {track.track_id for track in own}
+    self._own_reds = ids if standing else ids & self._own_reds
+    if not own:
+      return confirmed, near, live
+    height = max(track.height for track in own) / PAIR_MAX_SIZE
+    reds = [c for c in confirmed if int(c[1]) in tracker.RED_FAMILY and c[0].votes and int(c[0].votes[-1][1]) in tracker.RED_FAMILY]
+    # While the followed light is red itself, no farther red takes its place: the car would start at the green of that one.
+    same = [c for c in reds if c[0] is followed and level(followed)]
+    if self._select_relevant(same, same, view_args) is not None:
+      reds = same
 
     def stays(light) -> bool:
-      return light[0].height > NEXT_CROSSING_HEIGHT * followed.height or any(light[0] is red for red in reds)
-    return list(filter(stays, confirmed)), list(filter(stays, near))
+      return (light[0].height > height and level(light[0])) or any(light[0] is red[0] for red in reds)
+    return list(filter(stays, confirmed)), list(filter(stays, near)), list(filter(stays, live))
 
   def interrupt_release(self, now: float) -> None:
     """Keep the red history, but require a new run before either start path."""
