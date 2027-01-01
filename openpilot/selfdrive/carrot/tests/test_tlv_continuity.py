@@ -324,6 +324,8 @@ def test_what_is_kept_out_during_the_change():
   near.votes.append((11.0, GREEN, 0.6))
   assert kept([go], live) == ([], live, live)
   near.box = (948.0, 300.0, 965.0, 333.0)
+  assert kept([go], live) == ([], live, live)                        # one look
+  near.sizes.clear()
   assert kept([go], live) == ([go], live, live)                      # a light for people on foot
 
 
@@ -345,7 +347,7 @@ def test_what_holds_its_place_while_the_car_rolls():
 
 
 # Lights in metres, as the camera sees them: (to the right, ahead, colour over time, upright). The first one is the own light.
-def _starts(lights, left_intent=False, v_ego_kph=lambda now: 0.0, until=6.0, looks=None):
+def _starts(lights, left_intent=False, v_ego_kph=lambda now: 0.0, until=6.0, looks=None, box=None):
   """[(time, index of the light)] of every start signal, as tlvd publishes it (released or goAfterRed)."""
   pipe = _pipe_with_confirmed_red(-9.0)
   pipe.machine = tracker.SignalStateMachine()
@@ -361,6 +363,11 @@ def _starts(lights, left_intent=False, v_ego_kph=lambda now: 0.0, until=6.0, loo
         high = 2648.0 * tracker.HOUSING_HEIGHT_M / ahead
         cx, wide = W / 2 + x / ahead * 2648.0, high * (0.5 if upright else 2.8)
         tracks[n] = _light(n + 1, (cx - wide / 2, 200.0, cx + wide / 2, 200.0 + high), ())
+      if box is not None:       # (metres to the right, height, width) against the first look
+        right, high, wide = box(n, now)
+        high, wide = high * 2648.0 * tracker.HOUSING_HEIGHT_M / ahead, wide * 2.8 * 2648.0 * tracker.HOUSING_HEIGHT_M / ahead
+        cx = W / 2 + (x + right) * 2648.0 / ahead
+        tracks[n].box = (cx - wide / 2, 200.0, cx + wide / 2, 200.0 + high)
       if looks is not None:
         vote = looks(vote)
       if vote is not None:
@@ -428,6 +435,30 @@ def test_a_farther_red_counts_when_the_followed_one_is_out_of_reach():
     near.box, pipe._own_reds = (left, 300.0, left + 34.0, 333.0), {1}
     confirmed, kept, _ = pipe._without_next_crossing(lights, lights, [], 10.1, view, 0.0)
     assert pipe._select_relevant(confirmed, kept, view)[0].track_id == followed, left
+
+
+def test_one_odd_box_does_not_open_the_way_for_the_next_crossing():
+  for i in range(33, 50):     # from the fourth green look on
+    def narrow(n, now, i=i):  # the own light cut off at the side, once higher than wide
+      return 0.0, 1.0, 1.0 if n else 0.38 if round(now * 10) == i else 0.4
+    def size(n, now, i=i):    # 25 and 42 m ahead, the boxes 12 % off at the same look
+      return 0.0, 1.0 if round(now * 10) != i else 1.12 if n else 0.88, 1.0
+    def low(n, now, i=i):
+      return 0.0, 1.0 if n or round(now * 10) != i else 0.78, 1.0
+    for ahead, box in ((55.0, narrow), (42.0, size), (42.0, low)):
+      assert _starts([(3.0, 25.0, _turns(GREEN, 99.0), False), (0.0, ahead, _turns(GREEN, 3.0), False)], box=box) == [], (i, ahead)
+
+
+def test_the_own_light_is_known_at_its_second_red():
+  # Measured at a standstill: one light in ten moves by 1 m or more to the side.
+  def own(now):
+    return GREEN if 3.0 <= now < 6.0 else RED
+  def ahead(now):
+    return GREEN if 3.0 <= now < 6.0 or now >= 9.0 else RED
+  def drift(n, now):
+    return 0.0 if n else min(1.0, max(0.0, now - 4.5)), 1.0, 1.0
+  found = _starts([(5.5, 25.0, own, False), (0.0, 55.0, ahead, False)], until=12.0, box=drift)
+  assert found and found[0] == (3.3, 0) and found[-1][0] < 6.5, found[-3:]
 
 
 def test_two_heads_of_one_crossing_start_the_car_at_once():

@@ -385,6 +385,8 @@ class Track:
   anchor_s: float = 0.0
   anchor_psi: float = 0.0
   anchor_t: float = 0.0
+  # (height, width) of the box at the last looks, see FramePipeline._without_next_crossing.
+  sizes: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=5))
   # Detect frames where the predicted box centre was inside the crop but the
   # detector did not match; VIEW_MISS_LIMIT consecutive drops the track.
   view_misses: int = 0

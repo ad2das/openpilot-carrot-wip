@@ -1005,8 +1005,15 @@ class FramePipeline:
     if standing:   # in a turn the lights of the other road pass by there (12-24 17:54)
       gate["max_right_m"] = tracker.RIGHT_LATERAL_M
 
+    for track in self.tracker.tracks:
+      track.sizes.append((track.height, track.box[2] - track.box[0]))
+
+    def size(track) -> tuple[float, float]:     # one look can be 8 % off, and two lights are compared
+      return tuple(sorted(side)[len(track.sizes) // 2] for side in zip(*track.sizes, strict=True))
+
     def level(track) -> bool:
-      return track.height <= track.box[2] - track.box[0]
+      high, wide = size(track)
+      return high <= wide
 
     def holds(track) -> bool:
       red_s = track.red_confirmed_s
@@ -1021,12 +1028,12 @@ class FramePipeline:
     if v_ego_kph is not None and v_ego_kph < OWN_RED_MAX_KPH:
       own = [c[0] for c in near if holds(c[0]) and (c[0] is followed or c[0].track_id in self._own_reds or
                                                     tracker.select_relevant([c], self.frame_idx, **gate) is not None)]
-    # The lights of this stop stay known when the car creeps forward.
+    # The lights of this stop stay known at its next red too, and when the car creeps forward.
     ids = {track.track_id for track in own}
-    self._own_reds = ids if standing else ids & self._own_reds
+    self._own_reds = ids | self._own_reds if standing else ids & self._own_reds
     if not own:
       return confirmed, near, live
-    height = max(track.height for track in own) / PAIR_MAX_SIZE
+    height = max(size(track)[0] for track in own) / PAIR_MAX_SIZE
     reds = [c for c in confirmed if int(c[1]) in tracker.RED_FAMILY and c[0].votes and int(c[0].votes[-1][1]) in tracker.RED_FAMILY]
     # While the followed light is red itself, no farther red takes its place: the car would start at the green of that one.
     same = [c for c in reds if c[0] is followed and level(followed)]
@@ -1034,7 +1041,7 @@ class FramePipeline:
       reds = same
 
     def stays(light) -> bool:
-      return (light[0].height > height and level(light[0])) or any(light[0] is red[0] for red in reds)
+      return (size(light[0])[0] > height and level(light[0])) or any(light[0] is red[0] for red in reds)
     return list(filter(stays, confirmed)), list(filter(stays, near)), list(filter(stays, live))
 
   def interrupt_release(self, now: float) -> None:
