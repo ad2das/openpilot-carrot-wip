@@ -484,6 +484,28 @@ def test_a_red_of_the_other_road_beside_the_swung_path_is_not_remembered():
       assert found and found[0] == (3.3, 0), (own_x, x, found[:1])
 
 
+def test_the_own_red_in_the_left_turn_lane_drifts_over_the_limit():
+  for own_x, drift in ((-3.5, -0.9), (-3.9, -0.3), (7.5, 1.0)):
+    lights = [(own_x, 36.0, _turns(ARROW, 99.0), False), (-1.0, 65.0, _turns(ARROW, 4.0), False)]
+
+    def moved(n, now, drift=drift):
+      return drift * min(max(now - 2.0, 0.0) / 2.0, 1.0) if n == 0 else 0.0, 1.0, 1.0
+    assert _starts(lights, left_intent=True, until=8.0, box=moved, path=_swung(0.0)) == [], (own_x, drift)
+
+
+@pytest.mark.parametrize("left_intent", (False, True))
+def test_how_far_a_known_red_may_be_to_the_side(left_intent):
+  # Waiting to turn left: a red of the other road that was followed before the blinker came on. Going straight on the path can bend away from the own light.
+  for right, near in ((-7.0, False), (-5.5, True), (8.5, True), (10.0, False)):
+    pipe, ahead = _pipe_with_confirmed_red(10.0), 36.0
+    high, cx = 2648.0 * tracker.HOUSING_HEIGHT_M / ahead, W / 2 + right * 2648.0 / ahead
+    own, go = _light(4, (cx - 1.4 * high, 300.0, cx + 1.4 * high, 300.0 + high), ()), (_light(2, FAR, ()), ARROW, 1.0)
+    own.red_confirmed_s, pipe._own_reds, pipe._standstill_since = 10.0, {4}, 5.0
+    pipe.tracker.tracks = [own, go[0]]
+    view = {"image_width": W, "path_x": None, "path_y": None, "left_intent": left_intent}
+    assert (pipe._without_next_crossing([go], [(own, RED, 0.9)], [], 10.1, view, 0.0)[0] == []) == (near or not left_intent), right
+
+
 def test_the_own_light_in_a_bend():
   # Going straight on the path counts: 12-26 10:17 the own light 10 m to the right at 45 m, and on the path.
   path = (0.0, 45.0, 90.0), (0.0, 10.0, 30.0)

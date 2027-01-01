@@ -44,6 +44,8 @@ STOPPED_MATCH_MAX_KPH = 0.3
 STOPPED_MATCH_MAX_AGE_S = 0.3
 STOPPED_MATCH_MIN_PROB = 0.95
 OWN_RED_MAX_KPH = 15.0
+# In a left-turn lane a light that is known keeps its place this far to the sides: its box moves by some decimetres.
+OWN_RED_DRIFT_M = {"max_lateral_m": 6.0, "max_right_m": 9.0}
 CHANGING_MAX_S = 3.0          # after the last confirmed red
 # W134 Addendum C: the real-frame device CPU estimate for 4 refines (~12.9 ms)
 # exceeds the 12 ms budget, so refine only the 2 relevance-first tracks.
@@ -1003,7 +1005,7 @@ class FramePipeline:
     followed = self.tracker.track_by_id(self.last_track_id)
     gate = dict(view_args)
     standing = self._standstill_since is not None
-    if standing:   # in a turn the lights of the other road pass by there (12-24 17:54)
+    if standing:   # while the car rolls, a red that is not its own passes by there (12-24 17:54)
       gate["max_right_m"] = tracker.RIGHT_LATERAL_M
     left_lane = standing and view_args["left_intent"]
     if left_lane:  # the path swings to the left when the model wants to go, 18 m at 32 m on 12-29 20:10
@@ -1033,8 +1035,8 @@ class FramePipeline:
     own = []
     if v_ego_kph is not None and v_ego_kph < OWN_RED_MAX_KPH:
       # Along the swung path a light of the other road can be the followed one for a moment.
-      own = [c[0] for c in near if holds(c[0]) and (not left_lane and (c[0] is followed or c[0].track_id in self._own_reds) or
-                                                    tracker.select_relevant([c], self.frame_idx, **gate) is not None)]
+      own = [c[0] for c in near if holds(c[0]) and (not left_lane and (c[0] is followed or c[0].track_id in self._own_reds) or tracker.select_relevant(
+        [c], self.frame_idx, **(gate | OWN_RED_DRIFT_M if c[0].track_id in self._own_reds else gate)) is not None)]
     # The lights of this stop stay known at its next red too, and when the car creeps forward.
     ids = {track.track_id for track in own}
     self._own_reds = ids | self._own_reds if standing else ids & self._own_reds
