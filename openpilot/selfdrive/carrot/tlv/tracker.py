@@ -1042,6 +1042,7 @@ def select_relevant_tiered(confirmed: list[tuple[Track, int, float]], frame_idx:
     return best
   if near_candidates and select_relevant(near_candidates, frame_idx, **kwargs) is not None:
     return None
+  only_red = False
   if right_side and not kwargs["left_intent"]:
     reds = [c for c in confirmed
             if int(c[1]) in RED_FAMILY or (c[0].red_confirmed_s is not None and c[0].inherit_pending_since is None)]
@@ -1050,11 +1051,11 @@ def select_relevant_tiered(confirmed: list[tuple[Track, int, float]], frame_idx:
     if best is not None:
       return best
     unknown = [c for c in near_candidates or () if all(c[0] is not k[0] for k in confirmed)]
-    if select_relevant(unknown, frame_idx, **right) is not None:
-      # 12-24 16:12: the green 139 m ahead, and the own red at 40 m was not confirmed yet. A far red still counts.
-      confirmed = [c for c in confirmed if int(c[1]) in RED_FAMILY]
-  return select_relevant(confirmed, frame_idx, min_distance_m=RELEVANT_MAX_DISTANCE_M,
+    only_red = select_relevant(unknown, frame_idx, **right) is not None
+  best = select_relevant(confirmed, frame_idx, min_distance_m=RELEVANT_MAX_DISTANCE_M,
                          max_distance_m=RELEVANT_FAR_MAX_DISTANCE_M, **kwargs)
+  # 12-24 16:12: the green 139 m ahead, and the own red at 40 m was not confirmed yet. A far red counts.
+  return best if best is None or not only_red or int(best[1]) in RED_FAMILY else None
 
 
 # No light goes from yellow to green, so a go that lasts this long after a yellow comes from

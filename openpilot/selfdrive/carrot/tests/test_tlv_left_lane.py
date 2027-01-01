@@ -88,6 +88,12 @@ def test_only_a_red_that_stopped_the_car_goes_on():
     assert (stop.look(RED, n=12).track_id == 1) == followed
 
 
+@pytest.mark.parametrize(("lateral", "followed"), ((-0.3, True), (-1.5, False)))
+def test_the_head_straight_ahead_stays_when_the_path_swings_to_the_left(lateral, followed):
+  # 12-30 10:10: 0.2 m left of the heading
+  assert (stopped(lateral, 30.0).look(RED, n=30, path=TURNING).track_id == 1) == followed
+
+
 @pytest.mark.parametrize("shown", (GREEN, GREEN_LEFT, LEFT, RED_LEFT))
 def test_a_head_that_is_not_red_is_never_taken_up(shown):
   stop = Stop((3.0, 45.0), (6.5, 40.0))

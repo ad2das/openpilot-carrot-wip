@@ -71,6 +71,7 @@ PAIR_MAX_SIZE = 1.4
 # was lost there, and the arrow that ends it was never seen. Stopped by a red, such a car goes on with a red head on the
 # right. It never takes up a head that already shows something else: that can be the next crossing.
 LEFT_TURN_LATERAL_M = 8.0
+LEFT_TURN_AHEAD_M = 0.5     # a head straight ahead counts, too (12-30 10:10: 0.2 m to the left)
 LEFT_TURN_MAX_M = 55.0      # 28 to 47 m when first in line
 LEFT_TURN_RED_S = 10.0      # since a red was last followed (12-21 12:24: 5.0 s)
 LEFT_TURN_FARTHER_M = 15.0  # than that red: the far heads of the same crossing (12-21 12:24: 32, then 42 m)
@@ -711,7 +712,7 @@ class FramePipeline:
     return None
 
   def _left_lane_heads(self, lights, view_args: dict) -> list:
-    """(distance, metres to the right, track) of the heads over the lanes to the right.
+    """(distance, metres to the right, track) of the heads over the own lane and those to the right.
 
     Not measured from the path: it swings to the left when the model wants to go.
     """
@@ -719,7 +720,7 @@ class FramePipeline:
     for track, _, _ in lights:
       distance = tracker.track_distance_m(track, view_args["odo"])
       right = tracker.lateral_offset_m(track.cx, view_args["image_width"], track.focal_px, distance, view_args["ahead_x"])
-      if 2.0 <= distance <= LEFT_TURN_MAX_M and 0.0 < right <= LEFT_TURN_LATERAL_M:
+      if 2.0 <= distance <= LEFT_TURN_MAX_M and -LEFT_TURN_AHEAD_M < right <= LEFT_TURN_LATERAL_M:
         heads.append((distance, right, track))
     return heads
 
@@ -995,13 +996,16 @@ class FramePipeline:
   def _without_next_crossing(self, confirmed: list, near: list, now: float, left_intent: bool) -> tuple[list, list]:
     """The red the car stands at takes 1.4 s to be confirmed as green, and the start needs the green of that same light.
     A light at the next crossing must not take its place, unless it is red (12-30 10:43: 62 m instead of 28 m ahead, and
-    the car did not start). An upright light is one for people on foot, near and tall (12-14 15:10): it holds no place."""
+    the car did not start). While the followed light is red itself, a farther red does not either: the car would start at the
+    green of that one. An upright light is one for people on foot, near and tall (12-14 15:10): it holds no place."""
     followed = self.tracker.track_by_id(self.last_track_id)
     if (left_intent or self._standstill_since is None or followed is None or followed.red_confirmed_s is None
         or now - followed.red_confirmed_s > CHANGING_MAX_S or not any(c[0] is followed for c in near)
         or followed.height > followed.box[2] - followed.box[0]):
       return confirmed, near
     reds = [c[0] for c in confirmed if int(c[1]) in tracker.RED_FAMILY]
+    if any(red is followed for red in reds):
+      reds = []
 
     def stays(light) -> bool:
       return light[0].height > NEXT_CROSSING_HEIGHT * followed.height or any(light[0] is red for red in reds)
