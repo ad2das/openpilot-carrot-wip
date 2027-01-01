@@ -458,9 +458,8 @@ TILE_RED = (rgba(255, 107, 97), rgba(200, 30, 30))
 TILE_AMBER = (rgba(255, 179, 42), rgba(240, 138, 0))
 CHIP_FILL = rgba(22, 24, 29, 246)
 WHITE = rgba(255, 255, 255)
-NAV = rgba(43, 155, 255)
-DRIVE_BLUE = rgba(38, 104, 246)
 LIVE_GREEN = rgba(52, 199, 89)
+LINK_OFF = rgba(255, 255, 255, 92)
 SET_GREEN = rgba(64, 214, 112)  # set speed: the green of the driving path, a step brighter to read on it
 SET_OFF = rgba(150, 153, 158)
 GAP_OFF = rgba(104, 107, 112)
@@ -854,12 +853,12 @@ def speed_sign(cx: float, cy: float, diameter: float, value: str, type_: Type, a
 
 MANEUVER_ICONS = {1: "turn_left", 2: "turn_right", 3: "keep_left", 4: "keep_right", 5: "rotary",
                   6: "toll", 7: "uturn", 8: "destination"}
-# AR signs: (base = white rim + drop shadow, fill = route ramp) layers; foot = shaft end in texture fractions.
-AR_FEET = {"turn_right": (0.1985, 0.9229), "turn_left": (0.7985, 0.9229), "keep_right": (0.1982, 0.9339),
-           "keep_left": (0.7982, 0.9339), "uturn": (0.8127, 0.9254), "destination": (0.4969, 0.9031)}
+# AR signs: the same icons, a face over a soft dark rim; foot = shaft end in texture fractions.
+AR_FEET = {"turn_left": (0.8605, 0.9270), "turn_right": (0.1395, 0.9270), "keep_left": (0.8155, 0.9268),
+           "keep_right": (0.1845, 0.9268), "uturn": (0.8471, 0.9274), "destination": (0.4986, 0.9398)}
 AR_ICONS = {1: "turn_left", 2: "turn_right", 3: "keep_left", 4: "keep_right", 7: "uturn", 8: "destination"}
 TURN_TOLL = 6
-COLOUR_ICONS = frozenset(("toll",))  # baked in colour (red-white boom, gold coin): drawn untinted, alpha only
+COLOUR_ICONS = frozenset(("toll", "destination"))  # baked in colour: drawn untinted, alpha only
 # carrotMan.atcType is never empty ("none", "... prepare", "... canceled", "straight" for tolls and rotaries), so
 # green means auto turn control is actually steering this manoeuvre, not merely that the field is set.
 ATC_ENGAGED_TYPES = frozenset(("turn left", "turn right", "atc left", "atc right", "fork left", "fork right"))
@@ -917,7 +916,7 @@ def ar_sign(turn_info: int, foot_x: float, foot_y: float, height: float, tint: r
   x, y, w, height = box
   a = max(0, min(255, int(255 * alpha)))
   _blit(base, x, y, w, height, rgba(255, 255, 255, a))
-  _blit(fill, x, y, w, height, rgba(tint.r, tint.g, tint.b, a))
+  _blit(fill, x, y, w, height, rgba(255, 255, 255, a) if name in COLOUR_ICONS else rgba(tint.r, tint.g, tint.b, a))
   return x, y, w, height
 
 

@@ -386,7 +386,7 @@ def test_sign_shows_the_cars_own_road_limit_without_a_phone(hud_module, vehicle,
   assert object.__new__(module.HudRenderer)._get_speed_limit_info() == (0, -1, sign)
 
 
-def _drive_row(module, monkeypatch, *, speed=40.0, cruise="100", limit=80, camera=False, chip=None, gear="D", mode="일반",
+def _drive_row(module, monkeypatch, *, speed=40.0, cruise="100", limit=80, chip=None, gear="D", mode="일반",
                gap=3, renderer=None):
   """Draw the drive block once with figures about as wide as the real ones and return where everything landed."""
   hs, calls = module.hs, []
@@ -407,11 +407,11 @@ def _drive_row(module, monkeypatch, *, speed=40.0, cruise="100", limit=80, camer
   if renderer is None:
     renderer = object.__new__(module.HudRenderer)
     renderer._debug_speed_panel = False
-    renderer._over_limit = renderer._wide_speed = False
+    renderer._wide_speed = False
     renderer._cruise_gap_levels = module.GAP_LEVELS_MAX
   renderer.speed = speed
   renderer._type = SimpleNamespace(width=width, draw=draw, draw_mid=draw)
-  for name, value in (("_cruise_text", cruise), ("_update_cruise_speed_animation", None), ("_limit_state", (limit, camera)),
+  for name, value in (("_cruise_text", cruise), ("_update_cruise_speed_animation", None), ("_limit_shown", limit),
                       ("_override_chip", chip), ("_get_gear_text", gear), ("_get_cruise_gap", gap),
                       ("_get_driving_mode_text_and_color", (mode, hs.TEXT))):
     monkeypatch.setattr(renderer, name, read(name, value), raising=False)
@@ -438,7 +438,7 @@ def test_drive_block_reads_the_limit_once_and_draws_on_its_shade(hud_module, mon
   module, _ = hud_module
   row = _drive_row(module, monkeypatch, limit=0, chip=("커브", "64", module.hs.PROMPT_AMBER))
 
-  assert row.calls.count("_limit_state") == 1
+  assert row.calls.count("_limit_shown") == 1
   assert row.calls[0] == "shade" and row.shades == [(30, 1050, module.CORNER_W, module.CORNER_H, module.CORNER_ALPHA)]
   assert list(row.texts) == ["40", "100", "D", "일반", "커브", "64"]  # no captions, no units
   assert row.signs == []  # no limit known
@@ -525,39 +525,11 @@ def test_only_the_engaged_gear_is_shown(hud_module, monkeypatch, gear):
   assert [text for text in row.texts if text in "PRND"] == [gear] and row.texts[gear].color is module.hs.TEXT
 
 
-@pytest.mark.parametrize("speed, limit, camera, metric, red", [
-  (87.0, 0, False, True, False),  # no limit known
-  (82.6, 80, False, True, False),
-  (89.4, 80, False, True, False),
-  (89.6, 80, False, True, True),  # reads 90
-  (82.4, 80, True, True, False),
-  (82.6, 80, True, True, True),  # over a camera's limit: red at once
-  (56.0, 50, False, False, False),  # mph: red from 10 km/h over, 6.2 mph
-  (57.0, 50, False, False, True),
-])
-def test_speed_turns_red_well_over_the_limit_or_over_a_camera_limit(hud_module, monkeypatch, speed, limit, camera, metric, red):
-  module, fake_ui_state = hud_module
-  fake_ui_state.is_metric = metric
-  row = _drive_row(module, monkeypatch, speed=speed, limit=limit, camera=camera)
-  assert row.texts[str(round(speed))].color is (module.hs.WARN_RED if red else module.hs.TEXT)
-
-
-def test_speed_colour_does_not_flicker_while_cruising_on_a_threshold(hud_module):
-  module, fake_ui_state = hud_module
-  fake_ui_state.is_metric = True
-  step = module.HudRenderer._over_limit_next
-
-  def run(red, overs, camera=False):
-    shown = []
-    for over in overs:
-      red = step(red, over, camera)
-      shown.append(red)
-    return shown
-
-  assert run(False, [10, 9, 8, 9, 10, 7, 9]) == [True, True, True, True, True, False, False]  # cruising at limit + 10 stays red
-  assert run(False, [2, 3, 2, 1, 0, 2], camera=True) == [False, True, True, True, False, False]
-  assert run(True, [4]) == [False]  # camera passed: back to the road limit's rule
-  assert run(True, [-20]) == [False]  # a higher limit clears it at once
+@pytest.mark.parametrize("speed, limit", [(47.0, 50), (78.0, 50), (132.0, 100), (60.0, 0)])
+def test_speed_stays_white_whatever_the_limit(hud_module, monkeypatch, speed, limit):
+  module, _ = hud_module
+  row = _drive_row(module, monkeypatch, speed=speed, limit=limit)
+  assert row.texts[str(round(speed))].color is module.hs.TEXT
 
 
 @pytest.mark.parametrize("name", ["corner", "top"])
@@ -1127,7 +1099,8 @@ def test_turn_distance_counts_down_in_calm_steps(hud_module, dist, text):
 
 
 def turn_info(turn=0, dist=0, nxt=0, nxt_dist=0):
-  return {"x_turn_info": turn, "x_dist_to_turn": dist, "x_turn_info_next": nxt, "x_dist_to_turn_next": nxt_dist}
+  return {"x_turn_info": turn, "x_dist_to_turn": dist, "x_turn_info_next": nxt, "x_dist_to_turn_next": nxt_dist,
+          "tbt_main_text": ""}
 
 
 @pytest.mark.parametrize("info, expected", [
@@ -1184,10 +1157,7 @@ def test_camera_distance_is_latched_for_a_second_and_refreshes_at_once_for_a_new
 def held_camera_renderer(module, fake_ui_state, *, spd_type=2):
   renderer = object.__new__(module.HudRenderer)
   renderer._camera_dist_held = None
-  renderer._progress_key = None
-  renderer._progress_start = module.NAV_PROGRESS_SPAN
-  renderer._progress_last = 0
-  renderer._guide_turn = None
+  renderer._guide_turn, renderer._guide_name = None, ""
   fake_ui_state.sm = {"carrotMan": SimpleNamespace(xSpdLimit=80, xSpdType=spd_type, nRoadLimitSpeed=90)}
   return renderer
 
@@ -1200,7 +1170,7 @@ def camera_card_draws(renderer, module, monkeypatch, dist, now):
     draw_mid=lambda *args, **kwargs: None,
     ellipsize=lambda text, *args, **kwargs: text,
   )
-  monkeypatch.setattr(module.hs, "glass_card", lambda *args, **kwargs: None)
+  monkeypatch.setattr(module.hs, "corner_shade", lambda *args, **kwargs: None)
   monkeypatch.setattr(module.hs, "regulatory_sign", lambda *args, **kwargs: None)
   monkeypatch.setattr(module.time, "monotonic", lambda: now)
   module.hs.zones.clear()
@@ -1271,7 +1241,7 @@ def test_limit_sign_is_centred_and_its_figures_stay_inside_the_ring(hud_module, 
 def _system_card_probe(module, fake_ui_state, monkeypatch, *, active_carrot=0, gps_fix=False, vertices=0,
                        device=True, cpu_temp=55.0, memory_usage=48, disk_text="91%", volt_text="12.2V",
                        disp_timer=0, blink_timer=0, zones=None, rect=None):
-  """Draw the right-column system card once and return its box, link dots and text runs.
+  """Draw the right-column system card once and return its box and text runs.
 
   `active_carrot`, `gps_fix` and `vertices` are the real inputs of `_system_links`, so the
   badges under test are the ones the renderer decides on. The text drawer is replaced with
@@ -1309,11 +1279,9 @@ def _system_card_probe(module, fake_ui_state, monkeypatch, *, active_carrot=0, g
   module.hs.zones.clear()
   module.hs.top_boxes.clear()
   module.hs.zones.update(zones or {})
-  dots = []
-  monkeypatch.setattr(module.hs, "dot", lambda x, y, radius, color: dots.append(color))
 
   renderer._draw_system_card(rect if rect is not None else module.rl.Rectangle(10, 50, 1000, 750))
-  return SimpleNamespace(box=module.hs.zones.get("status"), dots=dots, texts=texts, renderer=renderer)
+  return SimpleNamespace(box=module.hs.zones.get("status"), texts=texts, renderer=renderer)
 
 
 def test_system_card_is_exactly_tpms_width_and_right_aligned(hud_module, monkeypatch):
@@ -1332,27 +1300,13 @@ def test_system_card_is_exactly_tpms_width_and_right_aligned(hud_module, monkeyp
   assert module.hs.top_boxes == [(x, top, w, h)]
 
 
-@pytest.mark.parametrize(("links_on", "device", "rows"), (
-  (True, False, "links"),
-  (False, True, "device"),
-  (True, True, "both"),
-  (False, False, None),
-))
-def test_system_card_height_follows_its_rows(hud_module, monkeypatch, links_on, device, rows):
+@pytest.mark.parametrize("device", [False, True])
+def test_system_card_height_follows_its_rows(hud_module, monkeypatch, device):
   module, fake_ui_state = hud_module
 
-  probe = _system_card_probe(module, fake_ui_state, monkeypatch, active_carrot=1 if links_on else 0,
-                             gps_fix=links_on, vertices=2 if links_on else 0, device=device)
-  expected = {
-    "links": module.SYS_LINK_H,
-    "device": module.SYS_DEVICE_H,
-    "both": module.SYS_LINK_H + module.SYS_DEVICE_H,
-  }
+  probe = _system_card_probe(module, fake_ui_state, monkeypatch, device=device)
 
-  if rows is None:
-    assert probe.texts == [] and probe.box is None
-  else:
-    assert probe.box[3] == expected[rows]
+  assert probe.box[3] == module.SYS_LINK_H + (module.SYS_DEVICE_H if device else 0) == probe.renderer._system_height()
 
 
 def test_system_card_text_stays_inside_the_card(hud_module, monkeypatch):
@@ -1363,7 +1317,7 @@ def test_system_card_text_stays_inside_the_card(hud_module, monkeypatch):
                              device=True, cpu_temp=100.0, memory_usage=100, disp_timer=32)
 
   x, _, w, _ = probe.box
-  lo, hi = x + module.SYS_PAD - 1, x + module.SYS_W - module.SYS_PAD + 1
+  lo, hi = x + module.SYS_PAD - 1, x + module.SYS_W - module.TRIP_COL_PAD + 1
   assert probe.texts
   for item in probe.texts:
     assert lo <= item.left and item.right <= hi, (
@@ -1404,7 +1358,20 @@ def test_system_card_shows_only_cpu_and_memory(hud_module, monkeypatch):
     assert tags == ["CPU", "MEM"], f"tags drawn at disp_timer={disp_timer}: {tags}"
 
 
-def test_hot_values_blink_red_and_links_keep_their_colour(hud_module, monkeypatch):
+def test_three_wide_link_words_stay_inside_the_column(hud_module, monkeypatch):
+  """Words too wide for the usual gap move together instead of running out on to the road."""
+  module, fake_ui_state = hud_module
+  monkeypatch.setattr(module, "SYS_LINK_SIZE", 56)
+  probe = _system_card_probe(module, fake_ui_state, monkeypatch, active_carrot=1, gps_fix=True, vertices=2, device=False)
+
+  words = probe.texts
+  assert [text.text for text in words] == ["APM", "GPS", "ROUTE"]
+  assert words[0].left >= probe.box[0]
+  assert words[-1].right == pytest.approx(probe.box[0] + probe.box[2] - module.TRIP_COL_PAD)
+  assert all(left.right < right.left for left, right in zip(words, words[1:], strict=False))
+
+
+def test_hot_values_blink_red_and_links_stay_white(hud_module, monkeypatch):
   module, fake_ui_state = hud_module
 
   probe = _system_card_probe(module, fake_ui_state, monkeypatch, active_carrot=1, gps_fix=True, vertices=2,
@@ -1412,16 +1379,217 @@ def test_hot_values_blink_red_and_links_keep_their_colour(hud_module, monkeypatc
   drawn = {item.text: item for item in probe.texts}
 
   assert drawn["85°"].color == module.hs.WARN_RED, "a hot CPU did not blink red"
-  assert probe.dots == [module.NAV_BLUE, module.hs.LIVE_GREEN, module.hs.LIVE_GREEN]  # APM, GPS, ROUTE
   for label in ("APM", "GPS", "ROUTE", "CPU", "MEM"):
     assert drawn[label].color == module.hs.TEXT, f"{label} is not drawn bright"
 
-  probe = _system_card_probe(module, fake_ui_state, monkeypatch, active_carrot=2, gps_fix=True, vertices=2,
-                             device=True, cpu_temp=85.0, blink_timer=0)
-  drawn = {item.text: item for item in probe.texts}
 
-  assert "APM" not in drawn, "the blue APM badge stayed up once APN took over"
-  assert drawn["APN"].color == module.hs.TEXT and probe.dots[0] == module.hs.LIVE_GREEN
+@pytest.mark.parametrize("active_carrot, gps_fix, vertices, words", [
+  (0, False, 0, {"APN": False, "GPS": False}),
+  (1, True, 0, {"APM": True, "GPS": True}),
+  (2, False, 0, {"APN": True, "GPS": False}),
+  (2, True, 2, {"APN": True, "GPS": True, "ROUTE": True}),
+])
+def test_link_words_are_lit_when_connected_and_faint_when_not(hud_module, monkeypatch, active_carrot, gps_fix, vertices, words):
+  """APN and GPS always stand there, so a lost one is seen; they end on the right edge of the rows below and never touch."""
+  module, fake_ui_state = hud_module
+
+  probe = _system_card_probe(module, fake_ui_state, monkeypatch, active_carrot=active_carrot, gps_fix=gps_fix,
+                             vertices=vertices, device=False)
+
+  assert [item.text for item in probe.texts] == list(words)
+  for item in probe.texts:
+    assert item.color == (module.hs.TEXT if words[item.text] else module.hs.LINK_OFF), item.text
+    assert item.size >= 40
+  x, _, w, _ = probe.box
+  assert probe.texts[-1].right == pytest.approx(x + w - module.TRIP_COL_PAD)
+  for left, right in zip(probe.texts, probe.texts[1:], strict=False):
+    assert 20 <= right.left - left.right <= module.SYS_LINK_GAP
+
+
+# ---- guidance (top left): the next one or two things, nearest first -----------------------------------
+
+
+def _guide(module, fake_ui_state, monkeypatch, *, turn=0, dist=0, after=0, after_dist=0, name="", atc="", cam=0, cam_type=1,
+           cam_dist=0, cam_name="", route=True, renderer=None, now=100.0, metric=True):
+  """Draw the guidance once with figures about as wide as the real ones and return where everything landed."""
+  hs = module.hs
+  fake_ui_state.is_metric = metric
+  fake_ui_state.sm = {"carrotMan": SimpleNamespace(xSpdLimit=cam, xSpdType=cam_type, nRoadLimitSpeed=90)}
+  seen = SimpleNamespace(texts=[], icons=[], signs=[], shades=[])
+
+  def width(text, size, weight=None, spacing=0.0):
+    return sum(size * (0.36 if c == "1" else 0.5 if c.isdigit() else 0.72) + spacing for c in text)
+
+  def draw(text, x, y, size, color, weight=None, align=0.0, shadow=False, spacing=0.0):
+    w = width(text, size, weight, spacing)
+    if text:
+      seen.texts.append(SimpleNamespace(text=text, x=x, right=x + w, y=y, size=size, color=color))
+    return w
+
+  def ellipsize(text, size, max_width, weight=None):
+    while width(text, size) > max_width:
+      text = text[:-2] + "…"
+    return text
+
+  if renderer is None:
+    renderer = object.__new__(module.HudRenderer)
+    renderer._guide_turn = renderer._camera_dist_held = None
+    renderer._guide_name = ""
+  renderer._type = SimpleNamespace(width=width, draw=draw, draw_mid=draw, ellipsize=ellipsize)
+  monkeypatch.setattr(module.time, "monotonic", lambda: now)
+  monkeypatch.setattr(hs, "corner_shade", lambda *args, **kwargs: seen.shades.append((args, kwargs)))
+  monkeypatch.setattr(hs, "regulatory_sign", lambda cx, cy, value, type_, radius: seen.signs.append((value, cx, cy, radius)))
+  monkeypatch.setattr(hs, "maneuver_arrow", lambda icon, cx, cy, k, color: (
+    seen.icons.append((icon, cx, cy, 140 * k, color)), icon in hs.MANEUVER_ICONS)[1])
+  hs.zones.clear()
+  hs.top_boxes.clear()
+  renderer._draw_guidance_card(module.rl.Rectangle(30, 30, 2100, 1020), {
+    "x_turn_info": turn, "x_dist_to_turn": dist, "x_turn_info_next": after, "x_dist_to_turn_next": after_dist,
+    "x_spd_dist": cam_dist, "n_go_pos_dist": 9000 if route else 0, "n_go_pos_time": 900 if route else 0,
+    "atc_type": atc, "sdi_descr": cam_name, "tbt_main_text": name})
+  seen.words = [item.text for item in seen.texts]
+  seen.box = hs.zones.get("guide")
+  assert hs.top_boxes == ([seen.box] if seen.box else [])
+  seen.renderer = renderer
+  return seen
+
+
+def test_guidance_stands_in_two_columns_on_one_shade(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+  seen = _guide(module, fake_ui_state, monkeypatch, turn=2, dist=61, after=1, after_dist=200, name="강남대로55길")
+
+  assert seen.words == ["70", "m", "강남대로55길", "140", "m"]
+  (big, cx, cy, size, _), (small, cx2, cy2, size2, _) = seen.icons
+  assert (big, small) == (2, 1) and cx == cx2 and cy < cy2 and size > 1.9 * size2
+  figure, unit, name, after, after_unit = seen.texts
+  assert figure.size > 1.7 * after.size and abs(figure.x - after.x) <= 4 and abs(figure.x - name.x) <= 6
+  assert figure.y == unit.y < name.y < after.y == after_unit.y
+  x, y, w, h = seen.box
+  assert (x, y) == (30 + module.M_X, 30 + module.M_TOP)
+  assert name.y - 0.8 * name.size > figure.y + 10 and after.y - after.size * module.hs.INTER_CAP > name.y + 20  # rows apart
+  assert max(item.right for item in seen.texts) <= x + w + 1 and after.y < y + h
+  assert cx + size / 2 * 0.75 < figure.x  # arrows fill 0.72 of the icon square
+  assert min(item.size for item in seen.texts) >= 40
+  ((sx, sy, sw, sh, alpha), flags), = seen.shades
+  assert (sx, sy) == (30, 30) and sw > x + w and sh > 1.5 * h and alpha > 150 and flags == {"top": True}
+
+
+@pytest.mark.parametrize("cam_dist, rows, signs", [
+  (196, [("196", "신호과속"), ("350", "")], [("50", "big")]),   # the camera comes first, the turn stays on screen
+  (420, [("350", "판교역 방면"), ("420", "")], [("50", "small")]),
+])
+def test_camera_and_turn_are_both_shown_nearest_first(hud_module, monkeypatch, cam_dist, rows, signs):
+  module, fake_ui_state = hud_module
+  seen = _guide(module, fake_ui_state, monkeypatch, turn=2, dist=350, name="판교역 방면 우회전", cam=50, cam_dist=cam_dist,
+                cam_name="신호과속", atc="turn right")
+
+  first, second = rows
+  assert seen.words == [first[0], "m", first[1], second[0], "m"]
+  (limit, cx, cy, radius), = seen.signs
+  assert limit == signs[0][0] and radius == (module.GUIDE_SIGN_R if signs[0][1] == "big" else module.AFTER_SIGN_R)
+  (icon, ix, iy, _, color), = seen.icons
+  assert icon == 2 and ix == cx and (cy < iy) == (signs[0][1] == "big")
+  assert color == module.hs.LIVE_GREEN  # the turn keeps its colour on either row
+
+
+def test_only_the_two_nearest_things_are_shown(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+
+  def show(cam_dist):
+    return _guide(module, fake_ui_state, monkeypatch, turn=1, dist=200, after=2, after_dist=500, cam=80, cam_dist=cam_dist)
+
+  assert [icon[0] for icon in show(300).icons] == [1] and show(300).words[-2:] == ["300", "m"]
+  far = show(900)
+  assert [icon[0] for icon in far.icons] == [1, 2] and far.signs == [] and far.words[-2:] == ["300", "m"]  # the gap between the turns
+
+
+@pytest.mark.parametrize("atc, green", [("turn left", True), ("turn left prepare", False), ("none", False)])
+def test_turn_is_green_only_while_auto_turn_control_steers_it(hud_module, monkeypatch, atc, green):
+  module, fake_ui_state = hud_module
+  seen = _guide(module, fake_ui_state, monkeypatch, turn=1, dist=180, after=2, after_dist=300, atc=atc)
+
+  assert [icon[4] for icon in seen.icons] == [module.hs.LIVE_GREEN if green else module.hs.TEXT, module.hs.TEXT]
+  assert all(item.color == module.hs.TEXT for item in seen.texts)
+
+
+def test_distance_stands_on_the_icon_when_there_is_no_name(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+  seen = _guide(module, fake_ui_state, monkeypatch, turn=7, dist=640)
+
+  figure, _unit = seen.texts
+  assert figure.y - figure.size * module.hs.INTER_CAP / 2 == pytest.approx(seen.icons[0][2])
+
+
+def test_long_name_is_cut_and_leaves_the_clock_its_place(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+  seen = _guide(module, fake_ui_state, monkeypatch, turn=4, dist=1200, name="서울세종고속도로 구리포천 방향 안성분기점")
+
+  assert seen.words[2].endswith("…")
+  x, _, w, _ = seen.box
+  assert seen.texts[2].right <= x + w + 1 and x + w < 860
+
+
+def test_name_stays_through_a_dropout_and_never_names_the_wrong_turn(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+  first = _guide(module, fake_ui_state, monkeypatch, turn=2, dist=40, after=1, after_dist=200, name="강남대로55길")
+  renderer = first.renderer
+
+  held = _guide(module, fake_ui_state, monkeypatch, renderer=renderer, now=101.0)
+  assert held.words == first.words
+
+  # Past the turn: its successor comes up before the navigator has sent the successor's own text.
+  passed = _guide(module, fake_ui_state, monkeypatch, turn=2, dist=0, after=1, after_dist=150, name="강남대로55길", renderer=renderer, now=101.1)
+  assert passed.icons[0][0] == 1 and passed.words == ["150", "m"]
+  assert _guide(module, fake_ui_state, monkeypatch, renderer=renderer, now=104.0).box is None
+
+
+def test_guidance_is_empty_without_route_or_camera(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+
+  assert _guide(module, fake_ui_state, monkeypatch, turn=2, dist=100, route=False).box is None
+  assert _guide(module, fake_ui_state, monkeypatch, cam=80, cam_type=22, cam_dist=100).box is None  # a speed bump is no camera
+  camera = _guide(module, fake_ui_state, monkeypatch, cam=100, cam_dist=420, route=False)
+  assert camera.words == ["420", "m", "과속 단속"] and camera.signs[0][0] == "100"
+  miles = _guide(module, fake_ui_state, monkeypatch, cam=100, cam_dist=420, route=False, metric=False)
+  assert miles.signs[0][0] == "62" and miles.words[1] == "ft"
+
+
+@pytest.mark.parametrize("turn, text, name", [
+  (1, "역삼역 방면 좌회전", "역삼역 방면"),          # the icon shows the action
+  (3, "부산 방면 오른쪽 고속도로 진입", "부산 방면"),
+  (2, " 강남대로55길 ", "강남대로55길"),
+  (1, "구룡터널 진입", "구룡터널 진입"),
+  (1, "", ""),
+  (6, "서울요금소", "서울요금소"),                 # the plaza names itself
+  (6, " 판교톨게이트 1,200원", "판교톨게이트 1,200원"),
+  (6, "강남대로 방면", "톨게이트"),                # a road name is not a plaza name
+  (6, "", "톨게이트"),
+])
+def test_turn_name_drops_what_the_icon_shows(hud_module, turn, text, name):
+  module, _ = hud_module
+
+  assert module.HudRenderer._turn_name(turn, text) == name
+
+
+def test_egpu_state_is_one_word_without_a_capsule(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+  state = {"usbgpu_present": True, "usbgpu_active": True, "usbgpu_compiled": True, "usbgpu_loading": False, "usbgpu_startup_failed": False,
+           "usbgpu_compile_pending": False, "usbgpu_delivery_badge": None, "jetlink_badge": None}
+  for name, value in state.items():
+    setattr(fake_ui_state, name, value)
+  words = []
+  renderer = object.__new__(module.HudRenderer)
+  renderer._type = SimpleNamespace(width=lambda text, size, *args: 0.6 * size * len(text),
+                                   draw_mid=lambda text, x, mid, size, color, *args, **kwargs: words.append((text, x + 0.6 * size * len(text), size)))
+  for shape in ("chip", "dot", "tile"):
+    monkeypatch.setattr(module.hs, shape, lambda *args, **kwargs: pytest.fail("a shape behind the word"))
+  module.hs.zones.clear()
+  module.hs.top_boxes.clear()
+  renderer._draw_egpu_badge(module.rl.Rectangle(30, 30, 2100, 1020))
+
+  (text, right, size), = words
+  assert text == "eGPU" and size >= 40 and right == pytest.approx(30 + 2100 - module.M_X - module.TRIP_COL_PAD)
+  assert module.hs.zones["egpu"] == module.hs.top_boxes[0]
 
 
 # ---- toll card: NAVER's TG icon, a named plaza, green only while auto turn control steers -------------
@@ -1445,18 +1613,6 @@ def test_atc_engaged_only_for_live_turn_control(hud_module, atc_type, engaged):
   assert module.hs.atc_engaged(atc_type) is engaged, atc_type
 
 
-@pytest.mark.parametrize("main_text, label", [
-  ("서울요금소", "서울요금소"),      # the plaza names itself
-  (" 판교톨게이트 ", "판교톨게이트"),  # ...or says "toll gate": kept, trimmed
-  ("강남대로 방면", "톨게이트"),      # a road name is not a plaza name
-  ("", "톨게이트"),
-])
-def test_toll_label_prefers_the_plaza_name(hud_module, main_text, label):
-  module, _ = hud_module
-
-  assert module.HudRenderer._toll_label(main_text) == label
-
-
 def toll_arrow_blits(module, monkeypatch, turn, color):
   """Draw one manoeuvre arrow and return (drawn, [(texture name, rgba)])."""
   blits = []
@@ -1476,6 +1632,9 @@ def test_toll_icon_is_drawn_untinted(hud_module, monkeypatch):
   drawn, blits = toll_arrow_blits(module, monkeypatch, module.hs.TURN_TOLL, dimmed)
   assert drawn is True
   assert blits == [("nav_toll", (255, 255, 255, 120))], "the toll icon was tinted"
+
+  drawn, blits = toll_arrow_blits(module, monkeypatch, 8, dimmed)
+  assert blits == [("nav_destination", (255, 255, 255, 120))], "the red TO pin was tinted"
 
   drawn, blits = toll_arrow_blits(module, monkeypatch, 1, dimmed)
   assert drawn is True

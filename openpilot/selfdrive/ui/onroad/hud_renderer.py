@@ -29,7 +29,6 @@ EDGE_X = 36
 M_X = 44
 M_TOP = 38
 M_BOTTOM = 40
-CARD_R = 36
 TOP_SHADE_H = 340
 BOTTOM_SHADE_H = 400
 GAP_LEVELS_MIN = 2   # CruiseGapLevels range: how many following gaps the gap button cycles
@@ -54,26 +53,24 @@ CORNER_W = 1330
 CORNER_H = 540
 CORNER_ALPHA = 225
 SIDE_SHADE_W = 920     # the same shade in the top right corner, behind the tyres, links and device readings
-OVER_LIMIT_RED = 10   # km/h over the limit that turns the speed red
-OVER_LIMIT_CAMERA = 3  # the same at an enforcement camera
-OVER_LIMIT_HOLD = 2   # it stays red while within this much below: cruising at limit + 10 must not flicker
 STATUS_SIZE = 54
-NAV_W_MIN = 540
-NAV_W_MAX = 920
-NAV_H = 290
-NAV_H_SHORT = 226
-NAV_TILE = 176
-NAV_DISTANCE_SIZE = 142
-NAV_UNIT_SIZE = 60
-NAV_TEXT_SIZE = 56
-NAV_PROGRESS_SPAN = 2000.0
+# Guidance (top left): what comes next, large, and the thing after it on a smaller row. Icons stand in one column and
+# figures in the other; NAVER Map's own icons and proportions.
+GUIDE_ICON = 214        # icon square; its arrows fill about 0.7 of it
+GUIDE_ICON_X = 77       # centre of the icon column
+GUIDE_TEXT_X = 192      # left edge of the figure column
+GUIDE_TEXT_MAX = 560
+GUIDE_MID = 122         # icon centre
+GUIDE_BASE, GUIDE_SIZE, GUIDE_UNIT_SIZE, GUIDE_UNIT_GAP = 127, 160, 84, 12
+GUIDE_NAME_BASE, GUIDE_NAME_SIZE = 208, 60
+GUIDE_SIGN_R = 77       # its left edge on the margin, like the speed figure below
+GUIDE_H = 232
+AFTER_MID, AFTER_H = 292, 348
+AFTER_ICON, AFTER_SIZE, AFTER_UNIT_SIZE, AFTER_UNIT_GAP = 106, 88, 50, 8
+AFTER_SIGN_R = 46
+GUIDE_SHADE_ALPHA = 205
 GUIDE_HOLD_S = 2.0      # a turn card outlives a dropout in the navigator's feed by this long instead of blinking
 CAMERA_DIST_REFRESH_S = 1.0  # the speed-camera countdown shows the exact metres, refreshed once a second
-NEXT_GAP = 12           # turn-after-next card: under the turn card, a step smaller
-NEXT_H = 104
-NEXT_ARROW = 84
-NEXT_DISTANCE_SIZE = 66
-NEXT_UNIT_SIZE = 34
 CLOCK_SIZE = 132
 DATE_SIZE = 60
 AM_PM_GAP = 20  # 오전/오후 sits in front of the figures, in the size of the date
@@ -84,8 +81,7 @@ TOPX_HEAD_SIZE = 56   # top-exit prompt (WTOP1 hold): head line, then the amber 
 TOPX_HINT_SIZE = 46
 TOPX_LAMP_W = 128
 TOPX_LAMP_H = 54
-BADGE_SIZE = 44
-BADGE_H = 80
+BADGE_H = 66
 TPMS_W = 370
 TPMS_H = 226
 TPMS_SIZE = 68
@@ -93,9 +89,8 @@ TPMS_SHIFT = 26       # the figures end on the same right edge as the trip row b
 SYS_W = TPMS_W         # link + device card: the tyre card's width, so the right column stays out of the road
 SYS_PAD = 12
 SYS_LINK_H = 66
-SYS_LINK_SIZE = 38
-SYS_DOT_R = 8         # link state dot before its label
-SYS_DOT_W = 24
+SYS_LINK_SIZE = 44
+SYS_LINK_GAP = 40
 SYS_DEVICE_H = 150
 SYS_VALUE_SIZE = 80    # only CPU temperature and memory, large
 SYS_VALUE_MID = 62
@@ -110,7 +105,6 @@ TRIP_SIZE = 92
 TRIP_UNIT_SIZE = 48
 TRIP_ROAD_SIZE = 52
 STACK_GAP = 16
-NAV_BLUE = hs.NAV
 # SetSpeedOverrideState.speed_color_mode -> chip colour (eco, deceleration, vehicle navigation, external navigation).
 OVERRIDE_COLORS = {1: hs.SET_GREEN, 2: hs.PROMPT_AMBER, 3: hs.LAVENDER, 4: hs.CARROT}
 # Speed-override reasons as short Korean words; unknown sources fall back to the raw label.
@@ -261,13 +255,10 @@ class HudRenderer(Widget):
     self._set_speed_override = SetSpeedOverride()
     self._debug_speed_panel = False
     self._engaged = False
-    self._over_limit = False
     self._wide_speed = False  # the speed has the room of three digits
-    self._progress_key: tuple | None = None
     self._guide_turn: tuple[int, int, int, int, float] | None = None
+    self._guide_name = ""
     self._camera_dist_held: tuple[tuple, int, float] | None = None  # (camera key, shown metres, when)
-    self._progress_start = NAV_PROGRESS_SPAN
-    self._progress_last = 0
     self._set_anchor = (0.0, 0.0, 0.0)  # middle, baseline and size of the set speed
 
     # c3-wip cruise-speed animation: center popup -> left Carrot HUD target.
@@ -444,15 +435,12 @@ class HudRenderer(Widget):
       "not_compiled": hs.CARROT,
       "ready": hs.TEXT_2,
     }[state]
-    # A capsule under the tyre card (or in its place), with a status dot. hs.Type swaps in the
-    # Hangul atlas for non-Latin badge text (e.g. Jetlink states), so mixed-script labels render.
+    # One word under the tyre card (or in its place), in the colour of its state.
     t = self._type
-    w = t.width(text, BADGE_SIZE, hs.BOLD, 1.0) + 100
+    w = t.width(text, SYS_LINK_SIZE, hs.BOLD, 1.0)
     right = rect.x + rect.width - M_X
     y = self._right_column_top(rect)
-    hs.chip(right - w, y, w, BADGE_H)
-    hs.dot(right - w + 38, y + BADGE_H / 2, 13, color)
-    t.draw_mid(text, right - w + 66, y + BADGE_H / 2, BADGE_SIZE, color, hs.BOLD, spacing=1.0)
+    t.draw_mid(text, right - TRIP_COL_PAD - w, y + BADGE_H / 2, SYS_LINK_SIZE, color, hs.BOLD, shadow=True, spacing=1.0)
     hs.top_boxes.append((right - w, y, w, BADGE_H))
     hs.zones["egpu"] = (right - w, y, w, BADGE_H)
 
@@ -739,19 +727,12 @@ class HudRenderer(Widget):
 
   # ---- speed limit / signals --------------------------------------------------------------------
 
-  def _limit_state(self) -> tuple[int, bool]:
-    """(limit in display units, enforcement camera)."""
+  def _limit_shown(self) -> int:
+    """The limit on the sign, in display units: an enforcement camera's before the road's."""
     x_spd_limit, x_sign_type, road_limit_speed = self._get_speed_limit_info()
     camera = x_spd_limit > 0 and x_sign_type != 22
     limit = x_spd_limit if camera else road_limit_speed
-    limit_display = int(limit if ui_state.is_metric else limit * KM_TO_MILE + 0.5) if limit > 0 else 0
-    return limit_display, camera
-
-  @staticmethod
-  def _over_limit_next(was: bool, over: float, camera: bool) -> bool:
-    """Well over the limit; at an enforcement camera any real excess counts. Once set it holds a little below."""
-    line = OVER_LIMIT_CAMERA if camera else OVER_LIMIT_RED * (1.0 if ui_state.is_metric else KM_TO_MILE)
-    return over >= line - (OVER_LIMIT_HOLD if was else 0)
+    return int(limit if ui_state.is_metric else limit * KM_TO_MILE + 0.5) if limit > 0 else 0
 
   def _cruise_text(self) -> str:
     if self._engaged and self.is_cruise_set:
@@ -787,7 +768,7 @@ class HudRenderer(Widget):
     cruise_text = self._cruise_text()
     self._update_cruise_speed_animation(cruise_text)
     engaged = cruise_text != "--"
-    limit, camera = self._limit_state()
+    limit = self._limit_shown()
 
     # Every figure stands in a room for its number of digits, so nothing shifts while the speed counts. The speed gives
     # the room of its third digit back only well under 100, and the line shrinks as one when it would reach the path.
@@ -798,8 +779,7 @@ class HudRenderer(Widget):
     k = min(1.0, ROW_W / (speed_room + SET_GAP + set_room + SIGN_GAP + SPEED_CAP))
     speed_cap, set_cap, sign_r = SPEED_CAP * k, SET_CAP * k, SPEED_CAP * k / 2
 
-    self._over_limit = self._over_limit_next(self._over_limit, round(self.speed) - limit if limit > 0 else 0, camera)
-    self._draw_figure(speed_text, x - 7, base, speed_cap, hs.WARN_RED if self._over_limit else hs.TEXT)
+    self._draw_figure(speed_text, x - 7, base, speed_cap, hs.TEXT)
 
     # Set speed: the colour of the driving path, a quiet dash while cruise is off.
     set_x = x + speed_room * k + SET_GAP * k
@@ -899,17 +879,14 @@ class HudRenderer(Widget):
     return (("CPU", f"{self._cpu_temp:.0f}°", self._cpu_temp > 80), ("MEM", self._memory_usage_text, self._memory_usage > 85))
 
   def _system_height(self) -> int:
-    return (SYS_LINK_H if self._system_links() else 0) + (SYS_DEVICE_H if self._show_device_state > 0 else 0)
+    return SYS_LINK_H + (SYS_DEVICE_H if self._show_device_state > 0 else 0)
 
   def _draw_system_card(self, rect: rl.Rectangle) -> None:
-    """Link dots over the device readings in one card under the tyre card, never wider than it."""
+    """Link words over the device readings in one block under the tyres, never wider than them."""
     links = self._system_links()
     device = self._device_items() if self._show_device_state > 0 else ()
-    if not links and not device:
-      return
-
     t = self._type
-    h = (SYS_LINK_H if links else 0) + (SYS_DEVICE_H if device else 0)
+    h = self._system_height()
     right = rect.x + rect.width - M_X
     tyres = hs.zones.get("tpms")
     x, top = right - SYS_W, (tyres[1] + tyres[3] if tyres is not None else self._right_column_top(rect))
@@ -920,18 +897,15 @@ class HudRenderer(Widget):
     hs.zones["status"] = box
     inner = SYS_W - 2 * SYS_PAD
 
-    y = top
-    if links:
-      # Justified across the card, each active link lit in its own colour (APM keeps its blue).
-      widths = [SYS_DOT_W + t.width(label, SYS_LINK_SIZE, hs.BOLD, 0.5) for label, _ in links]
-      space = (inner - sum(widths)) / (len(widths) - 1) if len(widths) > 1 else 0.0
-      lx = x + SYS_PAD if len(widths) > 1 else x + (SYS_W - widths[0]) / 2
-      mid = y + SYS_LINK_H / 2 + (2 if device else 0)
-      for (label, color), item_w in zip(links, widths, strict=True):
-        hs.dot(lx + SYS_DOT_R, mid, SYS_DOT_R, color)
-        t.draw_mid(label, lx + SYS_DOT_W, mid, SYS_LINK_SIZE, hs.TEXT, hs.BOLD, shadow=True, spacing=0.5)
-        lx += item_w + space
-      y += SYS_LINK_H
+    # Words alone, ending on the right edge like the rows below: white when connected, faint when not.
+    widths = [t.width(label, SYS_LINK_SIZE, hs.BOLD, 1.0) for label, _ in links]
+    space = min(SYS_LINK_GAP, (SYS_W - TRIP_COL_PAD - sum(widths)) / (len(widths) - 1))
+    lx = x + SYS_W - TRIP_COL_PAD - sum(widths) - space * (len(widths) - 1)
+    mid = top + SYS_LINK_H / 2 + (2 if device else 0)
+    for (label, connected), item_w in zip(links, widths, strict=True):
+      t.draw_mid(label, lx, mid, SYS_LINK_SIZE, hs.TEXT if connected else hs.LINK_OFF, hs.BOLD, shadow=connected, spacing=1.0)
+      lx += item_w + space
+    y = top + SYS_LINK_H
 
     if device:
       # Value over its tag, columns justified edge to edge; a hot value blinks red.
@@ -1038,16 +1012,11 @@ class HudRenderer(Widget):
     hs.chip(cx - w / 2, mid - h / 2, w, h, hs.LIVE_GREEN)
     t.draw_mid(text, cx, mid, size, hs.INK, hs.BOLD, align=0.5)
 
-  def _system_links(self) -> list[tuple[str, rl.Color]]:
-    items = []
+  def _system_links(self) -> list[tuple[str, bool]]:
+    """(word, connected): the phone link and the satellite fix always stand there, the route only while there is one."""
     active_carrot = self._get_active_carrot()
-    if active_carrot >= 1:
-      items.append(("APN", hs.LIVE_GREEN) if active_carrot >= 2 else ("APM", NAV_BLUE))
-    if self._gps_has_fix():
-      items.append(("GPS", hs.LIVE_GREEN))
-    if self._has_nav_route_path():
-      items.append(("ROUTE", hs.LIVE_GREEN))
-    return items
+    links = [("APM" if active_carrot == 1 else "APN", active_carrot >= 1), ("GPS", self._gps_has_fix())]
+    return links + ([("ROUTE", True)] if self._has_nav_route_path() else [])
 
   def _refresh_date_time_text(self, now: time.struct_time) -> None:
     minute_key = (now.tm_year, now.tm_yday, now.tm_hour, now.tm_min, now.tm_isdst)
@@ -1197,14 +1166,6 @@ class HudRenderer(Widget):
       return dist
     return held[1]
 
-  def _progress(self, key: tuple, dist: int) -> float:
-    """Approach progress: fills over the last two kilometres, or from where a longer approach began."""
-    if key != self._progress_key or dist > self._progress_last + 50:
-      self._progress_key = key
-      self._progress_start = max(float(dist), NAV_PROGRESS_SPAN)
-    self._progress_last = dist
-    return min(1.0, max(0.0, 1.0 - dist / self._progress_start))
-
   @staticmethod
   def _resolve_turn(info: dict) -> tuple[int, int, int, int]:
     """(turn, distance, turn after it, distance between the two). Once the car is past a turn its successor is
@@ -1224,6 +1185,8 @@ class HudRenderer(Widget):
     live = self._resolve_turn(info) if route else (0, 0, 0, 0)
     if live[0] > 0:
       self._guide_turn = (*live, now)
+      # The text belongs to the turn ahead, not to a successor promoted once the car is past that turn.
+      self._guide_name = self._turn_name(live[0], info["tbt_main_text"] if info["x_dist_to_turn"] > 0 else "")
       return live
     held = self._guide_turn
     if held is not None and now - held[4] < GUIDE_HOLD_S:
@@ -1232,97 +1195,74 @@ class HudRenderer(Widget):
     return live
 
   def _draw_guidance_card(self, rect: rl.Rectangle, info: dict) -> None:
-    t = self._type
+    """The next one or two things on the road, nearest first: a turn, a speed camera, or the turn after the turn."""
     x_spd_limit, x_sign_type, _ = self._get_speed_limit_info()
     route = info["n_go_pos_dist"] > 0 and info["n_go_pos_time"] > 0
     now = time.monotonic()
-    turn_info, turn_dist, next_info, next_gap = self._held_turn(info, route, now)
-    turn = turn_info > 0
+    turn, turn_dist, after, gap = self._held_turn(info, route, now)
     cam_dist = info["x_spd_dist"]
-    camera = x_spd_limit > 0 and x_sign_type != 22 and cam_dist > 0
-    if camera and turn and turn_dist < cam_dist:
-      camera = False
-    if not camera:
-      self._camera_dist_held = None
-    if not (camera or turn):
-      self._progress_key = None
-      return
 
-    x, y = rect.x + M_X, rect.y + M_TOP
-    if camera:
+    # (metres from the car, turn icon, its colour or the camera's limit, distance text, name)
+    items = []
+    if turn > 0:
+      color = hs.LIVE_GREEN if hs.atc_engaged(info["atc_type"]) else hs.TEXT  # green while auto turn control steers it
+      items.append((turn_dist, turn, color, self._format_turn_distance_text(turn_dist), self._guide_name))
+      if after in hs.MANEUVER_ICONS:
+        items.append((turn_dist + gap, after, hs.TEXT, self._format_turn_distance_text(gap), ""))
+    if x_spd_limit > 0 and x_sign_type != 22 and cam_dist > 0:
       limit = x_spd_limit if ui_state.is_metric else int(x_spd_limit * KM_TO_MILE + 0.5)
-      dist = cam_dist
-      text = info["sdi_descr"] or "과속 단속"
-      extra = str(limit)
-      body, bar = hs.CARD_WARN, hs.WARN_RED
-      key: tuple = ("camera", x_sign_type)
-      dist_text = self._format_camera_distance_text(self._camera_display_dist(key, dist, now))
+      shown = self._camera_display_dist((x_sign_type,), cam_dist, now)
+      items.append((cam_dist, 0, str(limit), self._format_camera_distance_text(shown), info["sdi_descr"] or "과속 단속"))
     else:
-      # Turn guidance is the arrow and the distance alone; the road name only cost a glance. A toll plaza is
-      # named, though: its pictogram is new to the eye, and the word tells the driver which lane to pick.
-      dist = turn_dist
-      text, extra = (self._toll_label(info["tbt_main_text"]) if turn_info == hs.TURN_TOLL else ""), ""
-      atc = hs.atc_engaged(info["atc_type"])
-      body, bar = hs.CARD_BODY, hs.LIVE_GREEN if atc else hs.DRIVE_BLUE
-      key = ("turn", turn_info)
-      dist_text = self._format_turn_distance_text(dist)
+      self._camera_dist_held = None
+    if not items:
+      return
+    items = sorted(items, key=lambda item: item[0])[:2]
 
-    # The card hugs its content: no blank tail after the distance or the instruction line.
-    number, _, unit = dist_text.partition(" ")
-    content = 0.0
-    if number:
-      content = t.width(number, NAV_DISTANCE_SIZE, hs.SEMI, -3) + 14 + t.width(unit, NAV_UNIT_SIZE, hs.MEDIUM)
-    if text:
-      content = max(content, t.width(text, NAV_TEXT_SIZE, hs.SEMI))
-    w = min(NAV_W_MAX, max(NAV_W_MIN, 234 + content + 48))
-    h = NAV_H if text else NAV_H_SHORT
-    hs.glass_card(x, y, w, h, CARD_R, body)
+    t = self._type
+    x, y = rect.x + M_X, rect.y + M_TOP
+    _, icon, look, distance, name = items[0]
+    name = t.ellipsize(name, GUIDE_NAME_SIZE, GUIDE_TEXT_MAX)
+    number, _, unit = distance.partition(" ")
+    w = GUIDE_TEXT_X + max(t.width(number, GUIDE_SIZE, hs.SEMI, -3) + GUIDE_UNIT_GAP + t.width(unit, GUIDE_UNIT_SIZE),
+                           t.width(name, GUIDE_NAME_SIZE))
+    h = AFTER_H if len(items) > 1 else GUIDE_H
+    hs.corner_shade(rect.x, rect.y, (w + M_X) * 1.6, (h + M_TOP) * 2.0, GUIDE_SHADE_ALPHA, top=True)
     hs.top_boxes.append((x, y, w, h))
     hs.zones["guide"] = (x, y, w, h)
 
-    gx, gy = x + 120, y + (128 if text else 102)
-    if camera:
-      hs.regulatory_sign(gx, gy, extra, t, 79)
-    elif not hs.maneuver_arrow(turn_info, gx, gy, 1.12 if text else 0.96, hs.LIVE_GREEN if atc else hs.TEXT):
-      t.draw_mid(f"감속:{turn_info}", gx, gy, 40, hs.TEXT, hs.BOLD, align=0.5)
+    self._draw_guide_icon(x + GUIDE_ICON_X, y + GUIDE_MID, GUIDE_ICON, GUIDE_SIGN_R, icon, look)
+    tx = x + GUIDE_TEXT_X
+    # Without a name the distance sits on the icon's centre.
+    base = y + (GUIDE_BASE if name else GUIDE_MID + GUIDE_SIZE * hs.INTER_CAP / 2)
+    nw = t.draw(number, tx - 6, base, GUIDE_SIZE, hs.TEXT, hs.SEMI, shadow=True, spacing=-3)
+    t.draw(unit, tx - 6 + nw + GUIDE_UNIT_GAP, base, GUIDE_UNIT_SIZE, hs.TEXT, hs.BOLD, shadow=True)
+    t.draw(name, tx, y + GUIDE_NAME_BASE, GUIDE_NAME_SIZE, hs.TEXT, hs.BOLD, shadow=True)
 
-    if number:
-      # Without an instruction line the distance sits on the arrow's centre.
-      base = y + 140 if text else gy + NAV_DISTANCE_SIZE * hs.INTER_CAP / 2
-      nw = t.draw(number, x + 234, base, NAV_DISTANCE_SIZE, hs.TEXT, hs.SEMI, spacing=-3)
-      t.draw(unit, x + 234 + nw + 14, base, NAV_UNIT_SIZE, hs.TEXT_2, hs.MEDIUM)
-    if text:
-      text = t.ellipsize(text, NAV_TEXT_SIZE, w - 234 - 48, hs.SEMI)
-      t.draw(text, x + 236, y + 212, NAV_TEXT_SIZE, hs.TEXT, hs.SEMI)
+    if len(items) > 1:
+      _, icon, look, distance, _ = items[1]
+      mid = y + AFTER_MID
+      self._draw_guide_icon(x + GUIDE_ICON_X, mid, AFTER_ICON, AFTER_SIGN_R, icon, look)
+      number, _, unit = distance.partition(" ")
+      base = mid + AFTER_SIZE * hs.INTER_CAP / 2
+      nw = t.draw(number, tx - 3, base, AFTER_SIZE, hs.TEXT, hs.SEMI, shadow=True, spacing=-1)
+      t.draw(unit, tx - 3 + nw + AFTER_UNIT_GAP, base, AFTER_UNIT_SIZE, hs.TEXT, hs.BOLD, shadow=True)
 
-    progress = self._progress(key, dist)
-    bar_y = y + h - 40
-    hs.card(x + 30, bar_y, w - 60, 10, hs.rgba(255, 255, 255, 38), 5, None)
-    if progress > 0.01:
-      hs.card(x + 30, bar_y, max(10.0, (w - 60) * progress), 10, bar, 5, None)
-    if not camera and next_info > 0:
-      self._draw_next_turn(x, y + h + NEXT_GAP, next_info, next_gap)
+  def _draw_guide_icon(self, cx: float, cy: float, size: float, sign_r: float, icon: int, look) -> None:
+    """A turn's icon in its colour, or a camera's limit sign (no icon, the limit instead of a colour)."""
+    if not icon:
+      hs.regulatory_sign(cx, cy, look, self._type, sign_r)
+    elif not hs.maneuver_arrow(icon, cx, cy, size / 140.0, look):
+      self._type.draw_mid(f"감속:{icon}", cx, cy, 40, hs.TEXT, hs.BOLD, align=0.5)
 
   @staticmethod
-  def _toll_label(main_text: str) -> str:
-    """The plaza's own name when the navigator gives one ("서울요금소"), else the plain word."""
+  def _turn_name(turn_info: int, main_text: str) -> str:
+    """The name under the distance. The icon already shows the action, so "역삼역 방면 좌회전" keeps its first half."""
     main = main_text.strip()
-    return main if ("요금소" in main or "톨게이트" in main) else "톨게이트"
-
-  def _draw_next_turn(self, x: float, y: float, turn_info: int, gap: int) -> None:
-    """The turn after next, a step smaller under the turn card: its arrow and the distance between the two turns."""
-    t = self._type
-    number, _, unit = self._format_turn_distance_text(gap).partition(" ")
-    if not number or turn_info not in hs.MANEUVER_ICONS:
-      return
-    w = 28 + NEXT_ARROW + 18 + t.width(number, NEXT_DISTANCE_SIZE, hs.SEMI, -2) + 10 + t.width(unit, NEXT_UNIT_SIZE, hs.MEDIUM) + 34
-    hs.glass_card(x, y, w, NEXT_H, CARD_R, hs.CARD_BODY)
-    hs.top_boxes.append((x, y, w, NEXT_H))
-    mid = y + NEXT_H / 2
-    hs.maneuver_arrow(turn_info, x + 28 + NEXT_ARROW / 2, mid, NEXT_ARROW / 140.0, hs.TEXT_2)
-    base = mid + NEXT_DISTANCE_SIZE * hs.INTER_CAP / 2
-    nw = t.draw(number, x + 28 + NEXT_ARROW + 18, base, NEXT_DISTANCE_SIZE, hs.TEXT_2, hs.SEMI, spacing=-2)
-    t.draw(unit, x + 28 + NEXT_ARROW + 18 + nw + 10, base, NEXT_UNIT_SIZE, hs.TEXT_3, hs.MEDIUM)
+    if turn_info == hs.TURN_TOLL:
+      return main if ("요금소" in main or "톨게이트" in main) else "톨게이트"
+    head, toward, _ = main.partition(" 방면")
+    return head + toward
 
   # ---- trip capsule (bottom-right) ----------------------------------------------------------
 

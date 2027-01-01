@@ -32,8 +32,8 @@ def test_both_device_huds_render_egpu_badge_with_shared_runtime_state():
     if is_mici:
       assert "badge_w" in badge_source
     else:
-      # C3X redesign: a status capsule sized by the shared HUD type metrics.
-      assert "hs.chip" in badge_source
+      # C3X: one coloured word in the shared HUD type, no capsule.
+      assert "hs.chip" not in badge_source
       assert "draw_mid" in badge_source
     for attr in ("usbgpu_present", "usbgpu_compiled", "usbgpu_compile_pending", "usbgpu_loading", "usbgpu_active", "usbgpu_startup_failed"):
       assert any(

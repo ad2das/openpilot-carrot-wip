@@ -467,7 +467,7 @@ def ar_renderer(monkeypatch):
   monkeypatch.setattr(renderer, "_project", project)
   monkeypatch.setattr(model_renderer.hs, "_texture", texture)
   monkeypatch.setattr(model_renderer.hs, "_blit", lambda *args, **kwargs: None)
-  monkeypatch.setattr(model_renderer.rl, "draw_ellipse", lambda *args, **kwargs: None)
+  monkeypatch.setattr(model_renderer.hs, "scrim", lambda *args, **kwargs: None)
   return renderer
 
 
@@ -509,7 +509,7 @@ def test_ar_turn_sign_pushes_toward_turn_side_until_lead_clears(monkeypatch):
   for _ in range(10):
     renderer._draw_ar_turn_carrot(sm)
 
-  assert renderer._ar_push == pytest.approx(1.0)
+  assert renderer._ar_push == pytest.approx(0.75)
   assert renderer._ar_box is not None
   assert not renderer._boxes_overlap(renderer._ar_box, lead, 0.0)
   # The right-turn sign (side +1) ends clear of the lead's right edge.
@@ -1267,3 +1267,41 @@ def test_ar_turn_sign_is_green_only_while_atc_steers():
 
   sm["carrotMan"].atcType = "atc right"
   assert rgba(renderer._ar_turn_state(sm)[3]) == rgba(model_renderer.hs.LIVE_GREEN)
+
+
+@pytest.mark.parametrize("atc, turn, face", [("none", 2, "TEXT"), ("atc right", 2, "LIVE_GREEN"), ("atc right", 8, "TEXT")])
+def test_ar_sign_face_is_white_or_green_and_the_pin_keeps_its_red(monkeypatch, atc, turn, face):
+  renderer, blits = ar_renderer(monkeypatch), []
+  monkeypatch.setattr(model_renderer.hs, "_blit", lambda tex, x, y, w, h, color: blits.append(rgba(color)))
+  sm = ar_submaster(turn=turn, lead=False)
+  sm["carrotMan"].atcType = atc
+
+  renderer._draw_ar_turn_carrot(sm)
+
+  assert blits[1][:3] == rgba(getattr(model_renderer.hs, face))[:3] and blits[0][:3] == (255, 255, 255)
+
+
+@pytest.mark.parametrize("name", sorted(model_renderer.hs.AR_FEET))
+def test_ar_sign_is_the_guidance_icon_with_its_foot_on_the_shaft_end(name):
+  """The sign on the road and the icon in the corner are one shape; the foot is where the shaft ends."""
+  from PIL import Image
+
+  def alpha(asset):
+    with Image.open(AR_ASSETS / f"{asset}.png") as image:
+      return np.asarray(image.convert("RGBA"))[..., 3] > 127
+
+  def crop(mask):
+    ys, xs = np.nonzero(mask)
+    return mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+  sign = alpha(f"ar_{name}_fill")
+  face, icon = crop(sign), crop(alpha(f"nav_{name}"))
+  rows, cols = (np.linspace(0, n - 1, 40).round().astype(int) for n in face.shape)
+  rows2, cols2 = (np.linspace(0, n - 1, 40).round().astype(int) for n in icon.shape)
+  assert np.mean(face[np.ix_(rows, cols)] != icon[np.ix_(rows2, cols2)]) < 0.03
+
+  foot_x, foot_y = model_renderer.hs.AR_FEET[name]
+  ys, _ = np.nonzero(sign)
+  end = np.nonzero(sign[ys.max() - 4])[0]
+  assert foot_y == pytest.approx((ys.max() + 1) / sign.shape[0], abs=0.01)
+  assert foot_x == pytest.approx((end.mean() + 0.5) / sign.shape[1], abs=0.02)

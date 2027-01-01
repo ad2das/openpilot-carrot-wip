@@ -1546,7 +1546,6 @@ class ModelRenderer(Widget):
     if placed is None:
       return
     pts, foot_x, foot_y, height = placed
-    tint = hs.LIVE_GREEN if color is hs.LIVE_GREEN else hs.NAV
 
     # Contact shadow on the road plants the sign. Should it still cover the lead car (no room left beside
     # it), the sign is drawn translucent and without a shadow so the car still reads in front.
@@ -1556,9 +1555,8 @@ class ModelRenderer(Widget):
       alpha *= 0.5
     else:
       rx = max(26.0, abs(float(pts[3, 0] - pts[2, 0])) / 2)
-      for grow, a in ((1.0, 70), (0.7, 60), (0.42, 70)):
-        rl.draw_ellipse(int(foot_x), int(foot_y), rx * grow, max(6.0, rx * grow * 0.22), rl.Color(0, 0, 0, int(a * alpha)))
-    box = hs.ar_sign(turn, foot_x, foot_y, height, tint, alpha)
+      hs.scrim(foot_x, foot_y, rx * 1.3, max(10.0, rx * 0.36), int(190 * alpha))
+    box = hs.ar_sign(turn, foot_x, foot_y, height, color, alpha)
     if box is not None:
       # Radar tags drawn later keep clear of the sign.
       self._float_boxes.append(box)
