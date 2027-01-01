@@ -1139,7 +1139,7 @@ class ModelRenderer(Widget):
     if closing:
       hs.glass_card(cx - w / 2, mid - LEAD_CARD_H / 2, w, LEAD_CARD_H, LEAD_CARD_R, hs.CARD_WARN)
     else:
-      hs.scrim(cx, mid, w * 0.72, LEAD_CARD_H, 170)
+      hs.scrim(cx, mid, w * 0.95, LEAD_CARD_H * 1.1, 160)
     extra = (w - self._lead_card_width(cols)) / len(cols)
     base = mid + LEAD_SIZE * hs.INTER_CAP / 2
     x = cx - w / 2 + LEAD_PAD

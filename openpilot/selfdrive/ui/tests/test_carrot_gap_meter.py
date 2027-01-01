@@ -7,17 +7,16 @@ def rgba(color):
   return (color.r, color.g, color.b, color.a)
 
 
-@pytest.mark.parametrize("gap, levels", [(1, 4), (2, 4), (4, 4), (2, 3), (1, 2)])
-def test_gap_meter_lights_one_pill_per_gap_level_left_of_the_car(monkeypatch, gap, levels):
-  cards = []
-  monkeypatch.setattr(hud_renderer.hs, "card", lambda x, y, w, h, fill, radius, edge: cards.append((x, w, h, rgba(fill))))
-  monkeypatch.setattr(hud_renderer.hs, "quad", lambda *args: None)
+@pytest.mark.parametrize("gap, levels", [(1, 4), (2, 4), (4, 4), (2, 3), (1, 2), (0, 4)])
+@pytest.mark.parametrize("room", [90.0, 116.0, 400.0])
+def test_gap_meter_lights_one_bar_per_gap_level_inside_its_room(monkeypatch, gap, levels, room):
+  bars = []
+  monkeypatch.setattr(hud_renderer.hs, "tile", lambda x, y, w, h, r, colors, edge: bars.append((x, y, w, h, rgba(colors[0]))))
 
-  hud_renderer.HudRenderer._draw_gap_meter(100.0, 424.0, 500.0, gap, levels)
+  hud_renderer.HudRenderer._draw_gap_meter(260.0, 260.0 + room, 500.0, gap, levels)
 
-  pills = [card for card in cards if card[2] == hud_renderer.GAP_SEG_H]
-  lit, dim = rgba(hud_renderer.hs.TEXT), rgba(hud_renderer.hs.with_alpha(hud_renderer.hs.TEXT, 50))
-  assert [pill[3] for pill in pills] == [lit] * gap + [dim] * (levels - gap)
-  assert [pill[0] for pill in pills] == sorted(pill[0] for pill in pills)
-  assert pills[0][0] == 100.0
-  assert pills[-1][0] + pills[-1][1] <= 424.0 - hud_renderer.GAP_CAR_W
+  lit, dim = rgba(hud_renderer.hs.TEXT), rgba(hud_renderer.hs.GAP_OFF)
+  assert [bar[4] for bar in bars] == [lit] * gap + [dim] * (levels - gap)
+  assert all(y + h / 2 == 500.0 and h == hud_renderer.GAP_BAR_H and 12 <= w <= hud_renderer.GAP_BAR_W for _, y, w, h, _ in bars)
+  assert bars[0][0] == 260 and bars[-1][0] + bars[-1][2] <= 260 + room + 1
+  assert all(right[0] - left[0] - left[2] >= 8 for left, right in zip(bars, bars[1:], strict=False))

@@ -30,36 +30,34 @@ M_X = 44
 M_TOP = 38
 M_BOTTOM = 40
 CARD_R = 36
-TOP_SHADE_H = 250
+TOP_SHADE_H = 340
 BOTTOM_SHADE_H = 400
-DRIVE_W = 740
-DRIVE_H = 372
 GAP_LEVELS_MIN = 2   # CruiseGapLevels range: how many following gaps the gap button cycles
 GAP_LEVELS_MAX = 4
-GAP_LEFT = 6.0       # meter span in the foot row, from the block's left edge
-GAP_RIGHT = 330.0
-GAP_SEG_H = 20.0
-GAP_SEG_GAP = 8.0
-GAP_CAR_W = 54.0
-GAP_GLASS = hs.rgba(30, 33, 40, 255)
-SET_MID = 268         # middle of the set speed dial under the limit sign
-GEAR_MID = 34         # top row: gears, then the reason for a lower speed
-GEAR_PITCH = 58
-GEAR_X = 16
-CHIP_X = 262
-CHIP_SIZE = 54
-CHIP_LABEL_SIZE = 48
-CHIP_H = 76
-SPEED_SIZE = 312
-SPEED_BASE = 286
-OVER_LIMIT_AMBER = 2  # shown speed more than this over the limit turns amber
-OVER_LIMIT_RED = 10  # km/h over the limit that turns it red
-OVER_LIMIT_HOLD = 2  # a colour stays while within this much below its threshold: cruising at limit + 10 must not flicker
-SIGN_R = 84
-SIGN_X = 620
-SIGN_Y = 57
-STATUS_SIZE = 50
-GEAR_SIZE = 54
+GAP_BAR_W = 22.0      # following gap: upright bars as tall as the letters beside them
+GAP_BAR_H = 36.0
+GAP_BAR_R = 7.0
+GAP_BAR_GAP = 9.0
+SPEED_CAP = 176       # own speed by the height of its figures; the limit sign is as tall
+SET_CAP = 116
+SET_GAP = 32
+SET_DASH_W = 92
+SIGN_GAP = 28
+ROW_W = 812           # the three together stay off the driving path
+FIGURE_TRACK = -0.022  # large figures stand a little closer
+WIDE_SPEED_HOLD = 95  # cruising around 100 must not move the set speed and the sign to and fro
+FOOT_Y = 50           # baseline of the small row, on the line of the trip figures
+FOOT_CAP = 36
+FOOT_GAP = 26
+ROW_GAP = 32
+CORNER_W = 1330
+CORNER_H = 540
+CORNER_ALPHA = 225
+SIDE_SHADE_W = 920     # the same shade in the top right corner, behind the tyres, links and device readings
+OVER_LIMIT_RED = 10   # km/h over the limit that turns the speed red
+OVER_LIMIT_CAMERA = 3  # the same at an enforcement camera
+OVER_LIMIT_HOLD = 2   # it stays red while within this much below: cruising at limit + 10 must not flicker
+STATUS_SIZE = 54
 NAV_W_MIN = 540
 NAV_W_MAX = 920
 NAV_H = 290
@@ -114,7 +112,7 @@ TRIP_ROAD_SIZE = 52
 STACK_GAP = 16
 NAV_BLUE = hs.NAV
 # SetSpeedOverrideState.speed_color_mode -> chip colour (eco, deceleration, vehicle navigation, external navigation).
-OVERRIDE_COLORS = {1: hs.LIVE_GREEN, 2: hs.PROMPT_AMBER, 3: hs.rgba(175, 82, 222), 4: hs.CARROT}
+OVERRIDE_COLORS = {1: hs.SET_GREEN, 2: hs.PROMPT_AMBER, 3: hs.LAVENDER, 4: hs.CARROT}
 # Speed-override reasons as short Korean words; unknown sources fall back to the raw label.
 OVERRIDE_LABELS = {
   "eco": "에코", "apply": "감속", "cam": "단속", "section": "구간", "bump": "방지턱", "police": "경찰",
@@ -263,7 +261,8 @@ class HudRenderer(Widget):
     self._set_speed_override = SetSpeedOverride()
     self._debug_speed_panel = False
     self._engaged = False
-    self._over_limit = 0  # 0 within the limit, 1 a little over (amber), 2 well over (red)
+    self._over_limit = False
+    self._wide_speed = False  # the speed has the room of three digits
     self._progress_key: tuple | None = None
     self._guide_turn: tuple[int, int, int, int, float] | None = None
     self._camera_dist_held: tuple[tuple, int, float] | None = None  # (camera key, shown metres, when)
@@ -379,8 +378,8 @@ class HudRenderer(Widget):
   def draw_shades(rect: rl.Rectangle) -> None:
     """Shades under the top and bottom rows, drawn on the camera image before the model overlay so they never dim the
     lead's figures. The corner blocks add their own, so white type holds on a sunlit road."""
-    top, bottom = int(rect.y), int(rect.y + rect.height)
-    rl.draw_rectangle_gradient_v(int(rect.x), top, int(rect.width), TOP_SHADE_H, rl.Color(0, 0, 0, 165), rl.BLANK)
+    bottom = int(rect.y + rect.height)
+    hs.top_shade(rect.x, rect.y, rect.width, TOP_SHADE_H, 165)
     rl.draw_rectangle_gradient_v(int(rect.x), bottom - BOTTOM_SHADE_H, int(rect.width), BOTTOM_SHADE_H,
                                  rl.BLANK, rl.Color(0, 0, 0, 170))
 
@@ -749,14 +748,10 @@ class HudRenderer(Widget):
     return limit_display, camera
 
   @staticmethod
-  def _over_limit_next(level: int, over: float, camera: bool) -> int:
-    """0 within the limit, 1 a little over, 2 well over; any excess at an enforcement camera counts as well over."""
-    if over <= OVER_LIMIT_AMBER - (OVER_LIMIT_HOLD if level > 0 else 0):
-      return 0
-    red = OVER_LIMIT_RED * (1.0 if ui_state.is_metric else KM_TO_MILE)
-    if camera and (over > OVER_LIMIT_AMBER or level > 1):
-      return 2
-    return 2 if over >= red - (OVER_LIMIT_HOLD if level > 1 else 0) else 1
+  def _over_limit_next(was: bool, over: float, camera: bool) -> bool:
+    """Well over the limit; at an enforcement camera any real excess counts. Once set it holds a little below."""
+    line = OVER_LIMIT_CAMERA if camera else OVER_LIMIT_RED * (1.0 if ui_state.is_metric else KM_TO_MILE)
+    return over >= line - (OVER_LIMIT_HOLD if was else 0)
 
   def _cruise_text(self) -> str:
     if self._engaged and self.is_cruise_set:
@@ -766,8 +761,8 @@ class HudRenderer(Widget):
       return str(int(round(set_speed)))
     return "--"
 
-  def _override_chip(self) -> tuple[str, str, rl.Color, bool] | None:
-    """(reason, speed, fill, white ink) for the solid pill beside SET, or None."""
+  def _override_chip(self) -> tuple[str, str, rl.Color] | None:
+    """(reason, speed, colour) while another speed than the set one is driven, or None."""
     ov = self._set_speed_override.compute(ui_state.sm, float(self.set_speed))
     if not ov.active:
       return None
@@ -778,97 +773,92 @@ class HudRenderer(Widget):
     if self._debug_speed_panel:
       label, value = "vturn", "111"
     label = OVERRIDE_LABELS.get(label.lower(), label.upper())
-    return label, value, OVERRIDE_COLORS.get(mode, hs.LIVE_GREEN), mode == 3
+    return label, value, OVERRIDE_COLORS.get(mode, hs.SET_GREEN)
 
-  # ---- drive block (bottom-left): gears, speed, limit sign over the set speed, gap and mode -------
+  # ---- drive block (bottom-left): speed, set speed and limit sign on one line, gear, mode and gap under it -------
 
   def _draw_drive_card(self, rect: rl.Rectangle) -> None:
     t = self._type
     x = rect.x + M_X
-    y = rect.y + rect.height - M_BOTTOM - DRIVE_H
-    foot = y + DRIVE_H
-    # No card: one shade that leaves the corner of the screen darkest and fades out into the road.
-    hs.scrim(x + 190, foot - 110, 760, 420, 215)
-    hs.panels.append((x, y, DRIVE_W, DRIVE_H))
-    hs.zones["drive"] = (x, y, DRIVE_W, DRIVE_H)
+    foot = rect.y + rect.height - FOOT_Y
+    base = foot - FOOT_CAP - ROW_GAP
+    hs.corner_shade(rect.x, rect.y + rect.height, CORNER_W, CORNER_H, CORNER_ALPHA)
 
     cruise_text = self._cruise_text()
     self._update_cruise_speed_animation(cruise_text)
     engaged = cruise_text != "--"
     limit, camera = self._limit_state()
-    sign_x = x + SIGN_X
 
-    # Gears: the one engaged stands out; a manual step or a sport gear takes the place of D.
-    gear = self._get_gear_text()
-    for i, name in enumerate(("P", "R", "N", gear if gear not in ("P", "R", "N") else "D")):
-      on = name == gear
-      t.draw_mid(name, x + GEAR_X + i * GEAR_PITCH, y + GEAR_MID, GEAR_SIZE if on else 46,
-                 hs.TEXT if on else hs.with_alpha(hs.TEXT, 120), hs.BOLD if on else hs.SEMI, align=0.5, shadow=True)
-
-    chip = self._override_chip()
-    if chip is not None:
-      label, value, fill, white = chip
-      ink = hs.TEXT if white else hs.INK
-      mid, limit_x = y + GEAR_MID, sign_x - SIGN_R - 16
-      for label_size, value_size, chip_h, pad in ((CHIP_LABEL_SIZE, CHIP_SIZE, CHIP_H, 28), (42, 48, 68, 22)):  # noqa: B007 (drawn below)
-        value_w = t.width(value, value_size, hs.BOLD)
-        label_w = t.width(label, label_size, hs.BOLD) + 12 if label else 0.0
-        if x + CHIP_X + label_w + value_w + 2 * pad <= limit_x:
-          break
-      else:
-        label, label_w = "", 0.0
-      cx = x + CHIP_X
-      hs.card(cx, mid - chip_h / 2, label_w + value_w + 2 * pad, chip_h, fill, chip_h / 2, None)
-      if label:
-        t.draw_mid(label, cx + pad, mid, label_size, ink, hs.BOLD)
-      t.draw_mid(value, cx + pad + label_w, mid, value_size, ink, hs.BOLD)
-
-    # Speed: amber a little over the limit, red well over it or over a camera's limit. One size for every speed, fitted
-    # to three digits beside the dial, so the figure never jumps at 100 or when a sign appears.
+    # Every figure stands in a room for its number of digits, so nothing shifts while the speed counts. The speed gives
+    # the room of its third digit back only well under 100, and the line shrinks as one when it would reach the path.
     speed_text = "123" if self._debug_speed_panel else str(int(round(self.speed)))
-    room = SIGN_X - hs.DIAL_R - 22
-    size = SPEED_SIZE * min(1.0, max(0.6, room / t.width("0" * max(3, len(speed_text)), SPEED_SIZE, hs.BOLD, -9.0)))
+    self._wide_speed = int(speed_text) >= (WIDE_SPEED_HOLD if self._wide_speed else 100)
+    speed_room = self._figure_width("100" if self._wide_speed else "00", SPEED_CAP)
+    set_room = self._figure_width("100" if len(cruise_text) > 2 else "00", SET_CAP)
+    k = min(1.0, ROW_W / (speed_room + SET_GAP + set_room + SIGN_GAP + SPEED_CAP))
+    speed_cap, set_cap, sign_r = SPEED_CAP * k, SET_CAP * k, SPEED_CAP * k / 2
+
     self._over_limit = self._over_limit_next(self._over_limit, round(self.speed) - limit if limit > 0 else 0, camera)
-    speed_color = (hs.TEXT, hs.AMBER, hs.WARN_RED)[self._over_limit]
-    t.draw(speed_text, x - 4, y + SPEED_BASE, size, speed_color, hs.BOLD, shadow=True, spacing=-9 * size / SPEED_SIZE)
+    self._draw_figure(speed_text, x - 7, base, speed_cap, hs.WARN_RED if self._over_limit else hs.TEXT)
 
+    # Set speed: the colour of the driving path, a quiet dash while cruise is off.
+    set_x = x + speed_room * k + SET_GAP * k
+    if engaged:
+      set_w = self._draw_figure(cruise_text, set_x, base, set_cap, hs.SET_GREEN)
+    else:
+      set_w = SET_DASH_W
+      hs.tile(round(set_x), round(base - set_cap / 2 - 6), SET_DASH_W, 12, 6, (hs.SET_OFF,), 0)
+    self._set_anchor = (set_x + set_w / 2, base, set_cap / hs.INTER_CAP)
+
+    right = set_x + set_w
     if limit > 0:
-      hs.regulatory_sign(sign_x, y + SIGN_Y, str(limit), t, SIGN_R)
-      hs.panels.append((sign_x - SIGN_R, y + SIGN_Y - SIGN_R, 2 * SIGN_R, 2 * SIGN_R))  # it stands out of the block's top
+      hs.regulatory_sign(right + SIGN_GAP * k + sign_r, base - sign_r, str(limit), t, sign_r)
+      right += SIGN_GAP * k + 2 * sign_r
 
-    # Set speed: a dial that fills up to our own speed, grey while we do not drive.
-    share = self.speed / max(1, int(cruise_text)) if engaged else None
-    self._set_anchor = (sign_x, *hs.set_speed_dial(sign_x, y + SET_MID, cruise_text, t, share))
-
-    # Foot row: following gap and driving mode.
-    mid = foot - 22
-    self._draw_gap_meter(x + GAP_LEFT, x + GAP_RIGHT, mid, self._get_cruise_gap(), self._cruise_gap_levels)
+    # Small row, under the speed: gear, driving mode and following gap.
+    mid = foot - FOOT_CAP / 2
+    size = FOOT_CAP / hs.INTER_CAP
+    cx = x + 2
+    cx += t.draw(self._get_gear_text(), cx, foot, size, hs.TEXT, hs.BOLD, shadow=True) + FOOT_GAP
     mode_text, mode_color = self._get_driving_mode_text_and_color()
     if self._debug_speed_panel:
       mode_text, mode_color = "safe", hs.AMBER
     if mode_text:
-      t.draw_mid(mode_text, x + GAP_RIGHT + 28, mid, STATUS_SIZE, mode_color, hs.BOLD, shadow=True)
+      cx += t.draw_mid(mode_text, cx, mid, STATUS_SIZE, mode_color, hs.BOLD, shadow=True) + FOOT_GAP
+    self._draw_gap_meter(cx, x + speed_room * k - 8, mid, self._get_cruise_gap(), self._cruise_gap_levels)
+
+    # Why another speed is being driven: under the set speed it replaces.
+    chip = self._override_chip()
+    if chip is not None:
+      label, value, color = chip
+      room = x + ROW_W - set_x - 4
+      label_w = t.width(label, STATUS_SIZE, hs.BOLD) + 14 if label else 0.0
+      if label_w + t.width(value, size, hs.BOLD) > room:
+        label, label_w = "", 0.0
+      if label:
+        t.draw_mid(label, set_x + 4, mid, STATUS_SIZE, color, hs.BOLD, shadow=True)
+      right = max(right, set_x + 4 + label_w + t.draw(value, set_x + 4 + label_w, foot, size, color, hs.BOLD, shadow=True))
+
+    box = (x, base - speed_cap, right - x, foot - base + speed_cap)
+    hs.panels.append(box)
+    hs.zones["drive"] = box
+
+  def _figure_width(self, text: str, cap: float) -> float:
+    size = cap / hs.INTER_CAP
+    return self._type.width(text, size, hs.SEMI, FIGURE_TRACK * size)
+
+  def _draw_figure(self, text: str, x: float, base: float, cap: float, color: rl.Color) -> float:
+    """A large figure by its height on the screen."""
+    size = cap / hs.INTER_CAP
+    return self._type.draw(text, x, base, size, color, hs.SEMI, shadow=True, spacing=FIGURE_TRACK * size)
 
   @staticmethod
   def _draw_gap_meter(x0: float, x1: float, cy: float, gap: int, levels: int) -> None:
-    """Following gap as a level meter read left to right, from us to the lead car seen from behind: one pill per
-    level the gap button cycles, lit up to the selected gap."""
-    # Lead car: cabin with a dark rear window over a body with two tail lights.
-    cx = x1 - GAP_CAR_W / 2
-    body = cy - 6.0
-    hs.quad((cx - 14.0, cy - 21.0), (cx + 14.0, cy - 21.0), (cx + 21.0, body), (cx - 21.0, body), hs.TEXT)
-    hs.quad((cx - 10.5, cy - 17.5), (cx + 10.5, cy - 17.5), (cx + 15.5, body - 1.5), (cx - 15.5, body - 1.5), GAP_GLASS)
-    hs.card(cx - GAP_CAR_W / 2, body - 1.0, GAP_CAR_W, 19.0, hs.TEXT, 6.0, None)
-    for lx in (cx - GAP_CAR_W / 2 + 4.0, cx + GAP_CAR_W / 2 - 15.0):
-      hs.card(lx, body + 4.0, 11.0, 5.0, hs.WARN_RED, 2.5, None)
-    for wx in (cx - GAP_CAR_W / 2 + 5.0, cx + GAP_CAR_W / 2 - 15.0):
-      hs.card(wx, body + 17.0, 10.0, 7.0, hs.TEXT, 2.5, None)
-    # Level pills between us and the lead.
-    span = x1 - GAP_CAR_W - 18.0 - x0
-    seg = (span - GAP_SEG_GAP * (levels - 1)) / levels
+    """Following gap: one upright bar per level the gap button cycles, lit up to the selected gap."""
+    w = min(GAP_BAR_W, (x1 - x0 - GAP_BAR_GAP * (levels - 1)) / levels)
     for i in range(levels):
-      color = hs.TEXT if i < gap else hs.with_alpha(hs.TEXT, 50)
-      hs.card(x0 + i * (seg + GAP_SEG_GAP), cy - GAP_SEG_H / 2, seg, GAP_SEG_H, color, GAP_SEG_H / 2, None)
+      hs.tile(round(x0 + i * (w + GAP_BAR_GAP)), cy - GAP_BAR_H / 2, round(w), GAP_BAR_H, GAP_BAR_R,
+              (hs.TEXT if i < gap else hs.GAP_OFF,), 0)
 
   def _update_cruise_speed_animation(self, cruise_text: str) -> None:
     if self._cruise_speed_text_last != cruise_text:
@@ -894,7 +884,7 @@ class HudRenderer(Widget):
     size = set_size + (CRUISE_SPEED_ANIMATION_START_SIZE - set_size) * t
 
     self._type.draw(self._cruise_speed_animation_text, target_x + (start_x - target_x) * t,
-                    target_y + (start_y - target_y) * t, size, hs.LIVE_GREEN, hs.SEMI, align=0.5, shadow=True)
+                    target_y + (start_y - target_y) * t, size, hs.SET_GREEN, hs.SEMI, align=0.5, shadow=True)
 
   def _right_column_top(self, rect: rl.Rectangle) -> float:
     """Top of the next capsule in the right-hand column, under the tyre card and whatever already stacked there."""
@@ -924,7 +914,7 @@ class HudRenderer(Widget):
     tyres = hs.zones.get("tpms")
     x, top = right - SYS_W, (tyres[1] + tyres[3] if tyres is not None else self._right_column_top(rect))
     if tyres is None:
-      hs.scrim(x + SYS_W / 2 + 50, top + h / 2 - 20, 390, h * 1.1, 190)
+      self._side_shade(rect, top + h)
     box = (x, top, SYS_W, h)
     hs.top_boxes.append(box)
     hs.zones["status"] = box
@@ -981,7 +971,7 @@ class HudRenderer(Widget):
     hi = tpms[0] - 24 if tpms is not None else rect.x + rect.width
     pad, sep = 48.0, 32.0
     am_pm_w = t.width(self._am_pm_text, DATE_SIZE, hs.BOLD) + AM_PM_GAP if clock else 0.0
-    clock_w = am_pm_w + t.width(clock, CLOCK_SIZE, hs.BOLD) if clock else 0.0
+    clock_w = am_pm_w + t.width(clock, CLOCK_SIZE, hs.SEMI) if clock else 0.0
     date_w = t.width(date, DATE_SIZE, hs.SEMI) if date else 0.0
     w = pad * 2 + clock_w + date_w + (sep if clock and date else 0.0)
     if clock and date and w > hi - lo:
@@ -991,12 +981,11 @@ class HudRenderer(Widget):
     cx = min(max(rect.x + rect.width / 2, lo + w / 2), hi - w / 2)
     x, top = cx - w / 2, rect.y + M_TOP
     mid = top + CLOCK_H / 2
-    hs.scrim(cx, mid, w * 0.85, CLOCK_H * 1.05, 175)
     x += pad
     if clock:
       t.draw(self._am_pm_text, x, mid + DATE_SIZE * 0.39, DATE_SIZE, hs.TEXT, hs.BOLD, shadow=True)
       x += am_pm_w
-      x += t.draw(clock, x, mid + CLOCK_SIZE * hs.INTER_CAP / 2, CLOCK_SIZE, hs.TEXT, hs.BOLD, shadow=True)
+      x += t.draw(clock, x, mid + CLOCK_SIZE * hs.INTER_CAP / 2, CLOCK_SIZE, hs.TEXT, hs.SEMI, shadow=True)
       if date:
         x += sep
     if date:
@@ -1084,6 +1073,10 @@ class HudRenderer(Widget):
       return '  -'
     return f'{round(tpms):.0f}'
 
+  @staticmethod
+  def _side_shade(rect: rl.Rectangle, bottom: float) -> None:
+    hs.corner_shade(rect.x + rect.width, rect.y, SIDE_SHADE_W, (bottom - rect.y) * 2.0, 185, right=True, top=True)
+
   def _draw_tpms(self, rect: rl.Rectangle, top: bool) -> None:
     if self._show_tpms not in ((1, 3) if top else (2, 3)):
       return
@@ -1106,8 +1099,10 @@ class HudRenderer(Widget):
       y = bottom - STACK_GAP - TPMS_H
     # On top, the links and device readings stand in the same card, under the tyres.
     foot = self._system_height() if top else 0
-    hs.scrim(x + TPMS_W / 2 + 50, y + (TPMS_H + foot) / 2 - 20, 390, (TPMS_H + foot) * 0.85, 190)
-    if not top:
+    if top:
+      self._side_shade(rect, y + TPMS_H + foot)
+    else:
+      hs.scrim(x + TPMS_W / 2 + 50, y + TPMS_H / 2 - 20, 390, TPMS_H * 0.85, 190)
       hs.panels.append((x, y, TPMS_W, TPMS_H))
     lows = tuple(self._get_tpms_color(value) == COLORS.TPMS_LOW for value in values)
     self._draw_tpms_car(x + TPMS_W / 2 + TPMS_SHIFT, y + TPMS_H / 2, lows)
@@ -1356,7 +1351,7 @@ class HudRenderer(Widget):
     for i, (text, number) in enumerate(runs):
       if i:
         width += 12 if number else 6  # unit hugs its figure; the next figure gets air
-      width += t.width(text, TRIP_SIZE, hs.BOLD, -1.0) if number else t.width(text, TRIP_UNIT_SIZE, hs.BOLD)
+      width += t.width(text, TRIP_SIZE, hs.SEMI, -1.0) if number else t.width(text, TRIP_UNIT_SIZE, hs.BOLD)
     return width
 
   def _draw_trip(self, rect: rl.Rectangle, info: dict) -> None:
@@ -1375,7 +1370,7 @@ class HudRenderer(Widget):
     right = rect.x + rect.width - M_X
     y = rect.y + rect.height - M_BOTTOM - h
     x = right - w
-    hs.scrim(right - w * 0.42, y + h * 0.75, w * 0.82, 270, 205)
+    hs.corner_shade(rect.x + rect.width, rect.y + rect.height, w * 1.5, (h + M_BOTTOM) * 2.0, 190, right=True)
     hs.panels.append((x, y, w, h))
     hs.zones["trip"] = (x, y, w, h)
 
@@ -1393,7 +1388,7 @@ class HudRenderer(Widget):
         if j:
           cx += 12 if number else 6
         if number:
-          cx += t.draw(text, cx, base, TRIP_SIZE, hs.TEXT, hs.BOLD, shadow=True, spacing=-1.0)
+          cx += t.draw(text, cx, base, TRIP_SIZE, hs.TEXT, hs.SEMI, shadow=True, spacing=-1.0)
         else:
           cx += t.draw(text, cx, base, TRIP_UNIT_SIZE, hs.TEXT, hs.BOLD, shadow=True)
       tx += col_w + TRIP_COL_GAP

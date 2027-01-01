@@ -461,6 +461,9 @@ WHITE = rgba(255, 255, 255)
 NAV = rgba(43, 155, 255)
 DRIVE_BLUE = rgba(38, 104, 246)
 LIVE_GREEN = rgba(52, 199, 89)
+SET_GREEN = rgba(64, 214, 112)  # set speed: the green of the driving path, a step brighter to read on it
+SET_OFF = rgba(150, 153, 158)
+GAP_OFF = rgba(104, 107, 112)
 WARN_RED = rgba(255, 69, 58)
 PROMPT_AMBER = rgba(255, 159, 10)
 LABEL_AMBER = rgba(255, 179, 64)
@@ -753,6 +756,44 @@ def scrim(cx: float, cy: float, rx: float, ry: float, alpha: int) -> None:
                       rl.Vector2(0, 0), 0.0, rgba(255, 255, 255, alpha))
 
 
+_corner_tex: "rl.Texture | None" = None
+
+
+def _corner_texture() -> rl.Texture:
+  """Shade for a corner of the camera image, baked once: even behind the type, then a smooth fall to nothing that ends
+  before the far edges, so neither a blob nor an edge shows on a bright road."""
+  global _corner_tex
+  if _corner_tex is None:
+    n = 160
+    axis = (np.arange(n, dtype=np.float32) + 0.5) / n
+    d = np.clip(((axis[None, :] ** 2.6 + axis[::-1, None] ** 2.6) ** (1 / 2.6) - 0.42) / 0.56, 0.0, 1.0)
+    alpha = 1.0 - d * d * (3.0 - 2.0 * d)
+    pixels = np.zeros((n, n, 4), dtype=np.uint8)
+    pixels[..., 3] = np.clip(alpha * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    image = rl.gen_image_color(n, n, rl.Color(0, 0, 0, 0))
+    rl.ffi.memmove(image.data, pixels.tobytes(), pixels.nbytes)
+    _corner_tex = rl.load_texture_from_image(image)
+    rl.unload_image(image)
+    rl.set_texture_filter(_corner_tex, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+    rl.set_texture_wrap(_corner_tex, rl.TextureWrap.TEXTURE_WRAP_CLAMP)  # else the far edges show as thin lines
+  return _corner_tex
+
+
+def corner_shade(x: float, y: float, w: float, h: float, alpha: int, right: bool = False, top: bool = False) -> None:
+  """Shade in the corner (x, y) of the view, the bottom left one unless told otherwise."""
+  tex = _corner_texture()
+  source = rl.Rectangle(0, 0, -tex.width if right else tex.width, -tex.height if top else tex.height)
+  rl.draw_texture_pro(tex, source, rl.Rectangle(x - w if right else x, y if top else y - h, w, h),
+                      rl.Vector2(0, 0), 0.0, rgba(255, 255, 255, alpha))
+
+
+def top_shade(x: float, y: float, w: float, h: float, alpha: int) -> None:
+  """The corner shade's own fall, stretched along the whole top edge: even behind the clock, without a blob."""
+  tex = _corner_texture()
+  rl.draw_texture_pro(tex, rl.Rectangle(0, 0, 1, -tex.height), rl.Rectangle(x, y, w, h), rl.Vector2(0, 0), 0.0,
+                      rgba(255, 255, 255, alpha))
+
+
 def hgradient_line(x: float, y: float, w: float, h: float, color: rl.Color) -> None:
   """A line that fades in from both ends."""
   half = int(w / 2)
@@ -913,104 +954,6 @@ def regulatory_sign(cx: float, cy: float, value: str, type_: Type, radius: float
   rl.draw_texture(tex, cx - tex.width // 2, cy - tex.height // 2, WHITE)
   size = radius * (SIGN_SIZE_3 if len(value) >= 3 else SIGN_SIZE)
   type_.draw(value, cx, cy + size * INTER_CAP / 2.0, size, SIGN_INK, BOLD, align=0.5, spacing=-0.03 * size)
-
-
-DIAL_R = 109.0  # outer edge of the set speed dial
-_DIAL_W = 14.0
-_DIAL_START = 135.0  # the ring runs clockwise over 270 degrees and is open at the bottom, where the wheel stands
-_DIAL_SWEEP = 270
-_DIAL_N = 244
-_DIAL_TRACK = rgba(70, 72, 76)
-
-
-class _Dial:
-  """Set speed dial: a dark face, a ring filled up to our own speed and a steering wheel in its opening.
-
-  Drawn with circles and rings its edges are stepped, so it is one texture. Only the ring's pixels are mixed again,
-  and only when the fill moves by a degree or cruise is switched."""
-
-  def __init__(self):
-    self._tex: rl.Texture | None = None
-    self._key: int | None = None
-    axis = np.arange(_DIAL_N, dtype=np.float32) + 0.5 - _DIAL_N / 2
-    x, y = np.meshgrid(axis, axis)
-    d = np.hypot(x, y)
-    mid = DIAL_R - _DIAL_W / 2
-    # Degrees along the ring; the round end before its start counts as negative.
-    turn = (np.degrees(np.arctan2(y, x)) - _DIAL_START) % 360.0
-    turn = np.where(turn > 315.0, turn - 360.0, turn)
-    off = np.where((turn >= 0.0) & (turn <= _DIAL_SWEEP), np.abs(d - mid), np.inf)
-    for angle in (_DIAL_START, _DIAL_START + _DIAL_SWEEP):
-      px, py = polar(0.0, 0.0, mid, angle)
-      off = np.minimum(off, np.hypot(x - px, y - py))
-    ring = np.clip(_DIAL_W / 2 + 0.5 - off, 0.0, 1.0)
-    wy = y - 84.0
-    rim = np.hypot(x, wy)
-    bar = np.maximum(np.abs(wy), np.abs(x) - 19.0)
-    post = np.maximum(np.abs(x), np.maximum(-wy, wy - 19.0))
-    wheel = np.clip(0.5 - np.minimum.reduce([np.abs(rim - 19.5) - 2.5, rim - 5.3, bar - 2.5, post - 2.5]), 0.0, 1.0)
-    face = np.zeros((_DIAL_N, _DIAL_N, 4), dtype=np.float32)
-    face[..., 3] = 0.72 * np.clip(1.0 - (d - DIAL_R) / 12.0, 0.0, 1.0) ** 2
-    self._off = self._pixels(face, (ring, _DIAL_TRACK), (wheel, with_alpha(TEXT, 130)))
-    self._empty = self._pixels(face, (ring, _DIAL_TRACK), (wheel, TEXT))
-    full = self._pixels(face, (ring, LIVE_GREEN), (wheel, TEXT))
-    self._at = np.nonzero(ring > 0.0)
-    self._turn, self._x, self._y = turn[self._at], x[self._at], y[self._at]
-    self._from = self._empty[self._at].astype(np.float32) + 0.5
-    self._step = full[self._at].astype(np.float32) - self._empty[self._at]
-
-  @staticmethod
-  def _pixels(face: np.ndarray, *layers) -> np.ndarray:
-    out = face.copy()
-    for cover, color in layers:
-      a = (cover * (color.a / 255.0))[..., None]
-      alpha = a + out[..., 3:] * (1.0 - a)
-      ink = np.array([color.r, color.g, color.b], dtype=np.float32) / 255.0
-      out[..., :3] = (ink * a + out[..., :3] * out[..., 3:] * (1.0 - a)) / np.maximum(alpha, 1e-6)
-      out[..., 3:] = alpha
-    return np.ascontiguousarray((out * 255.0 + 0.5).astype(np.uint8))
-
-  def pixels(self, sweep: int) -> np.ndarray:
-    """The dial with the ring filled over `sweep` degrees, less than 0 = cruise off."""
-    if sweep <= 0:
-      return self._off if sweep < 0 else self._empty
-    px, py = polar(0.0, 0.0, DIAL_R - _DIAL_W / 2, _DIAL_START + sweep)
-    fill = np.clip(_DIAL_W / 2 + 0.5 - np.hypot(self._x - px, self._y - py), 0.0, 1.0)
-    fill[self._turn <= sweep] = 1.0
-    out = self._empty.copy()
-    out[self._at] = (self._from + self._step * fill[:, None]).astype(np.uint8)
-    return out
-
-  def texture(self, share: "float | None") -> rl.Texture:
-    key = -1 if share is None else round(_DIAL_SWEEP * min(1.0, max(0.0, share)))
-    if self._tex is None:
-      image = rl.gen_image_color(_DIAL_N, _DIAL_N, rl.Color(0, 0, 0, 0))
-      self._tex = rl.load_texture_from_image(image)
-      rl.unload_image(image)
-      rl.set_texture_filter(self._tex, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
-    if key != self._key:
-      pixels = self.pixels(key)  # held here: the cast does not keep the array alive
-      rl.update_texture(self._tex, rl.ffi.cast("void *", rl.ffi.from_buffer(pixels)))
-      self._key = key
-    return self._tex
-
-
-_dials: list[_Dial] = []  # made at the first drive screen
-
-
-def set_speed_dial(cx: float, cy: float, value: str, type_: Type, share: "float | None") -> tuple[float, float]:
-  """Set speed inside a ring that fills up to our own speed (`share` of it, None while we do not drive).
-
-  Returns baseline and size of the figure."""
-  if not _dials:
-    _dials.append(_Dial())
-  tex = _dials[0].texture(share)
-  cx, cy = round(cx), round(cy)  # whole pixels keep the edges as they were made
-  rl.draw_texture_ex(tex, rl.Vector2(cx - tex.width // 2, cy - tex.height // 2), 0.0, 1.0, WHITE)
-  size = 112.0 if len(value) >= 3 else 134.0
-  base = cy + size * INTER_CAP / 2.0
-  type_.draw(value, cx, base, size, with_alpha(TEXT, 130) if share is None else TEXT, BOLD, align=0.5, spacing=-0.03 * size)
-  return base, size
 
 
 def quad(a, b, c, d, color: rl.Color) -> None:
