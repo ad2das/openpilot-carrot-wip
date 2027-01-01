@@ -42,8 +42,7 @@ GAP_SEG_H = 20.0
 GAP_SEG_GAP = 8.0
 GAP_CAR_W = 54.0
 GAP_GLASS = hs.rgba(30, 33, 40, 255)
-SET_SIZE = 72         # set speed under the limit sign
-SET_WHEEL = 52
+SET_MID = 268         # middle of the set speed dial under the limit sign
 GEAR_MID = 34         # top row: gears, then the reason for a lower speed
 GEAR_PITCH = 58
 GEAR_X = 16
@@ -56,12 +55,9 @@ SPEED_BASE = 286
 OVER_LIMIT_AMBER = 2  # shown speed more than this over the limit turns amber
 OVER_LIMIT_RED = 10  # km/h over the limit that turns it red
 OVER_LIMIT_HOLD = 2  # a colour stays while within this much below its threshold: cruising at limit + 10 must not flicker
-SIGN_R = 98
+SIGN_R = 84
 SIGN_X = 620
-SIGN_Y = 172
-LIGHT_W = 150        # traffic light: a horizontal capsule above the sign, so the sign never moves
-LIGHT_H = 62
-LIGHT_MID = 28
+SIGN_Y = 57
 STATUS_SIZE = 50
 GEAR_SIZE = 54
 NAV_W_MIN = 540
@@ -273,7 +269,7 @@ class HudRenderer(Widget):
     self._camera_dist_held: tuple[tuple, int, float] | None = None  # (camera key, shown metres, when)
     self._progress_start = NAV_PROGRESS_SPAN
     self._progress_last = 0
-    self._set_anchor = (0.0, 0.0)
+    self._set_anchor = (0.0, 0.0, 0.0)  # middle, baseline and size of the set speed
 
     # c3-wip cruise-speed animation: center popup -> left Carrot HUD target.
     self._cruise_speed_text_last = ""
@@ -690,25 +686,11 @@ class HudRenderer(Widget):
     return has_route
 
 
-  def _get_traffic_state(self) -> int:
-    try:
-      return int(ui_state.sm["carrotMan"].trafficState)
-    except Exception:
-      return 0
-
-
   def _tlv_top_exit(self) -> bool:
     try:
       return bool(ui_state.sm["carrotMan"].tlvTopExit)
     except Exception:
       return False
-
-
-  def _get_traffic_state_carrot(self) -> int:
-    try:
-      return int(ui_state.sm["longitudinalPlan"].trafficState)
-    except Exception:
-      return 0
 
 
   def _get_speed_limit_info(self) -> tuple[int, int, int]:
@@ -776,15 +758,6 @@ class HudRenderer(Widget):
       return 2
     return 2 if over >= red - (OVER_LIMIT_HOLD if level > 1 else 0) else 1
 
-  def _traffic_light(self) -> str | None:
-    traffic_state = self._get_traffic_state()
-    traffic_state_carrot = self._get_traffic_state_carrot()
-    if traffic_state == 1 or traffic_state_carrot == 1:
-      return "red"
-    if traffic_state == 2 or traffic_state_carrot == 2:
-      return "green"
-    return None
-
   def _cruise_text(self) -> str:
     if self._engaged and self.is_cruise_set:
       set_speed = float(self.set_speed)
@@ -823,7 +796,6 @@ class HudRenderer(Widget):
     self._update_cruise_speed_animation(cruise_text)
     engaged = cruise_text != "--"
     limit, camera = self._limit_state()
-    light = self._traffic_light()
     sign_x = x + SIGN_X
 
     # Gears: the one engaged stands out; a manual step or a sport gear takes the place of D.
@@ -837,7 +809,7 @@ class HudRenderer(Widget):
     if chip is not None:
       label, value, fill, white = chip
       ink = hs.TEXT if white else hs.INK
-      mid, limit_x = y + GEAR_MID, sign_x - LIGHT_W / 2 - 16
+      mid, limit_x = y + GEAR_MID, sign_x - SIGN_R - 16
       for label_size, value_size, chip_h, pad in ((CHIP_LABEL_SIZE, CHIP_SIZE, CHIP_H, 28), (42, 48, 68, 22)):  # noqa: B007 (drawn below)
         value_w = t.width(value, value_size, hs.BOLD)
         label_w = t.width(label, label_size, hs.BOLD) + 12 if label else 0.0
@@ -852,9 +824,9 @@ class HudRenderer(Widget):
       t.draw_mid(value, cx + pad + label_w, mid, value_size, ink, hs.BOLD)
 
     # Speed: amber a little over the limit, red well over it or over a camera's limit. One size for every speed, fitted
-    # to three digits beside the sign, so the figure never jumps at 100 or when a sign appears.
+    # to three digits beside the dial, so the figure never jumps at 100 or when a sign appears.
     speed_text = "123" if self._debug_speed_panel else str(int(round(self.speed)))
-    room = SIGN_X - SIGN_R - 22
+    room = SIGN_X - hs.DIAL_R - 22
     size = SPEED_SIZE * min(1.0, max(0.6, room / t.width("0" * max(3, len(speed_text)), SPEED_SIZE, hs.BOLD, -9.0)))
     self._over_limit = self._over_limit_next(self._over_limit, round(self.speed) - limit if limit > 0 else 0, camera)
     speed_color = (hs.TEXT, hs.AMBER, hs.WARN_RED)[self._over_limit]
@@ -862,23 +834,11 @@ class HudRenderer(Widget):
 
     if limit > 0:
       hs.regulatory_sign(sign_x, y + SIGN_Y, str(limit), t, SIGN_R)
-    if light:
-      ly, light_x = y + LIGHT_MID, sign_x - LIGHT_W / 2
-      hs.card(light_x, ly - LIGHT_H / 2, LIGHT_W, LIGHT_H, hs.rgba(0, 0, 0, 225), LIGHT_H / 2, None)
-      for cx, color, on in ((light_x + LIGHT_W * 0.28, hs.WARN_RED, light == "red"),
-                            (light_x + LIGHT_W * 0.72, hs.LIVE_GREEN, light == "green")):
-        if on:
-          hs.glow(cx, ly, 50, hs.with_alpha(color, 150))
-        hs.dot(cx, ly, 21, color if on else hs.with_alpha(color, 46))
+      hs.panels.append((sign_x - SIGN_R, y + SIGN_Y - SIGN_R, 2 * SIGN_R, 2 * SIGN_R))  # it stands out of the block's top
 
-    # Set speed: a wheel and the figure in the same white as everything else, quieter while we do not drive.
-    mid = foot - 24
-    ink = hs.TEXT if engaged else hs.with_alpha(hs.TEXT, 130)
-    number_w = t.width(cruise_text, SET_SIZE, hs.BOLD)
-    start = sign_x - (SET_WHEEL + 14 + number_w) / 2
-    hs.wheel(start + SET_WHEEL / 2, mid, SET_WHEEL, ink)
-    t.draw_mid(cruise_text, start + SET_WHEEL + 14, mid, SET_SIZE, ink, hs.BOLD, shadow=True)
-    self._set_anchor = (start + SET_WHEEL + 14 + number_w / 2, mid + SET_SIZE * hs.INTER_CAP / 2)
+    # Set speed: a dial that fills up to our own speed, grey while we do not drive.
+    share = self.speed / max(1, int(cruise_text)) if engaged else None
+    self._set_anchor = (sign_x, *hs.set_speed_dial(sign_x, y + SET_MID, cruise_text, t, share))
 
     # Foot row: following gap and driving mode.
     mid = foot - 22
@@ -930,8 +890,8 @@ class HudRenderer(Widget):
 
     start_x = rect.x + rect.width / 2.0
     start_y = rect.y + rect.height - 400.0
-    target_x, target_y = self._set_anchor
-    size = SET_SIZE + (CRUISE_SPEED_ANIMATION_START_SIZE - SET_SIZE) * t
+    target_x, target_y, set_size = self._set_anchor
+    size = set_size + (CRUISE_SPEED_ANIMATION_START_SIZE - set_size) * t
 
     self._type.draw(self._cruise_speed_animation_text, target_x + (start_x - target_x) * t,
                     target_y + (start_y - target_y) * t, size, hs.LIVE_GREEN, hs.SEMI, align=0.5, shadow=True)
@@ -1060,7 +1020,7 @@ class HudRenderer(Widget):
     x, top = cx - w / 2, rect.y + M_TOP
     mid = top + CLOCK_H / 2
     hs.chip(x, top, w, CLOCK_H, ring=hs.with_alpha(hs.PROMPT_AMBER, 210), ring_width=3.0)
-    # The same red/green capsule as the drive card, the red lit: the light is still treated as red.
+    # A red/green capsule, the red lit: the light is still treated as red.
     lx = x + pad
     hs.card(lx, mid - TOPX_LAMP_H / 2, TOPX_LAMP_W, TOPX_LAMP_H, hs.rgba(0, 0, 0, 160), TOPX_LAMP_H / 2,
             hs.rgba(255, 255, 255, 46), 1.5)

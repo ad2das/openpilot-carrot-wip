@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+import cffi
+import numpy as np
 import pytest
 
 
@@ -135,9 +137,8 @@ def hud_module(monkeypatch):
   module = importlib.util.module_from_spec(spec)
   monkeypatch.setitem(sys.modules, module_name, module)
   spec.loader.exec_module(module)
-  # Baked shades and the wheel need a GL context and circle primitives the stub raylib does not have.
+  # Baked shades need a GL context the stub raylib does not have.
   monkeypatch.setattr(module.hs, "scrim", lambda *args: None)
-  monkeypatch.setattr(module.hs, "wheel", lambda *args: None)
   return module, fake_ui_state
 
 
@@ -410,7 +411,7 @@ def test_drive_card_uses_one_limit_snapshot_and_keeps_draw_order(hud_module, mon
     return 0, False
 
   monkeypatch.setattr(renderer, "_limit_state", limit_state)
-  monkeypatch.setattr(renderer, "_traffic_light", lambda: calls.append("light"))
+  monkeypatch.setattr(module.hs, "set_speed_dial", lambda cx, cy, value, type_, share: (calls.append("dial"), (0.0, 1.0))[1])
   monkeypatch.setattr(renderer, "_override_chip", lambda: (calls.append("chip"), None)[1])
   monkeypatch.setattr(renderer, "_get_gear_text", lambda: (calls.append("gear"), "D")[1])
   monkeypatch.setattr(renderer, "_get_cruise_gap", lambda: (calls.append("gap"), 3)[1])
@@ -419,8 +420,8 @@ def test_drive_card_uses_one_limit_snapshot_and_keeps_draw_order(hud_module, mon
   renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
 
   assert limit_reads == [True]
-  assert calls == ["cruise", "animation", "limit", "light", "gear", "chip", "gap", "mode"]
-  assert labels == ["P", "R", "N", "D", "40", "--"]  # gears, speed, set speed: no captions, no unit
+  assert calls == ["cruise", "animation", "limit", "gear", "chip", "dial", "gap", "mode"]
+  assert labels == ["P", "R", "N", "D", "40"]  # gears and speed: no captions, no unit
 
 
 @pytest.mark.parametrize("gear, shown", [("D", "PRND"), ("R", "PRND"), ("P", "PRND"), ("S", "PRNS"), ("3", "PRN3")])
@@ -439,13 +440,108 @@ def test_set_speed_is_white_while_driving_and_quiet_while_not(hud_module, monkey
   assert _drive_block_colours(module, monkeypatch, cruise="--")["--"].a < 160
 
 
+@pytest.mark.parametrize("cruise, share", [("100", 0.4), ("30", 40 / 30), ("--", None)])
+def test_dial_fills_up_to_our_own_speed_and_the_popup_lands_on_its_figure(hud_module, monkeypatch, cruise, share):
+  module, _ = hud_module
+  dials = []
+  monkeypatch.setattr(module.hs, "set_speed_dial", lambda cx, cy, value, type_, share: (dials.append((cx, value, share)), (700.0, 112.0))[1])
+  renderer = _drive_block(module, monkeypatch, cruise=cruise)
+  assert dials == [(pytest.approx(10 + module.M_X + module.SIGN_X), cruise, None if share is None else pytest.approx(share))]
+  assert renderer._set_anchor == (dials[0][0], 700.0, 112.0)
+
+
+def _dial(module, monkeypatch):
+  """The real dial over a texture that keeps what was uploaded."""
+  ffi = cffi.FFI()
+  uploads = []
+  n = module.hs._DIAL_N
+  rl = module.hs.rl
+  for name, value in (("gen_image_color", lambda w, h, c: None), ("unload_image", lambda image: None), ("ffi", ffi),
+                      ("load_texture_from_image", lambda image: SimpleNamespace(width=n, height=n)),
+                      ("set_texture_filter", lambda *args: None),
+                      ("TextureFilter", SimpleNamespace(TEXTURE_FILTER_BILINEAR=1)),
+                      ("update_texture", lambda tex, data: uploads.append(
+                        np.frombuffer(ffi.buffer(data, n * n * 4), np.uint8).reshape(n, n, 4).copy()))):
+    monkeypatch.setattr(rl, name, value, raising=False)
+  return module.hs._Dial(), uploads
+
+
+def _ring_pixel(module, image, degrees):
+  """Colour of the ring this far along its 270 degrees."""
+  hs = module.hs
+  x, y = hs.polar(hs._DIAL_N / 2, hs._DIAL_N / 2, hs.DIAL_R - hs._DIAL_W / 2, hs._DIAL_START + degrees)
+  return tuple(int(v) for v in image[int(y), int(x)][:3])
+
+
+@pytest.mark.parametrize("share, filled", [(0.0, 0), (0.2, 54), (0.5, 135), (0.87, 235), (1.0, 270), (1.3, 270)])
+def test_dial_ring_is_green_exactly_up_to_our_speed(hud_module, monkeypatch, share, filled):
+  module, _ = hud_module
+  hs = module.hs
+  dial, uploads = _dial(module, monkeypatch)
+  dial.texture(share)
+  green = (hs.LIVE_GREEN.r, hs.LIVE_GREEN.g, hs.LIVE_GREEN.b)
+  track = (hs._DIAL_TRACK.r, hs._DIAL_TRACK.g, hs._DIAL_TRACK.b)
+  for degrees in range(0, 271, 3):
+    if abs(degrees - filled) > 5:  # the round end reaches 4 degrees further
+      want = green if degrees < filled else track
+      assert np.allclose(_ring_pixel(module, uploads[-1], degrees), want, atol=2), degrees
+  assert (uploads[-1][[0, 0, -1, -1], [0, -1, 0, -1]] == 0).all()  # nothing in the corners
+
+
+def test_dial_is_grey_with_a_quiet_wheel_while_we_do_not_drive(hud_module, monkeypatch):
+  module, _ = hud_module
+  dial, uploads = _dial(module, monkeypatch)
+  dial.texture(None)
+  dial.texture(0.0)
+  off, on = uploads
+  assert all(max(_ring_pixel(module, off, d)) < 80 for d in range(0, 271, 10))
+  hub = (module.hs._DIAL_N // 2 + 84, module.hs._DIAL_N // 2)
+  assert off[hub][:3].max() < 200 < on[hub][:3].min()
+
+
+def test_dial_is_only_sent_again_when_its_ring_moves(hud_module, monkeypatch):
+  module, _ = hud_module
+  dial, uploads = _dial(module, monkeypatch)
+  for share in (0.5, 0.5, 0.5005, 0.4995):
+    dial.texture(share)
+  assert len(uploads) == 1
+  for share in (0.51, 0.51, None, None, 0.51):
+    dial.texture(share)
+  assert len(uploads) == 4
+  for share in (1.0, 1.1, 1.3):  # downhill over the set speed: full and still
+    dial.texture(share)
+  assert len(uploads) == 5
+
+
+@pytest.mark.parametrize("value, width", [("30", 1.02), ("80", 1.02), ("100", 1.42), ("188", 1.42)])
+def test_set_speed_stays_inside_the_ring_and_above_the_wheel(hud_module, monkeypatch, value, width):
+  module, _ = hud_module
+  hs, figures = module.hs, []
+  monkeypatch.setattr(hs, "_dials", [SimpleNamespace(texture=lambda share: SimpleNamespace(width=244, height=244))])
+  monkeypatch.setattr(hs.rl, "draw_texture_ex", lambda *args: None, raising=False)
+  type_ = SimpleNamespace(draw=lambda text, x, base, size, color, *args, **kwargs: figures.append((x, base, size)))
+  assert hs.set_speed_dial(620.0, 300.0, value, type_, 0.5) == figures[0][1:]
+  x, base, size = figures[0]
+  cap = size * hs.INTER_CAP
+  inner = hs.DIAL_R - hs._DIAL_W
+  assert x == 620 and base - cap / 2 == pytest.approx(300)
+  assert (size * width / 2) ** 2 + (cap / 2) ** 2 < inner ** 2
+  assert base + 10 < 300 + 84 - 22
+
+
 def _drive_block_colours(module, monkeypatch, *, gear="D", cruise="--"):
+  monkeypatch.setattr(module.hs, "_dials", [SimpleNamespace(texture=lambda share: SimpleNamespace(width=244, height=244))])
+  monkeypatch.setattr(module.hs.rl, "draw_texture_ex", lambda *args: None, raising=False)
+  return _drive_block(module, monkeypatch, gear=gear, cruise=cruise).drawn
+
+
+def _drive_block(module, monkeypatch, *, gear="D", cruise="--"):
   renderer = object.__new__(module.HudRenderer)
   renderer._debug_speed_panel = False
   renderer.speed = 40.0
   renderer._over_limit = 0
   renderer._cruise_gap_levels = module.GAP_LEVELS_MAX
-  drawn = {}
+  drawn = renderer.drawn = {}
 
   def draw(text, x, y, size, color, *args, **kwargs):
     drawn[text] = color
@@ -455,13 +551,12 @@ def _drive_block_colours(module, monkeypatch, *, gear="D", cruise="--"):
   monkeypatch.setattr(renderer, "_cruise_text", lambda: cruise)
   monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
   monkeypatch.setattr(renderer, "_limit_state", lambda: (0, False))
-  monkeypatch.setattr(renderer, "_traffic_light", lambda: None)
   monkeypatch.setattr(renderer, "_override_chip", lambda: None)
   monkeypatch.setattr(renderer, "_get_gear_text", lambda: gear)
   monkeypatch.setattr(renderer, "_get_cruise_gap", lambda: 3)
   monkeypatch.setattr(renderer, "_get_driving_mode_text_and_color", lambda: ("", module.hs.TEXT))
   renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
-  return drawn
+  return renderer
 
 
 @pytest.mark.parametrize("speed, limit, camera, metric, colour", [
@@ -495,12 +590,12 @@ def test_speed_turns_amber_a_little_over_the_limit_and_red_well_over_it(hud_modu
   monkeypatch.setattr(renderer, "_cruise_text", lambda: "--")
   monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
   monkeypatch.setattr(renderer, "_limit_state", lambda: (limit, camera))
-  monkeypatch.setattr(renderer, "_traffic_light", lambda: None)
   monkeypatch.setattr(renderer, "_override_chip", lambda: None)
   monkeypatch.setattr(renderer, "_get_gear_text", lambda: "D")
   monkeypatch.setattr(renderer, "_get_cruise_gap", lambda: 3)
   monkeypatch.setattr(renderer, "_get_driving_mode_text_and_color", lambda: ("", module.hs.TEXT))
   monkeypatch.setattr(module.hs, "regulatory_sign", lambda *args, **kwargs: None)
+  monkeypatch.setattr(module.hs, "set_speed_dial", lambda *args: (0.0, 1.0))
 
   renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
 
@@ -1165,78 +1260,6 @@ def test_camera_card_hides_speed_bump_xspdtype_22(hud_module, monkeypatch):
   assert renderer._camera_dist_held is None
 
 
-def _drive_card_probe(module, monkeypatch, *, limit, light):
-  """Draw the drive card once and return what the speed/sign/light layout used.
-
-  The text drawer is replaced, so the size passed for the speed numerals is the
-  value under test rather than a rendered result.
-  """
-  renderer = object.__new__(module.HudRenderer)
-  renderer._debug_speed_panel = False
-  renderer.speed = 40.0
-  renderer._over_limit = 0
-  renderer.is_cruise_set = False
-  renderer._engaged = False
-  renderer._cruise_gap_levels = module.GAP_LEVELS_MAX
-
-  probed = {"speed_sizes": [], "sign_x": [], "chip_right": None, "light_rect": None}
-
-  def draw(text, x, y, size, *args, **kwargs):
-    if text == "40":
-      probed["speed_sizes"].append(size)
-    return 20.0
-
-  # Size-proportional metrics: the speed fit must see a real width, otherwise
-  # every branch clamps at the 1.0 ceiling and the shrink is invisible.
-  renderer._type = SimpleNamespace(
-    width=lambda text, size, weight, spacing=0.0: 0.55 * size * len(text),
-    draw=draw,
-    draw_mid=lambda text, *args, **kwargs: 20.0,
-  )
-  monkeypatch.setattr(renderer, "_cruise_text", lambda: "--")
-  monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
-  monkeypatch.setattr(renderer, "_limit_state", lambda: (limit, False))
-  monkeypatch.setattr(renderer, "_traffic_light", lambda: light)
-  monkeypatch.setattr(renderer, "_override_chip",
-                      lambda: ("accel", "50", module.hs.LIVE_GREEN, False))
-  monkeypatch.setattr(renderer, "_get_gear_text", lambda: "D")
-  monkeypatch.setattr(renderer, "_get_cruise_gap", lambda: 3)
-  monkeypatch.setattr(renderer, "_get_driving_mode_text_and_color", lambda: ("", module.hs.TEXT))
-
-  # Record the sign centre and the light capsule. The stub raylib has no
-  # textures, so the real sign is not replayed; only its x matters.
-  real_card = module.hs.card
-
-  def sign(cx, cy, value, type_, radius):
-    probed["sign_x"].append(cx)
-
-  # The light's backing capsule is the only card filled with translucent black,
-  # which identifies it on both the old and the new layout.
-  light_fill = module.hs.rgba(0, 0, 0, 225)
-
-  def card(x, y, w, h, fill=None, *args, **kwargs):
-    if light is not None and fill == light_fill:
-      probed["light_rect"] = (x, y, w, h)
-    return real_card(x, y, w, h, fill, *args, **kwargs)
-
-  monkeypatch.setattr(module.hs, "regulatory_sign", sign)
-  monkeypatch.setattr(module.hs, "card", card)
-  # The stub raylib has no circle primitives; the light's glow and dots are not
-  # under test, only the geometry of the capsule and the chip.
-  monkeypatch.setattr(module.hs, "glow", lambda *a, **k: None)
-  monkeypatch.setattr(module.hs, "dot", lambda *a, **k: None)
-
-  real_draw_mid = renderer._type.draw_mid
-  def draw_mid(text, x, y, size, *args, **kwargs):
-    if text == "50":  # the override chip's value: record its right edge
-      probed["chip_right"] = x + 0.55 * size * len(text)
-    return real_draw_mid(text, x, y, size, *args, **kwargs)
-  renderer._type.draw_mid = draw_mid
-
-  renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
-  return probed
-
-
 def test_limit_sign_is_centred_and_its_figures_stay_inside_the_ring(hud_module, monkeypatch):
   module, _ = hud_module
   hs, discs, figures = module.hs, [], []
@@ -1255,29 +1278,38 @@ def test_limit_sign_is_centred_and_its_figures_stay_inside_the_ring(hud_module, 
     assert (width / 2) ** 2 + (cap / 2) ** 2 < (face - 3) ** 2, text
 
 
-def test_traffic_light_never_resizes_the_speed_or_moves_the_limit_sign(hud_module, monkeypatch):
-  """U2: the light is a capsule in the corner; the sign and speed keep their place and size."""
-  module, _ = hud_module
-  without = _drive_card_probe(module, monkeypatch, limit=60, light=None)
-  with_light = _drive_card_probe(module, monkeypatch, limit=60, light="red")
+@pytest.mark.parametrize("letters", range(1, 13))
+def test_override_chip_stays_left_of_the_limit_sign(hud_module, monkeypatch, letters):
+  module, fake_ui_state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._debug_speed_panel = False
+  renderer.speed = 40.0
+  renderer._over_limit = 0
+  renderer._cruise_gap_levels = module.GAP_LEVELS_MAX
+  signs, chips = [], []
+  renderer._type = SimpleNamespace(
+    width=lambda text, size, weight, spacing=0.0: 0.55 * size * len(text),
+    draw=lambda *args, **kwargs: 20.0,
+    draw_mid=lambda *args, **kwargs: 20.0,
+  )
+  monkeypatch.setattr(renderer, "_cruise_text", lambda: "--")
+  monkeypatch.setattr(renderer, "_update_cruise_speed_animation", lambda text: None)
+  monkeypatch.setattr(renderer, "_limit_state", lambda: (60, False))
+  monkeypatch.setattr(renderer, "_override_chip", lambda: ("x" * letters, "50", module.hs.LIVE_GREEN, False))
+  monkeypatch.setattr(renderer, "_get_gear_text", lambda: "D")
+  monkeypatch.setattr(renderer, "_get_cruise_gap", lambda: 3)
+  monkeypatch.setattr(renderer, "_get_driving_mode_text_and_color", lambda: ("", module.hs.TEXT))
+  monkeypatch.setattr(module.hs, "set_speed_dial", lambda *args: (0.0, 1.0))
+  monkeypatch.setattr(module.hs, "regulatory_sign", lambda cx, cy, value, type_, radius: signs.append((cx, cy, radius)))
+  monkeypatch.setattr(module.hs, "card", lambda x, y, w, h, fill=None, *args: chips.append(x + w) if fill == module.hs.LIVE_GREEN else None)
+  module.hs.panels.clear()
 
-  assert without["speed_sizes"] and with_light["speed_sizes"]
-  assert without["speed_sizes"][-1] == with_light["speed_sizes"][-1], (
-    "the speed numerals resized when the traffic light appeared")
-  assert without["sign_x"] and with_light["sign_x"]
-  assert without["sign_x"][-1] == with_light["sign_x"][-1], (
-    "the limit sign moved when the traffic light appeared")
+  renderer._draw_drive_card(module.rl.Rectangle(10, 20, 1000, 600))
 
-
-def test_override_chip_stays_left_of_the_light_capsule(hud_module, monkeypatch):
-  module, _ = hud_module
-  probed = _drive_card_probe(module, monkeypatch, limit=60, light="red")
-
-  assert probed["light_rect"] is not None, "the light capsule was not drawn"
-  assert probed["chip_right"] is not None, "the override chip was not drawn"
-  chip_right = probed["chip_right"]
-  light_x = probed["light_rect"][0]
-  assert chip_right <= light_x, f"chip right {chip_right:.0f} overlaps the light at x={light_x:.0f}"
+  (cx, cy, radius), = signs
+  assert len(chips) == 1 and chips[0] <= cx - radius - 12
+  assert (cx - radius, cy - radius, 2 * radius, 2 * radius) in module.hs.panels  # labels of other cars keep off it
+  module.hs.panels.clear()
 
 
 def _system_card_probe(module, fake_ui_state, monkeypatch, *, active_carrot=0, gps_fix=False, vertices=0,
