@@ -347,7 +347,7 @@ def test_what_holds_its_place_while_the_car_rolls():
 
 
 # Lights in metres, as the camera sees them: (to the right, ahead, colour over time, upright). The first one is the own light.
-def _starts(lights, left_intent=False, v_ego_kph=lambda now: 0.0, until=6.0, looks=None, box=None):
+def _starts(lights, left_intent=False, v_ego_kph=lambda now: 0.0, until=6.0, looks=None, box=None, path=lambda now: ((), ())):
   """[(time, index of the light)] of every start signal, as tlvd publishes it (released or goAfterRed)."""
   pipe = _pipe_with_confirmed_red(-9.0)
   pipe.machine = tracker.SignalStateMachine()
@@ -373,7 +373,9 @@ def _starts(lights, left_intent=False, v_ego_kph=lambda now: 0.0, until=6.0, loo
       if vote is not None:
         tracks[n].votes.append((now, int(vote), 0.95))
     pipe.tracker.tracks = list(tracks.values())
-    out = pipe.infer("far", _far_geom(), image_width=W, now=now, detect=False, v_ego_kph=v_ego_kph(now), left_intent=left_intent)
+    path_x, path_y = path(now)
+    out = pipe.infer("far", _far_geom(), image_width=W, path_x=path_x, path_y=path_y, now=now, detect=False, v_ego_kph=v_ego_kph(now),
+                     left_intent=left_intent)
     light = pipe.tracker.track_by_id(pipe.last_track_id)
     if light is not None and pipe.tracker.go_after_red(light.track_id, now) and (
         (out.released and pipe.release_track_id == light.track_id and pipe.release_left_intent == left_intent)
@@ -459,6 +461,60 @@ def test_the_own_light_is_known_at_its_second_red():
     return 0.0 if n else min(1.0, max(0.0, now - 4.5)), 1.0, 1.0
   found = _starts([(5.5, 25.0, own, False), (0.0, 55.0, ahead, False)], until=12.0, box=drift)
   assert found and found[0] == (3.3, 0) and found[-1][0] < 6.5, found[-3:]
+
+
+def _swung(since, until=99.0):
+  """12-29 20:10: waiting to turn left, the path 18 m to the left at 32 m."""
+  return lambda now: ((0.0, 10.0, 32.0, 60.0), (0.0, -2.0, -18.0, -40.0)) if since <= now < until else ((), ())
+
+
+@pytest.mark.parametrize("since", (0.0, 2.0, 3.0, 3.3))
+def test_the_own_red_counts_when_the_path_swings_to_the_left(since):
+  for own_x in (4.4, 7.0):
+    for x in (-15.0, -18.0, -36.0):    # a light of the other road, beside the swung path
+      lights = [(own_x, 32.0, _turns(ARROW, 99.0), False), (x, 55.0, _turns(ARROW, 3.0), False)]
+      assert _starts(lights, left_intent=True, path=_swung(since)) == [], (own_x, x)
+
+
+def test_a_red_of_the_other_road_beside_the_swung_path_is_not_remembered():
+  for x in (-7.0, -9.0, -11.0):
+    for own_x in (0.0, 2.0):
+      lights = [(own_x, 32.0, _turns(ARROW, 3.0), False), (x, 20.0, _turns(ARROW, 99.0), False)]
+      found = _starts(lights, left_intent=True, path=_swung(0.5, 1.5))
+      assert found and found[0] == (3.3, 0), (own_x, x, found[:1])
+
+
+def test_the_own_light_in_a_bend():
+  # Going straight on the path counts: 12-26 10:17 the own light 10 m to the right at 45 m, and on the path.
+  path = (0.0, 45.0, 90.0), (0.0, 10.0, 30.0)
+  for own_x in (6.5, 13.0, 14.5):
+    assert _starts([(own_x, 45.0, _turns(GREEN, 99.0), False), (30.0, 90.0, _turns(GREEN, 3.0), False)], path=lambda now: path) == [], own_x
+
+
+def test_an_own_red_far_ahead_counts():
+  # One recorded stop in ten is at a light 60 to 80 m ahead.
+  for own_x in (-3.5, 3.5, 5.5):
+    for ahead in (62.0, 78.0):
+      assert _starts([(own_x, ahead, _turns(GREEN, 99.0), False), (0.0, 150.0, _turns(GREEN, 3.0), False)]) == [], (own_x, ahead)
+
+
+def test_the_own_light_is_known_when_its_number_changes():
+  pipe = _pipe_with_confirmed_red(10.0)
+  own, go = _light(4, (1418.0, 300.0, 1452.0, 333.0), ()), (_light(2, FAR, ()), GREEN, 1.0)     # 5 m to the right
+  own.red_confirmed_s, pipe._own_reds, pipe._standstill_since = 10.0, {1}, None
+  pipe.tracker.tracks = [own, go[0]]
+  view = {"image_width": W, "path_x": None, "path_y": None, "left_intent": False}
+  for inherited_from, known in (((), False), ((7,), False), ((1,), True)):
+    own.inherited_from, pipe._own_reds = inherited_from, {1}
+    kept = pipe._without_next_crossing([go], [(own, RED, 0.9)], [], 10.1, view, 6.0)[0]      # the car creeps forward
+    assert (kept == []) == known and (4 in pipe._own_reds) == known, inherited_from
+
+
+def test_no_light_is_known_after_a_reset():
+  pipe = _pipe_with_confirmed_red(10.0)
+  pipe._own_reds = {1}
+  pipe.reset()
+  assert pipe._own_reds == set()
 
 
 def test_two_heads_of_one_crossing_start_the_car_at_once():

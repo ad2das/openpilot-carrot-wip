@@ -341,6 +341,7 @@ class FramePipeline:
     self._left_red = None
     self._red_lights.clear()
     self._left_stood = self._left_under_way = False
+    self._own_reds.clear()     # a new tracker numbers from 1 again
     self.stopped_match = None
 
   def capture_luma(self, y, width: int) -> None:
@@ -1000,10 +1001,15 @@ class FramePipeline:
     ahead took over from the one at 28 m): a light more than PAIR_MAX_SIZE times smaller counts only while it is red itself.
     An upright light is one for people on foot, near and tall (12-14 15:10): it neither holds a place nor gives a start."""
     followed = self.tracker.track_by_id(self.last_track_id)
-    gate = {**view_args, "max_distance_m": tracker.RIGHT_MAX_DISTANCE_M}
+    gate = dict(view_args)
     standing = self._standstill_since is not None
     if standing:   # in a turn the lights of the other road pass by there (12-24 17:54)
       gate["max_right_m"] = tracker.RIGHT_LATERAL_M
+    left_lane = standing and view_args["left_intent"]
+    if left_lane:  # the path swings to the left when the model wants to go, 18 m at 32 m on 12-29 20:10
+      gate.update(path_x=(), path_y=(), max_right_m=LEFT_TURN_LATERAL_M)
+    # A light whose number changed is the same light.
+    self._own_reds.update(track.track_id for track in self.tracker.tracks if self._own_reds.intersection(track.inherited_from))
 
     for track in self.tracker.tracks:
       track.sizes.append((track.height, track.box[2] - track.box[0]))
@@ -1026,7 +1032,8 @@ class FramePipeline:
 
     own = []
     if v_ego_kph is not None and v_ego_kph < OWN_RED_MAX_KPH:
-      own = [c[0] for c in near if holds(c[0]) and (c[0] is followed or c[0].track_id in self._own_reds or
+      # Along the swung path a light of the other road can be the followed one for a moment.
+      own = [c[0] for c in near if holds(c[0]) and (not left_lane and (c[0] is followed or c[0].track_id in self._own_reds) or
                                                     tracker.select_relevant([c], self.frame_idx, **gate) is not None)]
     # The lights of this stop stay known at its next red too, and when the car creeps forward.
     ids = {track.track_id for track in own}
