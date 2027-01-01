@@ -116,7 +116,7 @@ def test_exec_p95_suspend():
 
 def test_yellow_below_the_suspend_temperature_keeps_running():
   wd, t = armed_watchdog()
-  for temp in (75.0, 80.1, 82.7, 84.9):
+  for temp in (75.0, 80.1, 82.7, 86.0, 87.9):
     assert wd.update(t := t + DT, thermal=1, max_temp_c=temp)
   assert wd.status == STATUS_RUNNING
   # A drive that starts on a yellow device arms like any other.

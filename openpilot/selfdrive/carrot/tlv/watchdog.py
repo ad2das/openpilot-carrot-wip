@@ -13,7 +13,7 @@ its own blocking, not the system's; field route 447 measured those gaps as
 Suspend triggers (per task spec):
   - modelV2.frameDropPerc rises > 1.0 above its rolling baseline (intrinsic),
   - modelV2 modelExecutionTime p95 rises > 10% above baseline (intrinsic),
-  - device temperature: deviceState.maxTempC >= 85 C (until it is below 82 C)
+  - device temperature: deviceState.maxTempC >= 88 C (until it is below 85 C)
     while thermalStatus is yellow, or thermalStatus >= red (intrinsic),
   - carState.cumLagMs (card loop lateness, written per message by card.py:338)
     p99 exceeds its baseline + controls_lag_slack_ms (intrinsic).
@@ -37,12 +37,13 @@ THERMAL_RED = 2
 # Yellow alone (entered above 80 C, left below 75 C) is the normal highway
 # temperature of a C3X: 12-12..12-21 lost 21 % of the moving time to it, while
 # suspending tlvd cooled the device by about 1 C (two suspensions of 51 and
-# 62 min never passed 82.7 C). 228 routes from October to December peaked at
-# 82.7 C, so 85 C costs nothing there and leaves 11 C to red (96 C). The gap to
-# the resume temperature is wider than that 1 C, so tlvd cannot cycle on its
-# own heat.
-THERMAL_SUSPEND_C = 85.0
-THERMAL_RESUME_C = 82.0
+# 62 min never passed 82.7 C). 228 routes from October to 12-22 peaked at
+# 82.7 C, but on 01-01 a warm car reached 85.0 C: with a limit of 85 C the
+# lights were gone for 3 min 48 s at up to 96 km/h. 88 C leaves 8 C to red
+# (96 C). The gap to the resume temperature is wider than what suspending
+# gains, so tlvd cannot cycle on its own heat.
+THERMAL_SUSPEND_C = 88.0
+THERMAL_RESUME_C = 85.0
 
 
 class SuspendWatchdog:
