@@ -341,7 +341,7 @@ class TlvRunner:
     # baseline is taken at creation, so warm-up CPU is never charged to frames.
     # WSNPE13: the SNPE server is a separate process, so its CPU is added to
     # the process total (a missing hook costs 0.0, never a crash).
-    self.budget = resources.CpuCreditBudget(cpu_clock=lambda: resources.os_cpu_seconds() + _child_cpu(self.backend) + _child_cpu(self.cars))
+    self.budget = resources.CpuCreditBudget(cpu_clock=lambda: resources.os_cpu_seconds() + _child_cpu(self.backend) - self.cars.cpu_seconds())
     self.odo = tracker.EgoOdometry()
     self.before_turn = before_turn.BeforeTurn()
     self._range_m = 0.0
@@ -618,7 +618,7 @@ class TlvRunner:
     )
 
   def _look_for_cars(self, now: float, kind: str | None) -> None:
-    """After the publish, on the picture the light detector has just seen, and only with processor time to spare."""
+    """After the publish, on the picture the light detector has just seen."""
     if getattr(self.backend, "active", None) != "dsp":
       self.cars.lights_lost()
     if not self.cars.on:
@@ -628,8 +628,7 @@ class TlvRunner:
     elif self._mem_available is not None and self._mem_available < cars.KEEP_FREE_BYTES:
       self.cars.close(f"memory:{self._mem_available // resources.MB}MB", wait=False)
     elif (kind == "detect" and self.last_view == "far" and self._geom is not None and self._status()[0] == STATUS_RUNNING
-          and self.cars.due(now, self._v_ego_kph(), time.monotonic() - now)
-          and self.budget.credit_now() >= cars.SPARE_CREDIT_S):
+          and self.cars.due(now, self._v_ego_kph(), time.monotonic() - now)):
       self.cars.look(now, self.pipeline.preprocess.model_input, self._geom, int(self._last_camera_id or 0))
 
   def _offer_wide(self, now: float, looked: bool) -> None:

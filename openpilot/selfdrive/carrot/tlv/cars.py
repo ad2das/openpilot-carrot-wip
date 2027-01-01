@@ -4,11 +4,11 @@ The front radar knows how far a car at 100 to 175 m is and how fast, but it repo
 the side about 0.9 s late, up to a lane off in a bend. The picture has the side.
 This network runs on the far view the light detector has just looked at.
 
-The lights come first. They never wait for a look: it runs in a thread and its boxes go
-out with a later message. It needs nearly all of the processor credit unused and must fit
-in before the next light; looks that keep taking longer end it. The server starts before
-the lights so that their own check covers both, and it stays off for good once the lights
-lost the DSP in a drive with it.
+The lights come first. They never wait for a look: it runs in a thread, its boxes go out
+with a later message, and its processor time does not count against the credit of the
+lights: 5 ms for a look, 1 % of a core. It must fit in before the next light; looks that
+keep taking longer end it. The server starts before the lights so that their own check
+covers both, and it stays off for good once the lights lost the DSP in a drive with it.
 """
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ MIN_SPEED_KPH = 60.0
 INTERVAL_S = 0.4          # looks right after each other make the same mistakes
 FRAME_WIDTH = 1928        # car_sight.py knows this camera only
 SLACK_S = 0.02            # the ticks of the 10 Hz loop jitter
-SPARE_CREDIT_S = 1.8      # of 2.0: what the cars use is then missing for hardly any light later on
 LATEST_START_S = 0.06     # of the 0.1 s between two lights
 SLOW_MS = 60.0            # then the next light needs the DSP too: it prepares its picture for 20 ms first
 MAX_SLOW = 10             # of the last 100 looks
@@ -98,7 +97,7 @@ class CarFinder:
     self._server = None
     self._thread = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="cars")   # the only user of the running server
     self._look: concurrent.futures.Future | None = None
-    self._cpu_s = 0.0
+    self._copy_s = self._find_s = 0.0   # one for each thread
     self.on = False
     self.reason = ""
     self.network = ""
@@ -184,14 +183,9 @@ class CarFinder:
     self.close("lights lost the DSP", wait, MAX_FAILURES)
     return True
 
-  def child_cpu_seconds(self) -> float:
-    """Never falls: a server that is just being ended reads 0, and the lights would pay for all of it once more."""
-    try:
-      if self._server is not None:
-        self._cpu_s = max(self._cpu_s, self._server.child_cpu_seconds())
-    except Exception:
-      pass
-    return self._cpu_s
+  def cpu_seconds(self) -> float:
+    """Processor time of the looks inside this process. The server is a process of its own."""
+    return self._copy_s + self._find_s
 
   # -- looking ------------------------------------------------------------------
 
@@ -202,8 +196,17 @@ class CarFinder:
 
   def look(self, now: float, picture: np.ndarray, geom: crops.ViewGeometry, frame_id: int) -> None:
     """Starts a look and returns; the lights go on using `picture`. `now`: when this tick began (monotonic)."""
+    began = time.thread_time()
     self._last = now
-    self._look = self._thread.submit(self._find, now, time.monotonic(), picture.copy(), geom, frame_id)
+    self._look = self._thread.submit(self._timed_find, now, time.monotonic(), picture.copy(), geom, frame_id)
+    self._copy_s += time.thread_time() - began
+
+  def _timed_find(self, *args) -> tuple[int, list, float, float, float, float]:
+    began = time.thread_time()
+    try:
+      return self._find(*args)
+    finally:
+      self._find_s += time.thread_time() - began
 
   def _find(self, tick: float, started: float, picture: np.ndarray, geom: crops.ViewGeometry,
             frame_id: int) -> tuple[int, list, float, float, float, float]:

@@ -140,12 +140,26 @@ def test_earlier_failures_are_forgotten_after_many_good_looks(network, monkeypat
   finder.close()
 
 
-def test_the_processor_time_of_an_ended_server_does_not_fall_or_count_twice():
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_look_takes_no_processor_time_from_the_lights(fails):
   finder = cars.CarFinder()
-  seconds = iter([5.0, 0.0, 5.5])
-  finder._server = SimpleNamespace(child_cpu_seconds=lambda: next(seconds))
-  assert [finder.child_cpu_seconds() for _ in range(4)] == [5.0, 5.0, 5.5, 5.5]   # the last one raises
+  clock = lambda: resources.os_cpu_seconds() - finder.cpu_seconds()
 
+  def infer(picture):
+    end = cars.time.thread_time() + 0.3
+    while cars.time.thread_time() < end:
+      pass
+    return None if fails else _heads(0, 0)   # None: decode raises
+
+  finder.on = True
+  finder._server = SimpleNamespace(infer=infer, close=lambda: None)
+  before = clock()
+  finder.look(cars.time.monotonic(), PICTURE, GEOM, 1)
+  assert _answer(finder)[0] == int(not fails) and finder.on != fails
+  assert finder.cpu_seconds() >= 0.3 and clock() - before < 0.15
+
+
+def test_the_processor_time_of_an_ended_server_does_not_count_twice():
   server = cars.CarBackend.__new__(cars.CarBackend)
   server._proc, server._reaped_cpu = SimpleNamespace(pid=1), 0.0
 
@@ -212,7 +226,9 @@ def test_a_look_that_waited_for_the_thread_is_not_made():
 def test_a_look_held_up_anywhere_in_the_tick_is_not_made():
   finder = cars.CarFinder()
   finder.on, finder._server = True, SimpleNamespace(infer=None)
-  runner, _ = _looking_runner(cars=finder, budget=SimpleNamespace(credit_now=lambda: cars.time.sleep(0.07) or 2.0))   # asked after the time
+  runner, _ = _looking_runner(cars=finder)
+  due = finder.due
+  finder.due = lambda *args: due(*args) and not cars.time.sleep(0.07)   # after the time was asked
   runner._look_for_cars(tlvd.time.monotonic(), "detect")
   assert _answer(finder)[0] == 0 and finder.on
 
@@ -342,6 +358,9 @@ def test_the_lights_get_the_dsp_back_when_they_fail_beside_the_cars(network, mon
   assert [e for e in events if starts or e != "cars end"] == (
     ["cars start", "dsp"] if together else ["cars start", "cpu_fallback"] + ["cars end"] * starts + ["dsp"])
   assert runner.cars.on == together
+  before = runner.budget._cpu_clock()
+  runner.cars._find_s += 100.0
+  assert -100.1 < runner.budget._cpu_clock() - before < -90.0
   if together:   # and later in the drive
     runner.backend.active = "cpu_fallback"
     runner._look_for_cars(1.0, None)
@@ -376,7 +395,7 @@ def test_lights_that_cannot_even_be_built_beside_the_cars_are_built_again_withou
   assert runner.runtime_name == "dsp" and not runner.backend_error and not runner.cars.on
 
 
-def _looking_runner(credit: float = 1.9, **changes):
+def _looking_runner(**changes):
   runner = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
   runner.wide_green = tlvd.widecam.WideGreen()
   looks = []
@@ -388,7 +407,6 @@ def _looking_runner(credit: float = 1.9, **changes):
   runner._status = lambda: (tlvd.STATUS_RUNNING, "")
   runner._v_ego_kph = lambda: 100.0
   runner.pipeline = SimpleNamespace(preprocess=SimpleNamespace(model_input=PICTURE))
-  runner.budget = SimpleNamespace(credit_now=lambda: credit)
   for name, value in changes.items():
     setattr(runner, name, value)
   return runner, looks
@@ -405,7 +423,6 @@ def test_a_look_uses_the_picture_of_the_lights():
   (None, {}),
   ("detect", {"last_view": "near"}),
   ("detect", {"_geom": None}),              # the frame was dropped
-  ("detect", {"credit": 1.7}),              # the lights may need it later
   ("detect", {"_v_ego_kph": lambda: 50.0}),
   ("detect", {"_status": lambda: (tlvd.STATUS_SUSPENDED, "")}),
 ])
