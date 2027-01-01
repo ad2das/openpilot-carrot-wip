@@ -60,6 +60,10 @@ STOP_MIN_DIST_M = 5.0
 STOP_MAX_DIST_M = 220.0
 STOP_DIST_PER_MPS = 10.5
 STOP_MAX_Y_M = 5.0
+# In a bend the model's path ends farther to the side (01-01 16:28: 14 m at 145 m, and no stop for 4 s). There its end
+# must also be nearly a stop: it slows for the bend itself, too. A turn at a crossing goes farther to the side.
+BEND_MAX_SIDE = 0.2            # metres to the side per metre of path
+BEND_MAX_V_END = 0.35          # speed at the end of the plan, as a share of the speed now
 STOP_AGE_MPS = 22.2            # = TLV_FAST_GATE_MPS
 SOFT_FAST_MPS = STOP_AGE_MPS   # 80 km/h: a no-cue tier 1 started at or above this gets the short timeout
 SOFT_FAST_NOCUE_S = 4.5        # s of braking a no-cue fast tier 1 may spend (real >= 80 km/h reds cued within 3.3 s)
@@ -99,6 +103,7 @@ class TierIn:
   enabled: bool             # toggle 1 and TrafficLightDetectMode >= 1 and not High
   range_m: float = 0.0      # fused monocular range to relevant red light (m); <=0 = unknown
   proven: bool = False      # that light is a standing signal (carrotTlv.relevantProven)
+  v_end: float = math.inf   # velocity.x[-1]
 
 
 class TlvStopTiers:
@@ -111,6 +116,7 @@ class TlvStopTiers:
     self.prev_t = None
     self.last_brake_t = None
     self.cue_t0 = None
+    self.bend_t0 = None
     self.last_raw_t = None
     self.ep_t0 = None
     self.ep_v0 = None
@@ -267,6 +273,11 @@ class TlvStopTiers:
     lead_solid = i.lead and self.lead_run_t0 is not None and i.t - self.lead_run_t0 >= LEAD_SOLID_S
     lead_clear = ((self.last_lead_t is None or i.t - self.last_lead_t > LEAD_CLEAR_S)
                   and (self.last_lead_rel_t is None or i.t - self.last_lead_rel_t > LEAD_REARM_S))
+    # behind a lead or before a turn the model slows for these: the half second starts after them
+    bend_stop = (self.cue_t0 is not None and lead_clear and not i.blinker
+                 and abs(i.y_end) < BEND_MAX_SIDE * i.x_end and i.v_end < BEND_MAX_V_END * i.v0)
+    self.bend_t0 = (i.t if self.bend_t0 is None else self.bend_t0) if bend_stop else None
+    ahead = abs(i.y_end) < STOP_MAX_Y_M or self.bend_t0 is not None and i.t - self.bend_t0 >= CUE_MIN_S
 
     # tier 1: without the model cue the range-scaled cap stays in [-0.5, 0.0]; only the cue unlocks -1.0
     may_start = (i.enabled and not self.soft_latched and not self.gas_ep and i.conf and i.gated_red
@@ -362,7 +373,7 @@ class TlvStopTiers:
       if (held_raw and red_newer and not i.go and not self.gas_ep and lead_clear and conf_recent and age_ok
           and (cue or not veto_on)
           and STOP_MIN_MPS < i.v_ego < STOP_MAX_MPS and not i.gas and not i.cooldown and not i.lead
-          and not i.blinker and i.steer_ok and not i.starting and abs(i.y_end) < STOP_MAX_Y_M
+          and not i.blinker and i.steer_ok and not i.starting and ahead
           and lo <= i.stop_x <= hi):
         self.committed = True
         self.events.append(('stop', 'commit', 'cue' if veto_on else 'slow_no_veto'))

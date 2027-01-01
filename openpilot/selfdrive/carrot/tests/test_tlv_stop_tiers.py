@@ -379,3 +379,47 @@ def test_gas_before_the_red_is_confirmed_does_not_block_the_commit():
   assert [c[0] for c in commits] == pytest.approx([1.0])  # 000006d5 09:46:03.6-04.7 shape
   assert commits[0][1] == ('stop', 'commit', 'slow_no_veto')
   assert state.gas_ep is False
+
+
+def bend_in(t, **kwargs):
+  """01-01 16:28: 74 km/h, the plan ends 145 m ahead and 14 m to the side, nearly standing."""
+  return tier_in(t, **{'v': 20.6, 'x_end': 145.0, 'y_end': 14.0, 'v_end': 5.0, 'stop_x': 140.0, **kwargs})
+
+
+@pytest.mark.parametrize("y_end", (14.0, -14.0, 28.9))
+def test_a_stop_in_a_bend_commits_after_half_a_second(y_end):
+  rows = walk(TlvStopTiers(), 0.0, 1.2, lambda t: bend_in(t, y_end=y_end))
+  assert next(r for r in rows if r[2])[0] == 0.50
+
+
+@pytest.mark.parametrize("change", ({'v_end': 7.3}, {'y_end': 29.1}, {'y_end': -29.1}, {'v_end': float('inf')}, {'x_end': 175.0},
+                                    {'raw_red': False, 'conf': False}, {'blinker': True}, {'lead': True},
+                                    {'v': 10.0, 'x_end': 85.0, 'v_end': 3.0, 'stop_x': 80.0}))
+def test_a_bend_alone_or_a_turn_at_a_crossing_commits_nothing(change):
+  rows = walk(TlvStopTiers(), 0.0, 4.0, lambda t: bend_in(t, **change))
+  assert not any(r[2] for r in rows)
+
+
+def test_one_look_without_the_stop_in_a_bend_starts_the_half_second_again():
+  rows = walk(TlvStopTiers(), 0.0, 2.0, lambda t: bend_in(t, v_end=15.0 if abs(t - 0.4) < 1e-6 else 5.0))
+  assert next(r for r in rows if r[2])[0] >= 0.95
+
+
+@pytest.mark.parametrize(("change", "commit"), (({'lead': True}, 5.85), ({'blinker': True}, 3.5)))
+def test_the_half_second_in_a_bend_starts_after_the_lead_and_the_blinker(change, commit):
+  # 12-29 22:17: the lead dropped out for 0.6 s, and the car braked for a red at once
+  rows = walk(TlvStopTiers(), 0.0, 7.0, lambda t: bend_in(t, **(change if t < 3.0 or 3.6 < t < 5.0 else {})))
+  assert abs(next(r for r in rows if r[2])[0] - commit) < 0.06
+
+
+def test_the_end_speed_does_not_matter_straight_ahead():
+  rows = walk(TlvStopTiers(), 0.0, 1.2, lambda t: tier_in(t, x_end=150.0, y_end=4.9, v_end=19.0))
+  assert next(r for r in rows if r[2])[0] == 0.50
+
+
+def test_a_committed_stop_in_a_bend_goes_on_when_the_path_moves_farther_to_the_side():
+  state = TlvStopTiers()
+  walk(state, 0.0, 1.0, bend_in)
+  assert state.committed
+  rows = walk(state, 1.05, 4.0, lambda t: bend_in(t, y_end=40.0, v_end=9.0))
+  assert all(r[2] for r in rows)

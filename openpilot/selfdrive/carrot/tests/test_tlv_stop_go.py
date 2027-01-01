@@ -28,6 +28,8 @@ assertion runs a couple of ticks past it.
 import ast
 import time
 
+import pytest
+
 from test_tlv_fusion import FakeSM, carrot_man_message, gate_sm, planner_for_gate
 
 from openpilot.common.realtime import DT_MDL
@@ -279,6 +281,18 @@ def test_commit_is_vetoed_by_lead_blinkers_steering_and_y():
   steps(p, sm, 3)
   assert p.tlv_stop_committed is False
   assert calls == []
+
+
+@pytest.mark.parametrize("v_end,expected", ((5., True), (9., False)))
+def test_a_stop_in_a_bend_commits_only_when_the_plan_ends_nearly_standing(v_end, expected):
+  # 01-01 16:28: the model planned the stop 145 m ahead and 14 m to the side.
+  p, calls = planner(2, toggle=1)
+  sm = inputs_at(20.6, 140.)
+  sm['modelV2'].position.y = [0.] * 32 + [14.]
+  sm['modelV2'].velocity.x = [20.6] * 32 + [v_end]
+  steps(p, sm, AGE_SAFE)
+  assert p.tlv_stop_committed is expected
+  assert calls == ([('commit', 'cue')] if expected else [])
 
 
 def test_commit_is_vetoed_by_the_speed_and_distance_bounds():

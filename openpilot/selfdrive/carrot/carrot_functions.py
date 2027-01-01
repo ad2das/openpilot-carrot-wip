@@ -1252,7 +1252,7 @@ class CarrotPlanner:
       lead=bool(lead or self.lead_follow_active),
       raw_red=bool(tlv_red_raw), conf=self._read_tlv_confirmed_red(sm), go=self._read_tlv_go(sm),
       gated_red=bool(self.tlv_red_active), model_stop=bool(self.last_model_stop_sign),
-      x_end=float(x[-1]), v0=float(v[0]), y_end=float(y_end), stop_x=stop_x,
+      x_end=float(x[-1]), v0=float(v[0]), y_end=float(y_end), v_end=float(v[-1]), stop_x=stop_x,
       comfort_brake=float(comfort_brake),
       cooldown=self.tlv_gas_cooldown_frames > 0,
       starting=self.traffic_starting_count != 0,
