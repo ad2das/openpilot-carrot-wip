@@ -82,7 +82,7 @@ def test_only_fast_and_a_few_times_a_second_and_with_time_left_in_the_tick():
   finder = cars.CarFinder()
   assert not finder.due(10.0, 100.0)   # off
   finder.on = True
-  assert finder.due(10.0, 60.0) and not finder.due(10.0, 59.0)
+  assert finder.due(10.0, 40.0) and not finder.due(10.0, 39.0)
   finder._server = SimpleNamespace(infer=lambda picture: _heads(0, 0))
   now = cars.time.monotonic()
   finder.look(now, PICTURE, GEOM, 1)

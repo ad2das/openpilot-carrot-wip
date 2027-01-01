@@ -737,7 +737,7 @@ struct RadarState @0x9a185389d6fdd05f {
   leadsCutIn @21 : List(LeadData);
   leadCutInRisk @22 : LeadData;
   leadFarClosing @23 : LeadData; # slower car beyond lead range; score = needed decel (m/s^2)
-  leadFarSeen @24 : LeadData;    # the same, confirmed by the road camera (car_sight.py); dPath from the picture
+  leadFarSeen @24 : LeadData;    # the same, confirmed by the road camera (car_sight.py); dPath from the picture. radar = false: seen by it alone (picture_closing.py)
 
   struct LeadData {
     dRel @0 :Float32;

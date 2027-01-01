@@ -95,7 +95,8 @@ def _car_picture(sm: messaging.SubMaster) -> CarPicture | None:
     rpy_calib = tuple(calibration.rpyCalib)
     if calibration.calStatus != log.LiveCalibrationData.Status.calibrated or len(rpy_calib) != 3:
       return None
-    return CarPicture(look.carFrameId, tuple((b.x1, b.y1, b.x2, b.y2, b.score) for b in look.cars), look.carsX0, look.carsY0, rpy_calib)
+    return CarPicture(look.carFrameId, tuple((b.x1, b.y1, b.x2, b.y2, b.score) for b in look.cars), look.carsX0, look.carsY0, rpy_calib,
+                      look.carsLight)
   except Exception:   # a broken picture must never stop the leads
     cloudlog.exception("far cars: unreadable picture")
     return None

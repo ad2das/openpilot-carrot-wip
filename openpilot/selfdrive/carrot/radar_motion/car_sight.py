@@ -77,12 +77,13 @@ MAX_LOOKS = 36
 
 @dataclass(frozen=True)
 class CarPicture:
-  """Boxes (x1, y1, x2, y2, score) of one road camera frame in its pixels, and the part of the frame that was searched."""
+  """Boxes (x1, y1, x2, y2, score) of one road camera frame in its pixels, the part of the frame that was searched, and its light."""
   frame_id: int
   boxes: tuple[tuple[float, float, float, float, float], ...]
   view_x0: float
   view_y0: float
   rpy_calib: tuple[float, float, float]
+  light: float = 255.0               # mean of the view, 0 to 255
 
 
 @dataclass(frozen=True)
@@ -147,7 +148,7 @@ def _best_pairs(cost: np.ndarray) -> list[int]:
   return result
 
 
-def _distinct(boxes: np.ndarray) -> np.ndarray:
+def distinct(boxes: np.ndarray) -> np.ndarray:
   """Leaves out a second box around the same car."""
   keep: list[np.ndarray] = []
   for box in boxes[np.argsort(-boxes[:, 4], kind="stable")]:
@@ -160,12 +161,19 @@ def _distinct(boxes: np.ndarray) -> np.ndarray:
   return np.array(keep)
 
 
+def centre_of(path: Sequence[tuple[float, float]]) -> Callable:
+  """y of our path (left positive) at a distance or several, straight on beyond its end."""
+  path_x, path_y = np.array([p[0] for p in path]), np.array([-p[1] for p in path])
+  slope = float((path_y[-1] - path_y[-2]) / max(0.1, path_x[-1] - path_x[-2]))
+  return lambda x: np.interp(x, path_x, path_y) + np.maximum(0.0, x - path_x[-1]) * slope
+
+
 def boxes_of_cars(picture: CarPicture, d_rel: np.ndarray, y_rel: np.ndarray, lag: np.ndarray) -> dict[int, tuple[float, bool, float]]:
   """{index of the radar car: (y of its box at the radar's distance, left positive; whether it is clearly this car's; score)}
   `lag`: what the radar's side still misses."""
   if not len(d_rel) or not picture.boxes:
     return {}
-  boxes = _distinct(np.array(picture.boxes, dtype=float))
+  boxes = distinct(np.array(picture.boxes, dtype=float))
   x1, y1, x2, y2 = (boxes[:, :4] - np.tile((picture.view_x0, picture.view_y0), 2)).T
   score = boxes[:, 4]
   # Where the road under every car is in the view.
@@ -301,12 +309,7 @@ class CarSight:
     if len(path) < 2 or not any(c[1] > SIGHT_JUDGE_MIN_DREL_M for c in cars):
       return
     d, y = np.array([c[1] for c in cars]), np.array([c[2] for c in cars])
-    path_x, path_y = np.array([p[0] for p in path]), np.array([-p[1] for p in path])
-    slope = (path_y[-1] - path_y[-2]) / max(0.1, path_x[-1] - path_x[-2])
-
-    def centre(x: float) -> float:
-      return float(np.interp(x, path_x, path_y)) + max(0.0, x - float(path_x[-1])) * float(slope)
-
+    centre = centre_of(path)
     # The yaw rate is exactly 0 while it is unknown.
     lag = np.array([self._side_lag(project_to_model_path(path, c[1], c[2]), c[1], v_ego, yaw_rate_rad_s) if yaw_rate_rad_s else 0.0 for c in cars])
     boxes = boxes_of_cars(picture, d, y, lag)

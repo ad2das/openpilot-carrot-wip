@@ -15,7 +15,8 @@ FAR_CLOSING_PASSING_MAX_DREL = 100.0
 def get_far_closing_accel(radar_state: Any, passing: bool = False, name: str = "leadFarClosing") -> float | None:
   """Requested (negative) acceleration, or None without a far closing car."""
   lead = getattr(radar_state, name, None)
-  if lead is None or not bool(getattr(lead, "status", False)) or not bool(getattr(lead, "radar", False)):
+  # Cars without the radar are only in leadFarSeen: picture_closing.py.
+  if lead is None or not bool(getattr(lead, "status", False)) or not (bool(getattr(lead, "radar", False)) or name == "leadFarSeen"):
     return None
   if passing and not float(getattr(lead, "dRel", math.inf)) <= FAR_CLOSING_PASSING_MAX_DREL:
     return None
@@ -37,8 +38,8 @@ class FarClosingDecel:
       return target
     step = FAR_CLOSING_JERK * dt
     if requested is not None:
-      # Start from where the plan already is, never above it.
-      start = min(previous, target) if self.cap is None else self.cap
+      # Start from where the plan already is, never above it. Harder braking than requested is the plan's own and ends with it.
+      start = max(requested, min(previous, target)) if self.cap is None else self.cap
       self.cap = min(max(requested, start - step), start + step)
     elif self.cap is not None:
       self.cap += step

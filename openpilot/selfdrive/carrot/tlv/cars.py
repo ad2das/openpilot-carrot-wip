@@ -1,4 +1,5 @@
-"""Cars far ahead in the road picture, for the lane of far radar cars (radar_motion/car_sight.py).
+"""Cars far ahead in the road picture, for the lane of far radar cars (radar_motion/car_sight.py)
+and for standing and much slower cars the radar does not have yet (radar_motion/picture_closing.py).
 
 The front radar knows how far a car at 100 to 175 m is and how fast, but it reports
 the side about 0.9 s late, up to a lane off in a bend. The picture has the side.
@@ -25,7 +26,7 @@ from openpilot.selfdrive.carrot.tlv import backends, crops, resources
 from openpilot.selfdrive.carrot.tlv.decode import REG_MAX, _nms
 
 DLC = os.path.join(os.path.dirname(backends.DSP_DLC), "car_detector_q.dlc")
-MIN_SPEED_KPH = 60.0
+MIN_SPEED_KPH = 40.0      # picture_closing.py starts at 45 and goes on down to here, car_sight.py needs 60
 INTERVAL_S = 0.4          # looks right after each other make the same mistakes
 FRAME_WIDTH = 1928        # car_sight.py knows this camera only
 SLACK_S = 0.02            # the ticks of the 10 Hz loop jitter

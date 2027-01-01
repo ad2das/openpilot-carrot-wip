@@ -19,6 +19,7 @@ from openpilot.selfdrive.carrot.radar_motion.lead_selection import (
   cutin_can_compete_with_primary,
   lead_duplicates_primary,
 )
+from openpilot.selfdrive.carrot.radar_motion.picture_closing import PictureClosingTracker, lead_from_picture_car
 from openpilot.selfdrive.carrot.radar_motion.predictor import (
   RadarMotionPredictor,
   _scoped_motion_points,
@@ -593,6 +594,7 @@ class DPathRadarController:
     self.scc_lead_two_tracker = DPathSccLeadTwoTracker()
     self.lead_dynamics = RadarLeadDynamics()
     self.far_closing_tracker = FarClosingTracker()
+    self.picture_closing_tracker = PictureClosingTracker()
     self._stationary_vision_range_mismatch_identity: (
       tuple[str, int] | None
     ) = None
@@ -1056,6 +1058,7 @@ class DPathRadarController:
       self.lead_dynamics.reset()
       self.trajectory_cutin.reset()
       self.far_closing_tracker.reset()
+      self.picture_closing_tracker.reset()
       self._reset_stationary_vision_range_mismatch()
       self._moving_range_last_point = None
       self._moving_range_last_time_s = None
@@ -1564,6 +1567,15 @@ class DPathRadarController:
         far_closing, self.primary_matcher.provisional_match, v_ego, (lead_one, lead_two),
       )
     far_seen = self.far_closing_tracker.seen_car
+    lead_far_seen = (
+      self._lead_from_radar_point(far_seen.point, far_seen.d_path, 0.0, far_seen.need)
+      if far_seen is not None else None
+    )
+    picture_car = self.picture_closing_tracker.update(
+      time_s, v_ego, path, (lead_one, lead_two), _lane_change_active(model), int(getattr(model, "frameId", 0)), car_picture,
+    )
+    if picture_car is not None and (far_seen is None or picture_car.need > far_seen.need):
+      lead_far_seen = lead_from_picture_car(picture_car, v_ego)
     return DPathRadarOutput(
       lead_one=lead_one,
       lead_two=lead_two,
@@ -1583,8 +1595,5 @@ class DPathRadarController:
         self._lead_from_radar_point(far_closing.point, far_closing.d_path, 0.0, far_closing.need)
         if far_closing is not None else None
       ),
-      lead_far_seen=(
-        self._lead_from_radar_point(far_seen.point, far_seen.d_path, 0.0, far_seen.need)
-        if far_seen is not None else None
-      ),
+      lead_far_seen=lead_far_seen,
     )

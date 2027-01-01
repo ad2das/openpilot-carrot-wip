@@ -82,7 +82,7 @@ return one `heads` output `[1,273000]` that `tl_detector_r8s50a40_heads.json` sp
 
 `car_detector_q.dlc` (int8, sha256 21aaa4b5cbaaa367c2082fb1c86180a5abb0739bd201c11a972c061e574a216f, SNPE 1.40.0.2130) finds cars far ahead in the far view the light detector has
 just looked at. `cars.py` runs it in a server of its own, `radar_motion/car_sight.py` uses the boxes for the lane of far
-radar cars. Same architecture, input and output heads as the light detector (0.56 M parameters, one class).
+radar cars, `radar_motion/picture_closing.py` for standing and crawling cars the radar does not have yet. Same architecture, input and output heads as the light detector (0.56 M parameters, one class).
 
 - Trained for 20,000 steps on 31,275 photos of 138 drives of both cars (10-15 to 12-30). The boxes come from yolo11m on the
   photo enlarged twice; at night, where it misses far cars, also from near cars shrunk to the size of far ones.
@@ -94,4 +94,13 @@ radar cars. Same architecture, input and output heads as the light detector (0.5
 - The K5 in the dark, unseen drives: far cars found 84 / 80 / 78 % (Palisade 87 / 86 / 76 %), the usual error of the side is the
   same, errors above 1.7 m are 12 % (Palisade 8 %). It slows earlier for 8 more cars there, by eye 6 in our lane, 1 not (for
   0.05 s), 1 unclear, all in 2 drives. `carsLight` in the log tells which looks were dark.
+- `picture_closing.py` needs no radar: the width of the box says how far a car is, its growth on the road we drive how fast we come
+  nearer. Only by day, for standing or crawling cars on straight roads, and only when comfortable braking has to begin. Replay of 201 drives
+  of both cars with a look every 0.4 s (3,078 km; boxes between two photos interpolated, three noise patterns): 36 or 37 reports take
+  63 to 83 km/h off in all, 1 to 17 of them for nothing; 0 to 2 of 2 km/h or more for nothing. Nearly all on the Palisade: the K5
+  has 2 reports in 694 km. Closed loop with the real planner on the 12 to 14 hard approaches with a report (of 81): hardest braking
+  -3.2 to -3.3 instead of -3.4 to -3.6 m/s2 in the mean, 5 to 7 softer by 0.2 or more, none harder. Boxes carry 2 px of margin and an
+  error of 0.85 px, near or far. In 489 simulated scenes of cars beside us, as fast as we are, towards us, on bridges and behind
+  crests (100 runs each) the worst is a low truck in the next lane with a path that is 0.9 m wrong: a report in 7 % of the runs. Boxes that grow although the car does not come nearer are harder: with brake lights that add 20 % up to
+  3 % of the runs, a van that merges into the box up to 9 %, and up to 73 % when it takes more than two seconds.
 - 9,000 further steps with more night labels found 77 / 75 / 68 % at night and changed nothing in the drives.
