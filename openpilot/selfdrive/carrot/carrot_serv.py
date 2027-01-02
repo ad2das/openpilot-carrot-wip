@@ -205,6 +205,9 @@ def tlv_state_color(state_raw: int, left_intent: bool) -> str | None:
 class CarrotServ:
   # W150: release-latch defaults, so a CarrotServ built with __new__ by tests
   # and tools (which skips __init__) reads a defined value.
+  tlv_yellow = False
+  tlv_early_yellow = False
+  tlv_early_yellow_bridge = False
   tlv_release_latched = False
   tlv_release_left = False
   tlv_release_track_id = -1
@@ -336,6 +339,9 @@ class CarrotServ:
     self.tlv_det_support = 0    # W139c: carrotTlv.relevantDetSupport passed through
     self.tlv_range_m = 0.0      # fused monocular range (m) of the accepted src-1 light
     self.tlv_proven = False     # that light is a standing signal (carrotTlv.relevantProven)
+    self.tlv_yellow = False
+    self.tlv_early_yellow = False
+    self.tlv_early_yellow_bridge = False
     self.tlv_hold_until = 0.0   # W143: src-1 TLV state held until this monotonic time
     self.tlv_last_red_top = None  # (monotonic, relevantBox.y1) of the last accepted red
     self.tlv_top_exit = None      # WTOP1 hold state
@@ -476,6 +482,8 @@ class CarrotServ:
         self._clear_tlv_green_arrow()
         self.traffic_state = 0
         self.traffic_state_src = 0
+        self.tlv_yellow = False
+        self._clear_tlv_early_yellow()
         self.tlv_det_support = 0
         self.tlv_range_m = 0.0
 
@@ -566,6 +574,9 @@ class CarrotServ:
 
     self.traffic_state_src = src if self.traffic_state != 0 else 0
     self._clear_tlv_green_arrow()
+    self.tlv_yellow = False
+    if src != 1:
+      self._clear_tlv_early_yellow()
 
     self.traffic_light_q.append((x,y,color,cnf))
 
@@ -655,6 +666,7 @@ class CarrotServ:
         self.tlv_stop_go = 0
     if self.tlv_detect_mode < 1:
       self._release_unlatch()
+      self._clear_tlv_early_yellow()
       self.tlv_det_support = 0
       return
     # W148: on an expressway the TLV feeds nothing. Clear a held src-1 state so
@@ -662,18 +674,21 @@ class CarrotServ:
     # together; navi-sourced (src 0) states are not touched.
     if self._update_tlv_highway_gate(now, car_freeway, v_ego):
       self._release_unlatch()
+      self._clear_tlv_early_yellow()
       self.tlv_before_turn = self.tlv_wide_green = False
       self.tlv_top_exit = None
       self.tlv_det_support = 0
       if self.traffic_state_src == 1:
         self.traffic_state = 0
         self.traffic_state_src = 0
+        self.tlv_yellow = False
         self.tlv_range_m = 0.0
         self.tlv_hold_until = 0.0
         self.traffic_light_count = -1
       return
     if not (sm.seen['carrotTlv'] and sm.alive['carrotTlv'] and sm.valid['carrotTlv']):
       self._release_unlatch()
+      self._clear_tlv_early_yellow()
       self.tlv_det_support = 0
       self.tlv_own_green = {}   # a restarted detector counts its tracks from the start
       return
@@ -690,6 +705,7 @@ class CarrotServ:
     status_raw = int(msg.status.raw)
     if status_raw != 1:  # Status.running only
       self._release_unlatch()
+      self._clear_tlv_early_yellow()
       self.tlv_own_green = {}   # a pause can reset the tracks too
       # WHOLE1: tlvd suspends itself (status 2) on CPU contention for 1.1-1.2 s
       # and publishes status=suspended (no detections) every loop, so the last
@@ -718,6 +734,8 @@ class CarrotServ:
       self._tlv_top_exit_hold(sm, now)
       if not (self.traffic_state_src == 1 and now < self.tlv_hold_until):
         self.tlv_det_support = 0
+      if now >= self.tlv_hold_until:
+        self._clear_tlv_early_yellow()
       return
     rb = msg.relevantBox
     if not (float(rb.x2) > float(rb.x1) and float(rb.y2) > float(rb.y1)):
@@ -727,6 +745,8 @@ class CarrotServ:
       self._tlv_top_exit_hold(sm, now)
       if not (self.traffic_state_src == 1 and now < self.tlv_hold_until):
         self.tlv_det_support = 0
+      if now >= self.tlv_hold_until:
+        self._clear_tlv_early_yellow()
       return
     self.tlv_rel_lost_since = None
     self.tlv_top_exit = None  # WTOP1: a visible relevant track ends the hold
@@ -779,6 +799,7 @@ class CarrotServ:
         return
       self.traffic_state = TLV_GRADED_TRAFFIC_STATE
       self.traffic_state_src = 1
+      self.tlv_yellow = False
       self.tlv_det_support = int(msg.relevantDetSupport)
       self.tlv_range_m = max(0.0, float(getattr(msg, 'relevantRangeM', 0.0)))
       self.tlv_proven = bool(getattr(msg, 'relevantProven', False))
@@ -786,11 +807,13 @@ class CarrotServ:
       self.traffic_light_count = int(0.5 / 0.1)
       return
     if red_suppressed and state_raw in TLV_RED_FAMILY_STATES:
+      self._clear_tlv_early_yellow()
       self.tlv_det_support = 0
       return
     color = tlv_state_color(state_raw, self._tlv_left_intent(sm))
     if color is None or float(msg.stateConf) < TLV_CONF_MIN:
       self._clear_tlv_green_arrow()
+      self._clear_tlv_early_yellow()
       self.tlv_det_support = 0
       return
     x = 0.5 * (float(rb.x1) + float(rb.x2)) / TLV_FRAME_W
@@ -814,15 +837,30 @@ class CarrotServ:
         not bool(msg.goAfterRed) or not self._tlv_fresh_source(sm, 'carrotTlv', now, msg.relevantVoteAgeMs * 0.001)
         or (msg.beforeTurn and self._tlv_left_intent(sm))):   # that go was for going straight on
       self._clear_tlv_green_arrow()
+      self._clear_tlv_early_yellow()
       if self.traffic_state_src != 1:
         self.tlv_det_support = 0
       return
     if color == TLV_COLOR_RED:
       self.tlv_last_red_top = (now, float(rb.y1))
+    early = color == TLV_COLOR_YELLOW and bool(getattr(msg, "earlyYellow", False))
+    was_early = getattr(self, "tlv_early_yellow", False)
     self.traffic_light(x, y, color, float(msg.stateConf), src=1)
     if self.traffic_state == 3 and self.traffic_state_src == 1 and state_raw == 6 and bool(getattr(msg, "greenArrow", False)):
       self.tlv_green_arrow = True
       self.tlv_green_arrow_until = now + TLV_CUE_ACTIVE_S
+    if early and not was_early:
+      # When the first early-yellow message had no matching queue entry yet,
+      # base also needs two single-head yellow messages (0.1 s later) for state 1.
+      self.tlv_early_yellow_bridge = not (self.traffic_state == 1 and self.traffic_state_src == 1)
+    bridge = (not early and was_early and getattr(self, "tlv_early_yellow_bridge", False)
+              and color in (TLV_COLOR_YELLOW, TLV_COLOR_RED))
+    self.tlv_yellow = (
+      self.traffic_state == 1 and self.traffic_state_src == 1 and (early or bridge)
+    )
+    self.tlv_early_yellow = early
+    if not early:
+      self.tlv_early_yellow_bridge = False
     self.tlv_det_support = int(msg.relevantDetSupport)
     self.tlv_range_m = max(0.0, float(getattr(msg, 'relevantRangeM', 0.0)))
     self.tlv_proven = bool(getattr(msg, 'relevantProven', False))
@@ -994,11 +1032,17 @@ class CarrotServ:
     self.tlv_green_arrow = False
     self.tlv_green_arrow_until = 0.0
 
+  def _clear_tlv_early_yellow(self) -> None:
+    self.tlv_early_yellow = False
+    self.tlv_early_yellow_bridge = False
+
   def _clear_tlv_red(self) -> None:
     """W150: drop a released src-1 red now instead of waiting TLV_HOLD_S."""
     self._clear_tlv_green_arrow()
     self.traffic_state = 0
     self.traffic_state_src = 0
+    self.tlv_yellow = False
+    self._clear_tlv_early_yellow()
     self.tlv_hold_until = 0.0
     self.tlv_det_support = 0
     self.tlv_range_m = 0.0
@@ -2278,6 +2322,7 @@ class CarrotServ:
     msg.carrotMan.carrotArg = self.carrotArg
     msg.carrotMan.trafficState = self.traffic_state
     msg.carrotMan.trafficStateSrc = int(self.traffic_state_src)
+    msg.carrotMan.tlvYellow = bool(self.tlv_yellow and self.traffic_state == 1 and self.traffic_state_src == 1)
     msg.carrotMan.tlvDetSupport = int(self.tlv_det_support)
     # WTOP1: the C3X draws the manual-start prompt while this hold is up, so the
     # UI needs the same three conditions _tlv_top_exit_hold() uses to keep it.

@@ -166,7 +166,8 @@ class FakeSM(dict):
 
 
 def tlv_message(state: str = "green", conf: float = 0.75, status: str = "running", box=BOX,
-                go_after_red: bool = False, rel_id: int = 1, rel_box=BOX, vote: int | None = None, green_arrow: bool = False):
+                go_after_red: bool = False, rel_id: int = 1, rel_box=BOX, vote: int | None = None,
+                green_arrow: bool = False, early_yellow: bool = False):
   msg = log.Event.new_message()
   msg.init("carrotTlv")
   t = msg.carrotTlv
@@ -177,6 +178,7 @@ def tlv_message(state: str = "green", conf: float = 0.75, status: str = "running
   t.relevantVoteCls = {"red": 0, "yellow": 1, "green": 2, "redLeft": 3, "greenLeft": 4, "left": 6}.get(state, -1) if vote is None else vote
   t.goAfterRed = go_after_red
   t.greenArrow = green_arrow
+  t.earlyYellow = early_yellow
   # W138: the fusion follows relevantBox, not dets[0]; dets is kept so tests can
   # prove the two are independent.
   t.relevantBox.x1, t.relevantBox.y1, t.relevantBox.x2, t.relevantBox.y2 = rel_box
@@ -2209,3 +2211,444 @@ def test_green_arrow_requires_current_tlv_left_go(reason, frozen_clock):
   if reason not in ("unlatch", "clear"):
     serv._update_tlv_fusion(sm)
   assert (serv.tlv_green_arrow, serv.tlv_green_arrow_until) == (False, 0.)
+
+
+def _accepted_yellow(monkeypatch):
+  clock = _yellow_clock(monkeypatch)
+  serv = make_serv(2)
+  for color in ("green", "yellow", "yellow"):
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message(color, early_yellow=(color == "yellow"))))
+    clock[0] += .1
+  assert serv.tlv_yellow and (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+  return serv, clock
+
+
+def test_normal_single_head_yellow_leaves_tlv_yellow_false(monkeypatch):
+  clock = _yellow_clock(monkeypatch)
+  serv = make_serv(2)
+  for color in ("green", "yellow", "yellow"):
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message(color, early_yellow=False)))
+    clock[0] += .1
+  assert (serv.traffic_state, serv.traffic_state_src) == (1, 1) and not serv.tlv_yellow
+
+
+@pytest.mark.parametrize("reason", ["normal_yellow", "red", "redLikely", "highway", "clear", "go", "navi"])
+def test_tlv_yellow_clear(monkeypatch, reason):
+  serv, clock = _accepted_yellow(monkeypatch)
+  if reason == "clear":
+    serv._clear_tlv_red()
+  elif reason == "navi":
+    serv.traffic_light(0.5, 0.5, "Red Light", 0.9, src=0)
+  elif reason == "normal_yellow":
+    # Without a prior queued green, base needs 2 single-head yellow messages for state 1,
+    # so the first non-early yellow bridges 1 message and the second clears tlv_yellow.
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=False)))
+    assert serv.tlv_yellow and (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+    clock[0] += .1
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=False)))
+  elif reason == "red":
+    # When early yellow had no queue match, base also needs 2 messages if the light jumps straight
+    # to red; the first red bridges 1 message and the second clears tlv_yellow.
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("red", early_yellow=True)))
+    assert serv.tlv_yellow and (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+    assert not serv.tlv_early_yellow and not serv.tlv_early_yellow_bridge
+    clock[0] += .1
+    serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("red", early_yellow=True)))
+  else:
+    color = "redLikely" if reason == "redLikely" else "green" if reason == "go" else "yellow"
+    sm = FakeSM(carrotTlv=tlv_message(color, go_after_red=True, early_yellow=(reason == "highway")))
+    if reason == "highway":
+      monkeypatch.setattr(serv, "_update_tlv_highway_gate", lambda *args: True)
+    serv._update_tlv_fusion(sm)
+  assert not serv.tlv_yellow
+  if reason != "redLikely":
+    assert not serv.tlv_early_yellow
+  if reason == "normal_yellow":
+    assert (serv.traffic_state, serv.traffic_state_src) == (1, 1)
+
+
+def test_tlv_early_yellow_bridge_and_e2e_handoff(monkeypatch):
+  """D1: bridge exactly 1 single-head yellow message iff the first early yellow had no queue match."""
+  import openpilot.selfdrive.carrot.carrot_functions as cf
+  import openpilot.selfdrive.carrot.carrot_serv as carrot_serv
+  from openpilot.selfdrive.carrot.tlv import backends, decode, pipeline, tracker
+  from openpilot.selfdrive.carrot.tlv_stop_tiers import TierIn, TlvStopTiers
+
+  # 1. Queue-exact unit check: prior queued green (go_after_red=True) must NOT bridge;
+  #    a 1-frame redLikely flicker between early yellow and single-head yellow MUST still bridge 1 message.
+  clock = _yellow_clock(monkeypatch)
+  serv_go = make_serv(2)
+  serv_go._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", go_after_red=True)))
+  clock[0] += .1
+  serv_go._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=True)))
+  assert (serv_go.traffic_state, serv_go.traffic_state_src) == (1, 1) and serv_go.tlv_yellow
+  assert not serv_go.tlv_early_yellow_bridge
+  clock[0] += .1
+  serv_go._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=False)))
+  assert (serv_go.traffic_state, serv_go.traffic_state_src) == (1, 1) and not serv_go.tlv_yellow
+
+  # 1-frame redLikely flicker between early yellow and first single-head yellow still bridges 1 message.
+  serv_rl, clock = _accepted_yellow(monkeypatch)
+  serv_rl._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("redLikely")))
+  assert serv_rl.traffic_state == carrot_serv.TLV_GRADED_TRAFFIC_STATE and not serv_rl.tlv_yellow
+  clock[0] += .1
+  serv_rl._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=False)))
+  assert (serv_rl.traffic_state, serv_rl.traffic_state_src) == (1, 1) and serv_rl.tlv_yellow
+  assert not serv_rl.tlv_early_yellow and not serv_rl.tlv_early_yellow_bridge
+  clock[0] += .1
+  serv_rl._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=False)))
+  assert (serv_rl.traffic_state, serv_rl.traffic_state_src) == (1, 1) and not serv_rl.tlv_yellow
+
+  # Direct earlyYellow -> red without a prior queued go bridges exactly 1 red message (not 2, and not on red with earlyYellow=True after bridge ends);
+  # with a prior queued go, earlyYellow -> red clears immediately with no bridge.
+  serv_dr, clock = _accepted_yellow(monkeypatch)
+  serv_dr._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("red")))
+  assert (serv_dr.traffic_state, serv_dr.traffic_state_src) == (1, 1) and serv_dr.tlv_yellow
+  assert not serv_dr.tlv_early_yellow and not serv_dr.tlv_early_yellow_bridge
+  clock[0] += .1
+  serv_dr._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("red")))
+  assert (serv_dr.traffic_state, serv_dr.traffic_state_src) == (1, 1) and not serv_dr.tlv_yellow
+
+  serv_dr_go = make_serv(2)
+  serv_dr_go._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", go_after_red=True)))
+  clock[0] += .1
+  serv_dr_go._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=True)))
+  assert (serv_dr_go.traffic_state, serv_dr_go.traffic_state_src) == (1, 1) and serv_dr_go.tlv_yellow
+  clock[0] += .1
+  serv_dr_go._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("red")))
+  assert (serv_dr_go.traffic_state, serv_dr_go.traffic_state_src) == (1, 1) and not serv_dr_go.tlv_yellow
+
+  # Brief rejected yellow (_tlv_yellow_after_green False, e.g. shifted track) during early yellow
+  # preserves the 1-message bridge when the track returns to single-head yellow within hold.
+  serv_rej, clock = _accepted_yellow(monkeypatch)
+  serv_rej._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", rel_id=9, rel_box=(100., 100., 140., 140.))))
+  assert serv_rej.tlv_early_yellow and serv_rej.tlv_early_yellow_bridge
+  clock[0] += .1
+  serv_rej._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=False)))
+  assert (serv_rej.traffic_state, serv_rej.traffic_state_src) == (1, 1) and serv_rej.tlv_yellow
+  assert not serv_rej.tlv_early_yellow and not serv_rej.tlv_early_yellow_bridge
+  clock[0] += .1
+  serv_rej._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=False)))
+  assert (serv_rej.traffic_state, serv_rej.traffic_state_src) == (1, 1) and not serv_rej.tlv_yellow
+
+  # A green message that leaves traffic_state == 1 (e.g. queue dominated by prior yellow) must not bridge.
+  serv_g, clock = _accepted_yellow(monkeypatch)
+  monkeypatch.setattr(serv_g, "traffic_light", lambda *a, **k: setattr(serv_g, "traffic_state", 1))
+  serv_g._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("green", go_after_red=True)))
+  assert not serv_g.tlv_yellow and not serv_g.tlv_early_yellow
+
+  # Stale tlv_early_yellow must never survive across an unrelated gap/red/none/highway/status change.
+  serv_stale, clock = _accepted_yellow(monkeypatch)
+  serv_stale._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("none")))
+  assert not serv_stale.tlv_early_yellow and not serv_stale.tlv_early_yellow_bridge
+  serv_stale2, clock = _accepted_yellow(monkeypatch)
+  serv_stale2._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("none", rel_id=-1)))
+  assert serv_stale2.tlv_early_yellow  # 1-frame track loss inside hold preserves bridge
+  clock[0] = serv_stale2.tlv_hold_until + .1
+  serv_stale2._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("none", rel_id=-1)))
+  assert not serv_stale2.tlv_early_yellow and not serv_stale2.tlv_early_yellow_bridge
+
+  # 2. Full end-to-end chain (FramePipeline -> CarrotServ -> CarrotPlanner) matching Opus D1 repro:
+  #    lifting carry-over gas around single-head yellow confirmation must match base's stop vs
+  #    override outcome BOTH without and with a prior queued go.
+  def run_chain(early_enabled: bool, go_before: bool, lift_offset: float):
+    clk = [100.0]
+    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: clk[0])
+    monkeypatch.setattr(cf.time, "monotonic", lambda: clk[0])
+    L = tracker.LampClass
+    geom = pipeline.FramePipeline.geometry("far", 600., 1928, 1208, 2648.)
+    pipe = pipeline.FramePipeline(None, decode.PlaceholderDecoder(), classifier=backends.StubClassifier(cls=0, prob=.9))
+    pipe._classify_tracks = lambda *a, **k: False
+    pipe._relocalize = lambda *a, **k: None
+    if not early_enabled:
+      pipe._turned_yellow = lambda confirmed, survivors, now: confirmed
+    odo = tracker.EgoOdometry()
+    pipe.ego = tracker.EgoFrame(odo=odo, focal_px=2648., foe_x=964., foe_y=600., image_w=1928, image_h=1208)
+    t1 = tracker.Track(track_id=1, first_frame=0, last_frame=0, cls=L.GREEN, score=.95,
+                       box=(944., 410., 984., 430.), view="far", focal_px=2648.)
+    t2 = tracker.Track(track_id=2, first_frame=0, last_frame=0, cls=L.GREEN, score=.95,
+                       box=(1024., 410., 1064., 430.), view="far", focal_px=2648.)
+    pipe.tracker.tracks[:] = [t1, t2]
+
+    # Track 1 (followed) turns yellow at t=0.8 s (single-head confirmed at t=1.3 s);
+    # sibling track 2 turns yellow at t=0.7 s -> 3+3 sibling-bar early yellow at t=1.0 s (0.3 s earlier).
+    outs = []
+    for k in range(30):
+      t = round(k * 0.1, 2)
+      now = 100.0 + t
+      c1 = L.GREEN if k < 8 else L.YELLOW if k < 20 else L.RED
+      c2 = L.GREEN if k < 7 else L.YELLOW if k < 20 else L.RED
+      t1.votes.append((now, c1, 0.95))
+      t2.votes.append((now, c2, 0.95))
+      out = pipe.infer("far", geom, image_width=1928, now=now, detect=False, left_intent=False,
+                       v_ego_kph=50., path_x=(), path_y=())
+      tr = pipe.tracker.track_by_id(out.track_id)
+      vc = int(tr.votes[-1][1]) if tr is not None and tr.votes else -1
+      outs.append((t, out, pipe.last_relevant_box, vc))
+
+    if early_enabled:
+      yh = next(t for t, o, _, _ in outs if o.early_yellow)
+      yb = next(t for t, o, _, _ in outs if o.state == tracker.SignalState.yellow and not o.early_yellow)
+      assert yh < yb
+    else:
+      yb = next(t for t, o, _, _ in outs if o.state == tracker.SignalState.yellow)
+
+    serv = make_serv(2)
+    p = planner_for_gate(False)
+    p.trafficLightDetectMode = 2
+    p.tlvStopGo = 1
+    p.myDrivingMode = cf.DrivingMode.Normal
+    p.tlv_tiers = TlvStopTiers()
+    p._tlv_tier_in = TierIn
+    p.tlv_red_active = False
+
+    lift_t = round(yb + lift_offset, 2)
+    overridden = False
+    stopped = False
+    for step_idx in range(2 * len(outs)):
+      u = round(step_idx * 0.05, 2)
+      clk[0] = 100.0 + u
+      if step_idx % 2 == 0:
+        _, out, box, vc = outs[step_idx // 2]
+        st_name = "redLikely" if out.red_likely else out.state.name
+        msg = tlv_message(st_name, conf=float(out.state_conf), rel_id=int(out.track_id) if box else -1,
+                          rel_box=tuple(float(v) for v in box) if box else (920., 400., 960., 440.),
+                          vote=vc, go_after_red=go_before and st_name in ("green", "greenLeft", "left"),
+                          early_yellow=bool(out.early_yellow))
+        msg.relevantDetSupport = 3
+        msg.relevantRangeM = 30.
+        sm_s = FakeSM(carrotTlv=msg)
+        sm_s.logMonoTime["carrotTlv"] = int(clk[0] * 1e9) - 1
+        serv._update_tlv_fusion(sm_s)
+        serv._update_cmd()
+      st, sr = serv.traffic_state, serv.traffic_state_src
+      yel = bool(serv.tlv_yellow and st == 1 and sr == 1)
+      cm = carrot_man_message(state=st, src=sr, det_support=3 if st == 1 else 0)
+      cm.tlvYellow = yel
+      gas = u < lift_t
+      sm_p = gate_sm(cm, gas=gas)
+      sm_p.recv_time["carrotMan"] = clk[0]
+      cs = sm_p["carState"]
+      cs.brakePressed, cs.steeringAngleDeg = False, 0.
+      p._update_tlv_gas_cooldown(cs)
+      p.tlv_red_active = st in (1, 4) and sr == 1
+      p._update_coast_cap(13.9)
+      p._update_tlv_stop_go(sm_p, cs, 13.9, False, 0., 50., 2.4, [60.], [13.9], p.tlv_red_active)
+      overridden = overridden or p.tlv_tiers.gas_ep or p.tlv_gas_cooldown_frames > 0
+      stopped = stopped or bool(p.tlv_stop_committed or p.tlv_soft_active)
+    return overridden, stopped
+
+  for lift_offset, expected in ((-0.05, (False, True)), (0.05, (False, True)), (0.10, (False, True)),
+                                (0.15, (True, False)), (0.20, (True, False))):
+    assert run_chain(False, False, lift_offset) == expected
+    assert run_chain(True, False, lift_offset) == expected
+  for lift_offset, expected in ((-0.05, (False, True)), (0.05, (True, False)), (0.10, (True, False))):
+    assert run_chain(False, True, lift_offset) == expected
+    assert run_chain(True, True, lift_offset) == expected
+
+
+@pytest.mark.parametrize("reason", ["suspended", "invalid", "unseen", "dead", "off", "weak_redLikely", "lost_rel"])
+def test_tlv_yellow_kept_while_yellow_stop_is_held(monkeypatch, reason):
+  """A held yellow must not be mislabeled as a confirmed red across suspensions, missing boxes, or rejected redLikely."""
+  serv, _ = _accepted_yellow(monkeypatch)
+  serv.tlv_hole_slow = True
+  if reason == "lost_rel":
+    sm = FakeSM(carrotTlv=tlv_message("none", rel_id=-1))
+  elif reason == "weak_redLikely":
+    sm = FakeSM(carrotTlv=tlv_message("redLikely", conf=0.1))
+  else:
+    sm = FakeSM(carrotTlv=tlv_message("yellow", status="suspended" if reason == "suspended" else "running"))
+    if reason in ("invalid", "dead", "unseen"):
+      getattr(sm, {"invalid": "valid", "dead": "alive", "unseen": "seen"}[reason])["carrotTlv"] = False
+    if reason == "off":
+      serv.tlv_detect_mode = 0
+  serv._update_tlv_fusion(sm)
+  assert serv.traffic_state == 1 and serv.traffic_state_src == 1 and serv.tlv_yellow
+
+
+def test_yellow_carry_gas_handoff_and_fresh_override(monkeypatch):
+  from openpilot.selfdrive.carrot.tlv_stop_tiers import TierIn, TlvStopTiers
+  clock = _yellow_clock(monkeypatch)
+
+  def make_p(mode=2, lead_follow=False):
+    p = planner_for_gate(False)
+    p.trafficLightDetectMode = mode
+    p.tlvStopGo = 1
+    p.myDrivingMode = carrot_functions.DrivingMode.Normal
+    p.tlv_tiers = TlvStopTiers()
+    p._tlv_tier_in = TierIn
+    p.tlv_red_active = False
+    p.lead_follow_active = lead_follow
+    p.hi_stop_red_frames = 200
+    p.hi_stop_red_gap = 0
+    p.hi_stop_model_frames = 200
+    p.hi_stop_support_ok = True
+    p._hi_stop_carrot_man = carrot_man_message(state=1, src=1, det_support=2)
+    return p
+
+  def tick(p, state, yellow, gas, v_ego=10.):
+    cm = carrot_man_message(state=state, src=1 if state else 0, det_support=2 if state else 0)
+    cm.tlvYellow = yellow
+    sm = gate_sm(cm, gas=gas)
+    sm.recv_time["carrotMan"] = clock[0]
+    cs = sm["carState"]
+    cs.brakePressed, cs.steeringAngleDeg = False, 0.
+    p._update_tlv_gas_cooldown(cs)
+    p.tlv_red_active = state in (1, 4)
+    p._update_coast_cap(v_ego)
+    p._update_tlv_stop_go(sm, cs, v_ego, p.lead_follow_active, 0., 50., 2.4, [60.], [v_ego], p.tlv_red_active)
+    clock[0] += .05
+
+  # Behind a lead car (no active red effect), holding carry-over gas from yellow into red must not arm 10 s cooldown.
+  p_lead = make_p(mode=2, lead_follow=True)
+  tick(p_lead, 0, False, True)
+  tick(p_lead, 1, True, True)
+  assert p_lead.tlv_yellow_carry_gas and not p_lead.coast_cap_active
+  tick(p_lead, 1, False, True)
+  assert not p_lead.tlv_yellow_carry_gas and p_lead.tlv_gas_cooldown_frames == 0 and p_lead.tlv_tiers.gas_ep
+
+  # Lifting a carry-over foot during yellow immediately enables coast cap & stop with zero 1-tick lag;
+  # pressing gas again 1 tick later immediately arms the 10 s cooldown.
+  p_lift = make_p(mode=2, lead_follow=False)
+  tick(p_lift, 0, False, True)
+  tick(p_lift, 1, True, True)
+  assert p_lift.tlv_yellow_carry_gas and not p_lift.coast_cap_active and p_lift.tlv_gas_cooldown_frames == 0
+  # _update_coast_cap and _check_model_stopping_hi both respect tlv_yellow_carry_gas.
+  p_lift._update_coast_cap(10.)
+  assert not p_lift.coast_cap_active and p_lift.tlv_coast_moving_frames == 0
+  assert not p_lift._check_model_stopping_hi(25., [25.] * 33, 0., 50., [0.] * 33, 100., 0.0)
+  tick(p_lift, 1, True, False)
+  assert not p_lift.tlv_yellow_carry_gas and p_lift.coast_cap_active and p_lift.tlv_stop_committed
+  assert p_lift._check_model_stopping_hi(25., [25.] * 33, 0., 50., [0.] * 33, 100., 0.0)
+  tick(p_lift, 1, True, True)
+  assert p_lift.tlv_gas_cooldown_frames == carrot_functions.TLV_GAS_COOLDOWN_FRAMES and not p_lift.coast_cap_active
+  assert not p_lift._check_model_stopping_hi(25., [25.] * 33, 0., 50., [0.] * 33, 100., 0.0)
+
+  # Holding carry-over gas past YELLOW_CARRY_MAX_S OR into single-head yellow / confirmed red immediately arms 10 s cooldown and clears standstill hold.
+  for end_by_red in (False, True):
+    p_hold = make_p(mode=2, lead_follow=False)
+    tick(p_hold, 0, False, True)
+    tick(p_hold, 1, True, True)
+    assert p_hold.tlv_yellow_carry_gas and p_hold.tlv_gas_cooldown_frames == 0
+    if end_by_red:
+      p_hold.tlv_standstill_hold_frames = 5
+      tick(p_hold, 1, False, True)
+    else:
+      for _ in range(80):
+        tick(p_hold, 1, True, True)
+        assert p_hold.tlv_yellow_carry_gas and p_hold.tlv_gas_cooldown_frames == 0
+      p_hold.tlv_standstill_hold_frames = 5
+      tick(p_hold, 1, True, True)
+    assert not p_hold.tlv_yellow_carry_gas and p_hold.tlv_tiers.gas_ep
+    assert p_hold.tlv_gas_cooldown_frames == carrot_functions.TLV_GAS_COOLDOWN_FRAMES
+    assert p_hold.tlv_standstill_hold_frames == 0 and not p_hold.coast_cap_active
+
+  # >= 82 km/h flicker: early yellow with carry-over gas neither triggers nor charges hi_stop_red_frames.
+  p_hi = make_p(mode=2, lead_follow=False)
+  p_hi.hi_stop_red_frames = 0
+  p_hi.tlv_tiers.prev_gas = True
+  p_hi.tlv_tiers.gas_ep = False
+  p_hi.tlv_yellow_carry_gas = False
+  cm_early = carrot_man_message(state=1, src=1, det_support=2)
+  cm_early.tlvYellow = True
+  p_hi._hi_stop_carrot_man = cm_early
+  p_hi._hi_stop_gas_pressed = True
+  assert not p_hi._check_model_stopping_hi(25., [25.] * 33, 0., 50., [0.] * 33, 100., 0.0)
+  assert p_hi.hi_stop_red_frames == 0
+  p_hi.hi_stop_red_frames = 200
+  p_hi._hi_stop_gas_pressed = False
+  assert p_hi._check_model_stopping_hi(25., [25.] * 33, 0., 50., [0.] * 33, 100., 0.0)
+  p_hi._hi_stop_gas_pressed = True
+  p_hi.tlv_tiers.gas_ep = True
+  assert p_hi._check_model_stopping_hi(25., [25.] * 33, 0., 50., [0.] * 33, 100., 0.0)
+
+  # Deliberate fresh gas press AFTER yellow arrives immediately arms 10 s cooldown (B4/B5/B6).
+  p_fresh = make_p(mode=2, lead_follow=False)
+  tick(p_fresh, 1, True, False)
+  assert not p_fresh.tlv_yellow_carry_gas and p_fresh.tlv_stop_committed and p_fresh.coast_cap_active
+  tick(p_fresh, 1, True, True)
+  assert p_fresh.tlv_tiers.gas_ep and p_fresh.tlv_gas_cooldown_frames == carrot_functions.TLV_GAS_COOLDOWN_FRAMES
+  assert not p_fresh.coast_cap_active and not p_fresh.tlv_stop_committed and not p_fresh.tlv_soft_active
+
+
+def test_yellow_tail_until_expiry(monkeypatch):
+  serv, clock = _accepted_yellow(monkeypatch)
+  serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("none", rel_id=-1)))
+  assert serv.tlv_yellow and serv.traffic_state == 1
+  clock[0] = serv.tlv_hold_until + .1
+  for _ in range(7):
+    serv._update_cmd()
+  assert not serv.tlv_yellow and serv.traffic_state == 0
+
+
+@pytest.mark.parametrize("state,src", [(0, 1), (2, 1), (1, 0)])
+def test_unaccepted_yellow_never_marks_another_state(monkeypatch, state, src):
+  serv, _ = _accepted_yellow(monkeypatch)
+  serv.traffic_state, serv.traffic_state_src = state, src
+  monkeypatch.setattr(serv, "traffic_light", lambda *args, **kwargs: None)
+  serv._update_tlv_fusion(FakeSM(carrotTlv=tlv_message("yellow", early_yellow=True)))
+  assert not serv.tlv_yellow
+
+
+@pytest.mark.parametrize("state,src,expected", [(1, 1, True), (2, 1, False), (4, 1, False), (0, 0, False), (1, 0, False)])
+def test_tlv_yellow_publish_requires_src1_red_state(monkeypatch, state, src, expected):
+  from test_tlv_top_exit import PublishSM, _car_state, publish_serv
+  assert CarrotServ.__new__(CarrotServ).tlv_yellow is False
+  serv, sent = publish_serv(monkeypatch)
+  monkeypatch.setattr(serv, "_update_tlv_fusion", lambda _sm: None)
+  monkeypatch.setattr(serv, "_update_cmd", lambda: None)
+  serv.traffic_state, serv.traffic_state_src, serv.tlv_yellow = state, src, True
+  sm = PublishSM(carrotTlv=tlv_message("none"), carState=_car_state(v_ego=10.),
+                 selfdriveState=SimpleNamespace(distanceTraveled=0.),
+                 longitudinalPlan=SimpleNamespace(trafficState=1, xState=SimpleNamespace(raw=0)))
+  serv.update_navi("", sm, SimpleNamespace(send=lambda name, msg: sent.update({name: msg})), 0., [], [], 0., "gpsLocationExternal")
+  assert sent["carrotMan"].carrotMan.tlvYellow is expected
+
+
+def test_yellow_carry_refreshes_running_cooldown_and_toggle_off_clears_flag():
+  p = planner_for_gate(False)
+  p.tlv_yellow_carry_gas = True
+  p.tlv_gas_cooldown_frames = 1
+  p._update_tlv_gas_cooldown(SimpleNamespace(gasPressed=True))
+  assert p.tlv_gas_cooldown_frames == carrot_functions.TLV_GAS_COOLDOWN_FRAMES
+  # While carry-over gas is active and cooldown is 0, _update_tlv_gas_cooldown must NOT arm cooldown even if coast_cap_active is set.
+  p.tlv_gas_cooldown_frames = 0
+  p.coast_cap_active = True
+  p._update_tlv_gas_cooldown(SimpleNamespace(gasPressed=True))
+  assert p.tlv_gas_cooldown_frames == 0
+  p.tlvStopGo = 0
+  p._update_tlv_stop_go(None, None, 10., False, 0., 50., 2.4, [], [], False)
+  assert not p.tlv_yellow_carry_gas
+
+
+@pytest.mark.parametrize("status,state,red_likely,last_early,expected", [
+  ("running", "yellow", False, True, True),
+  ("running", "yellow", False, False, False),
+  ("running", "yellow", True, True, False),
+  ("running", "red", False, True, False),
+  ("suspended", "yellow", False, True, False),
+])
+def test_tlvd_publish_early_yellow(status, state, red_likely, last_early, expected):
+  from openpilot.selfdrive.carrot.tlv import tlvd, tracker
+  d = tlvd.TlvRunner.__new__(tlvd.TlvRunner)
+  d.last_view = "far"
+  d.dropped = 0
+  d.skipped_budget = 0
+  d.budget = SimpleNamespace(credit=1.0, duty=0.1, estimate_ms=lambda *a: 1.0)
+  d._frame_rate = lambda *a: 5.0
+  d._ordered_dets = lambda: []
+  d._is_before_turn = lambda: False
+  d._left_intent = lambda: False
+  d.wide_green = SimpleNamespace(go_s=-1e9)
+  d.cars = SimpleNamespace(take=lambda: (0, [], 0.0, 0.0, 0.0, 0.0))
+  sent = []
+  d.pub = SimpleNamespace(send=lambda name, msg: sent.append(msg))
+  d.pipeline = SimpleNamespace(
+    infer_ms=1.0, proc_ms=1.0, tail_gated_total=0, last_track_id=-1, last_red_likely=red_likely,
+    last_state=getattr(tracker.SignalState, state), last_conf=0.9, last_relevant_box=None,
+    last_relevant_det_support=0, red_sustain_total=0, last_released=False, confirmed_go_track_id=-1,
+    last_early_yellow=last_early, probe=None,
+    tracker=SimpleNamespace(track_by_id=lambda _id: None),
+  )
+  d._publish(status, "")
+  assert sent[-1].carrotTlv.earlyYellow is expected

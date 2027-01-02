@@ -284,6 +284,7 @@ class CarrotPlanner:
     self.tlv_standstill_hold_frames = 0
     self.tlv_hold_run = False  # W74D B1: at most one 120 s hold per unknown run
     self.tlv_gas_cooldown_frames = 0
+    self.tlv_yellow_carry_gas = False
     self.left_blinker_pre_stop = False
     self.left_blinker_off_frames = 0
     self.a4_frame = 0
@@ -357,6 +358,7 @@ class CarrotPlanner:
     self.tlv_log_coast_t = -1e9
     # W147 v2: >= 82 km/h TLV-corroborated model stop state.
     self._hi_stop_carrot_man = None
+    self._hi_stop_gas_pressed = False
     self.hi_stop_red_frames = 0
     self.hi_stop_red_gap = 0
     self.hi_stop_model_frames = 0
@@ -587,8 +589,14 @@ class CarrotPlanner:
     self.hi_stop_model_frames = self.hi_stop_model_frames + 1 if expr else 0
 
     man = self._hi_stop_carrot_man
+    early_carry = bool(
+      getattr(self, 'tlv_yellow_carry_gas', False)
+      or (man is not None and getattr(man, 'tlvYellow', False)
+          and getattr(self, '_hi_stop_gas_pressed', False)
+          and self.tlv_tiers.prev_gas and not self.tlv_tiers.gas_ep)
+    )
     red = False
-    if man is not None:
+    if man is not None and not early_carry:
       # Absent/old fields read as 0: a route that never logged the detector
       # state or the support can never unlock the >= 82 km/h branch.
       red = (int(getattr(man, 'trafficStateSrc', 0)) == 1
@@ -612,7 +620,7 @@ class CarrotPlanner:
     red_ok = self.hi_stop_red_frames * DT_MDL >= TLV_HI_STOP_RED_S
     model_ok = self.hi_stop_model_frames * DT_MDL >= TLV_HI_STOP_MODEL_S
     return bool(expr and red_ok and model_ok and self.hi_stop_support_ok
-                and self.tlv_gas_cooldown_frames == 0)
+                and self.tlv_gas_cooldown_frames == 0 and not early_carry)
 
   def check_model_stopping(self, v_cruise, v, v_ego, a_ego, model_x, y, d_rel):
     v_ego_kph = v_ego * CV.MS_TO_KPH
@@ -696,12 +704,8 @@ class CarrotPlanner:
     except Exception:
       return False
 
-  def _update_tlv_gas_cooldown(self, carstate) -> None:
-    """B3 gas override: gas pressed while a TLV effect is active (redLikely
-    coast cap, standstill red hold, src-1 stay-stop) suppresses every TLV
-    control effect for 10 s after release, in frame/DT_MDL timing. Ordinary
-    non-TLV behavior continues."""
-    effect_active = (
+  def _tlv_red_effect_active(self) -> bool:
+    return (
       # Gas on a red that is only suspected overrides nothing: the 10 s would swallow the real red right after it.
       (self.coast_cap_active and not getattr(self, 'tlv_red_suspected', False))
       or self.tlv_standstill_hold_frames > 0
@@ -709,6 +713,13 @@ class CarrotPlanner:
       or getattr(self, 'tlv_stop_committed', False)
       or getattr(self, 'tlv_soft_active', False)
     )
+
+  def _update_tlv_gas_cooldown(self, carstate) -> None:
+    """B3 gas override: gas pressed while a TLV effect is active (redLikely
+    coast cap, standstill red hold, src-1 stay-stop) suppresses every TLV
+    control effect for 10 s after release, in frame/DT_MDL timing. Ordinary
+    non-TLV behavior continues."""
+    effect_active = not getattr(self, 'tlv_yellow_carry_gas', False) and self._tlv_red_effect_active()
     if carstate.gasPressed and (effect_active or self.tlv_gas_cooldown_frames > 0):
       self.tlv_gas_cooldown_frames = TLV_GAS_COOLDOWN_FRAMES
     elif not carstate.gasPressed and self.tlv_gas_cooldown_frames > 0:
@@ -796,6 +807,7 @@ class CarrotPlanner:
     carrot_man = get_carrot_man(sm)
     # W147 v2: the >= 82 km/h unlock reads the fusion's own state + support.
     self._hi_stop_carrot_man = carrot_man
+    self._hi_stop_gas_pressed = bool(carstate.gasPressed)
     if carrot_man is not None:
       state_in = int(carrot_man.trafficState)
       src_in = int(getattr(carrot_man, 'trafficStateSrc', 0))
@@ -1176,6 +1188,7 @@ class CarrotPlanner:
       self.tlv_coast_stop_sign_seen = False
       self.tlv_coast_released = False
     cap = (self.trafficLightDetectMode == 2 and self.tlv_red_active
+           and not getattr(self, 'tlv_yellow_carry_gas', False)
            and self.tlv_gas_cooldown_frames == 0 and not getattr(self, 'tlv_red_rides_along', False))
     if cap:
       if self.last_model_stop_sign:
@@ -1241,10 +1254,18 @@ class CarrotPlanner:
     logic (TLV green in mode 2, driver in mode 1). Any exit edge releases."""
     if (getattr(self, 'tlvStopGo', 0) != 1 and not getattr(self, 'tlv_stop_committed', False)
         and not getattr(self, 'tlv_soft_active', False)):
-      return  # toggle off: touch nothing (byte-identical behaviour)
+      self.tlv_yellow_carry_gas = False
+      return
     enabled = (getattr(self, 'tlvStopGo', 0) == 1 and self.trafficLightDetectMode >= 1
                and self.myDrivingMode != DrivingMode.High)
     tiers = self.tlv_tiers
+    conf = self._read_tlv_confirmed_red(sm)
+    try:
+      carrot_man = sm['carrotMan'] if conf else None
+    except KeyError:
+      carrot_man = None
+    tlv_yellow = bool(getattr(carrot_man, 'tlvYellow', False))
+    was_carry = bool(getattr(self, 'tlv_yellow_carry_gas', False))
     stop_x = float(stop_x)
     tiers.update(self._tlv_tier_in(
       t=time.monotonic(), v_ego=float(v_ego),
@@ -1252,7 +1273,7 @@ class CarrotPlanner:
       blinker=bool(carstate.leftBlinker or carstate.rightBlinker),
       steer_ok=bool(is_traffic_stop_entry_allowed(carstate.steeringAngleDeg)),
       lead=bool(lead or self.lead_follow_active),
-      raw_red=bool(tlv_red_raw), conf=self._read_tlv_confirmed_red(sm), go=self._read_tlv_go(sm),
+      raw_red=bool(tlv_red_raw), conf=conf, yellow=tlv_yellow, go=self._read_tlv_go(sm),
       gated_red=bool(self.tlv_red_active), model_stop=bool(self.last_model_stop_sign),
       x_end=float(x[-1]), v0=float(v[0]), y_end=float(y_end), v_end=float(v[-1]), stop_x=stop_x,
       comfort_brake=float(comfort_brake),
@@ -1261,6 +1282,18 @@ class CarrotPlanner:
       enabled=enabled,
       range_m=self._read_tlv_range_m(sm), proven=self._read_tlv_proven(sm),
     ))
+    self.tlv_yellow_carry_gas = bool(enabled and tiers.yellow_carry_gas)
+    if self.tlv_yellow_carry_gas:
+      self.coast_cap_active = False
+    elif was_carry:
+      # Carry-over gas ended (lifted, timed out, or confirmed red arrived):
+      # refresh coast cap now so there is no 1-tick lag, and if the pedal is
+      # still down on an active red/yellow effect, arm the 10 s override at once.
+      self._update_coast_cap(float(v_ego))
+      if carstate.gasPressed and self._tlv_red_effect_active():
+        self.tlv_gas_cooldown_frames = TLV_GAS_COOLDOWN_FRAMES
+        self.tlv_standstill_hold_frames = 0
+        self.coast_cap_active = False
     self.tlv_stop_committed = tiers.committed
     self.tlv_soft_active = tiers.soft_active
     self.tlv_soft_firm = tiers.soft_firm

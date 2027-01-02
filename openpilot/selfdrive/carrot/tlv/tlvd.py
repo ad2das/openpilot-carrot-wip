@@ -1037,6 +1037,12 @@ class TlvRunner:
     out.relevantVoteAgeMs = int(vote_age_ms)
     out.wideGreen = (status == STATUS_RUNNING and now - self.wide_green.go_s <= widecam.GO_S
                      and self.pipeline.last_state == tracker.SignalState.none and not self._left_intent())
+    out.earlyYellow = bool(
+      status == STATUS_RUNNING
+      and not self.pipeline.last_red_likely
+      and self.pipeline.last_state == tracker.SignalState.yellow
+      and getattr(self.pipeline, "last_early_yellow", False)
+    )
     out.carFrameId, seen, out.carsMs, out.carsX0, out.carsY0, out.carsLight = self.cars.take()
     out.init("cars", len(seen))
     for car, (x1, y1, x2, y2, score) in zip(out.cars, seen, strict=True):

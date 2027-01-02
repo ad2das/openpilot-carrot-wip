@@ -423,3 +423,119 @@ def test_a_committed_stop_in_a_bend_goes_on_when_the_path_moves_farther_to_the_s
   assert state.committed
   rows = walk(state, 1.05, 4.0, lambda t: bend_in(t, y_end=40.0, v_end=9.0))
   assert all(r[2] for r in rows)
+
+
+@pytest.mark.parametrize("lift,red", [(0.3, 1.4), (0.8, 1.4), (1.2, 1.3), (1.7, 1.8), (0.6, 2.8)])
+def test_carry_over_gas_before_yellow_lifts_cleanly_without_cancelling_yellow_or_red(lift, red):
+  state = TlvStopTiers()
+  # Foot is already on the gas before yellow arrives (t < 0.0 -> prev_gas = True).
+  state.update(tier_in(-0.1, v=15., raw_red=False, conf=False, gated_red=False, gas=True))
+  state.update(tier_in(-0.05, v=15., raw_red=False, conf=False, gated_red=False, gas=True))
+  for k in range(80):
+    t = round(k * DT, 2)
+    gas = t < lift
+    state.update(tier_in(t, v=15., x_end=70., stop_x=50., yellow=t < red, gas=gas))
+    assert not state.gas_ep
+    if gas:
+      assert state.yellow_carry_gas and not state.committed and not state.soft_active
+    else:
+      assert not state.yellow_carry_gas and state.soft_active
+  assert state.committed
+
+
+def test_carry_over_gas_held_past_limit_or_into_red_overrides_immediately():
+  # Holding a carry-over foot past YELLOW_CARRY_MAX_S overrides during yellow.
+  state = TlvStopTiers()
+  state.update(tier_in(-0.05, v=15., raw_red=False, conf=False, gated_red=False, gas=True))
+  for k in range(81):  # 0.00 .. 4.00 inclusive: carry-over active
+    t = round(k * DT, 2)
+    state.update(tier_in(t, v=15., x_end=70., stop_x=50., yellow=True, gas=True))
+    assert state.yellow_carry_gas and not state.gas_ep
+  state.update(tier_in(4.05, v=15., x_end=70., stop_x=50., yellow=True, gas=True))
+  assert not state.yellow_carry_gas and state.gas_ep
+  state.update(tier_in(4.10, v=15., x_end=70., stop_x=50., yellow=False, gas=False))
+  assert state.gas_ep and not state.soft_active and not state.committed
+
+  # Holding a carry-over foot into single-head yellow or confirmed red (yellow=False) overrides immediately.
+  state2 = TlvStopTiers()
+  state2.update(tier_in(-0.05, v=15., raw_red=False, conf=False, gated_red=False, gas=True))
+  for k in range(36):  # 0.00 .. 1.75: early bar-shared yellow
+    state2.update(tier_in(round(k * DT, 2), v=15., x_end=70., stop_x=50., yellow=True, gas=True))
+    assert state2.yellow_carry_gas and not state2.gas_ep
+  state2.update(tier_in(1.80, v=15., x_end=70., stop_x=50., yellow=False, gas=True))
+  assert not state2.yellow_carry_gas and state2.gas_ep
+  state2.update(tier_in(1.85, v=15., x_end=70., stop_x=50., yellow=False, gas=False))
+  assert state2.gas_ep and not state2.soft_active and not state2.committed
+
+
+def test_fresh_gas_pressed_after_yellow_arrives_overrides_both_yellow_and_following_red():
+  # Pressing gas freshly AFTER yellow arrives is a deliberate driver override (B4/B5).
+  state = TlvStopTiers()
+  state.update(tier_in(0.0, v=10., stop_x=50., yellow=True, gas=False))
+  assert state.soft_active and state.committed and not state.yellow_carry_gas
+  state.update(tier_in(0.05, v=10., stop_x=50., yellow=True, gas=True))
+  assert state.events == [("soft", "release", "gas"), ("stop", "release", "gas")]
+  assert state.gas_ep and not state.yellow_carry_gas
+  # Even if the driver was on gas on tick 0 with no prior gas (prev_gas=False), it overrides.
+  state2 = TlvStopTiers()
+  state2.update(tier_in(0.0, v=10., stop_x=50., yellow=True, gas=True))
+  assert state2.gas_ep and not state2.yellow_carry_gas
+  # Lifting before red does NOT rearm soft or commit on yellow or on the following red.
+  for k in range(2, 40):
+    t = round(k * DT, 2)
+    state.update(tier_in(t, v=10., stop_x=50., yellow=t < 1.0, gas=False))
+    assert state.gas_ep and not state.soft_active and not state.committed
+  # After the 2.5 s red-end hold expires without red, gas_ep clears.
+  for k in range(55):
+    state.update(tier_in(round(2.0 + k * DT, 2), v=10., stop_x=50., raw_red=False, gated_red=False, conf=False))
+  assert not state.gas_ep
+
+
+def test_carry_over_gas_cannot_rearm_on_same_episode_or_across_go_or_when_disabled_or_slow():
+  # Once a confirmed yellow episode is active (prev_ep_conf), pressing gas after a brief lift cannot re-enter carry.
+  s = TlvStopTiers()
+  s.update(tier_in(-0.05, v=15., raw_red=False, conf=False, gated_red=False, gas=True))
+  s.update(tier_in(0.0, v=15., yellow=True, gas=True))
+  assert s.yellow_carry_gas
+  s.update(tier_in(0.05, v=15., yellow=True, gas=False))
+  assert not s.yellow_carry_gas and not s.gas_ep
+  # Even if yellow briefly drops out for 0.1 s while gas is pressed, prev_ep_conf blocks carry re-entry.
+  s.update(tier_in(0.10, v=15., raw_red=False, conf=False, gated_red=False, gas=True))
+  assert s.gas_ep and not s.yellow_carry_gas
+  s.update(tier_in(0.15, v=15., yellow=True, gas=True))
+  assert s.gas_ep and not s.yellow_carry_gas
+
+  # After a green (go=True) ends a prior episode, a brand-new yellow with carry-over gas CAN enter carry.
+  s2 = TlvStopTiers()
+  s2.update(tier_in(0.0, v=15., yellow=False, gas=False))
+  s2.update(tier_in(0.05, v=15., raw_red=False, conf=False, gated_red=False, go=True, gas=True))
+  s2.update(tier_in(0.10, v=15., yellow=True, gas=True))
+  assert s2.yellow_carry_gas
+  # A go signal clears carry immediately.
+  s2.update(tier_in(0.15, v=15., raw_red=False, conf=False, gated_red=False, go=True, gas=True))
+  assert not s2.yellow_carry_gas and s2.yellow_carry_t0 is None
+
+  # Disabled or stopped (<= STOP_MIN_MPS) never grants carry exemption.
+  for enabled, v in ((False, 15.), (True, 0.), (True, 0.3)):
+    s3 = TlvStopTiers()
+    s3.update(tier_in(-0.05, v=v, enabled=enabled, raw_red=False, conf=False, gated_red=False, gas=True))
+    s3.update(tier_in(0.0, v=v, enabled=enabled, yellow=True, gas=True))
+    assert not s3.yellow_carry_gas and s3.gas_ep
+
+  # Backward clock jump or expired episode clears carry; defaults are clean.
+  s4 = TlvStopTiers()
+  assert not s4.yellow_carry_gas and not s4.prev_gas and s4.yellow_carry_t0 is None and not tier_in().yellow
+  s4.update(tier_in(1.0, v=15., raw_red=False, conf=False, gated_red=False, gas=True))
+  s4.update(tier_in(1.05, v=15., yellow=True, gas=True))
+  assert s4.yellow_carry_gas
+  s4.update(tier_in(1.0, v=15., yellow=True, gas=True))  # backward dt < 0
+  assert not s4.yellow_carry_gas and s4.gas_ep
+
+  # Suspected red (conf=False) followed by confirmed yellow while gas stays pressed still enters carry cleanly.
+  s5 = TlvStopTiers()
+  s5.update(tier_in(0.0, v=15., conf=False, gas=True))
+  assert not s5.yellow_carry_gas and not s5.gas_ep
+  s5.update(tier_in(0.05, v=15., conf=True, yellow=True, gas=True))
+  assert s5.yellow_carry_gas and not s5.gas_ep
+  s5.update(tier_in(0.10, v=15., conf=True, yellow=True, gas=False))
+  assert not s5.yellow_carry_gas and not s5.gas_ep and s5.soft_active

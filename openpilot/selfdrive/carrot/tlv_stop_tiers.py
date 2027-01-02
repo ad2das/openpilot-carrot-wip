@@ -60,6 +60,7 @@ STOP_MIN_DIST_M = 5.0
 STOP_MAX_DIST_M = 220.0
 STOP_DIST_PER_MPS = 10.5
 STOP_MAX_Y_M = 5.0
+YELLOW_CARRY_MAX_S = 4.0       # hard ceiling for carry-over gas during an early bar-shared yellow before single-head confirmation
 # In a bend the model's path ends farther to the side (01-01 16:28: 14 m at 145 m, and no stop for 4 s). There its end
 # must also be nearly a stop: it slows for the bend itself, too. A turn at a crossing goes farther to the side.
 BEND_MAX_SIDE = 0.2            # metres to the side per metre of path
@@ -104,6 +105,7 @@ class TierIn:
   range_m: float = 0.0      # fused monocular range to relevant red light (m); <=0 = unknown
   proven: bool = False      # that light is a standing signal (carrotTlv.relevantProven)
   v_end: float = math.inf   # velocity.x[-1]
+  yellow: bool = False      # confirmed stop came from yellow
 
 
 class TlvStopTiers:
@@ -121,6 +123,9 @@ class TlvStopTiers:
     self.ep_t0 = None
     self.ep_v0 = None
     self.last_conf_t = None
+    self.prev_gas: bool = False
+    self.yellow_carry_t0: float | None = None
+    self.yellow_carry_gas: bool = False
     self.last_go_t = None
     self.last_gated_t = None
     self.last_lead_t = None
@@ -227,6 +232,10 @@ class TlvStopTiers:
     self.cue_t0 = (self.cue_t0 if self.cue_t0 is not None else i.t) if (valid and rx <= CUE_RX_MAX) else None
     cue = self.cue_t0 is not None and i.t - self.cue_t0 >= CUE_MIN_S
 
+    # Snapshot whether a confirmed stop/yellow episode was already active before this tick.
+    prev_red_newer = self.last_conf_t is not None and (self.last_go_t is None or self.last_conf_t > self.last_go_t)
+    prev_ep_conf = prev_red_newer and i.t - self.last_conf_t <= TIER_H_S
+
     # raw red episode (tier 2): a suspected red (state 4) keeps it going, its age and speed count from the confirmed one
     if i.raw_red:
       if self.last_raw_t is None or i.t - self.last_raw_t > TIER_H_S:
@@ -260,11 +269,26 @@ class TlvStopTiers:
     d_est = self._update_range(i.t, i.range_m, i.v_ego)
     self.soft_range_m = d_est
 
+    # A foot already on the gas before an early bar-shared yellow arrived does not
+    # override while that yellow is still ahead of single-head confirmation; lifting
+    # lets the car stop right away, while holding into single-head yellow/red (or past
+    # YELLOW_CARRY_MAX_S) or pressing freshly after yellow overrides immediately as before.
+    if not prev_ep_conf and i.conf and i.yellow and not i.go and i.gas and self.prev_gas:
+      self.yellow_carry_t0 = i.t
+    carry = (self.yellow_carry_t0 is not None and i.enabled and i.gas and i.v_ego > STOP_MIN_MPS
+             and (held_raw or gated_held) and not i.go and not (i.conf and not i.yellow)
+             and 0.0 <= i.t - self.yellow_carry_t0 <= YELLOW_CARRY_MAX_S)
+    if not carry:
+      self.yellow_carry_t0 = None
+    self.yellow_carry_gas = carry
+    self.prev_gas = i.gas
+
     # driver gas while a confirmed red is recent overrides both tiers for the rest of that red episode
     if not (held_raw or gated_held):
       self.gas_ep = False
-    elif i.gas and conf_recent:
+    elif i.gas and conf_recent and not self.yellow_carry_gas:
       self.gas_ep = True
+
     if i.lead:
       if self.last_lead_t is None or i.t - self.last_lead_t > LEAD_CLEAR_S:
         self.lead_run_t0 = i.t
@@ -370,7 +394,8 @@ class TlvStopTiers:
       hi = max(STOP_MAX_DIST_M, STOP_DIST_PER_MPS * i.v_ego)
       age_ok = i.v_ego < STOP_AGE_MPS or (self.ep_t0 is not None and i.t - self.ep_t0 >= STOP_AGE_S)
       veto_on = i.v_ego >= VETO_MPS or (self.ep_v0 is not None and self.ep_v0 >= VETO_MPS)
-      if (held_raw and red_newer and not i.go and not self.gas_ep and lead_clear and conf_recent and age_ok
+      if (held_raw and red_newer and not i.go and not self.gas_ep
+          and lead_clear and conf_recent and age_ok
           and (cue or not veto_on)
           and STOP_MIN_MPS < i.v_ego < STOP_MAX_MPS and not i.gas and not i.cooldown and not i.lead
           and not i.blinker and i.steer_ok and not i.starting and ahead
