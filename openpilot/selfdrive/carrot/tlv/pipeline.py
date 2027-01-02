@@ -320,6 +320,7 @@ class FramePipeline:
     self._left_light_id = -1
     self._left_red: tuple[float, float, int, float] | None = None  # the red last followed: (time, distance, track, way travelled)
     self._left_cue_id = -1     # the light beside the path that gave the start, see _left_beside_path
+    self._left_first_red: tuple[float, int] | None = None  # nearest level red seen while standing: (odometer distance, track)
     self._red_lights: dict[int, tracker.Track] = {}  # the lights the red that is on came from
     self._left_stood = self._left_under_way = False
     self.stopped_match_votes = 0
@@ -368,6 +369,7 @@ class FramePipeline:
     self._left_light_id = -1
     self._left_red = None
     self._left_cue_id = -1
+    self._left_first_red = None
     self._red_lights.clear()
     self._left_stood = self._left_under_way = False
     self._own_reds.clear()     # a new tracker numbers from 1 again
@@ -761,6 +763,7 @@ class FramePipeline:
     if (self.last_released and self._left_cue_id == -1) or (rolling and self._left_stood):
       self._left_red = None  # The stop is over. Nothing is taken up again in the middle of the crossing.
       self._left_cue_id = -1
+      self._left_first_red = None
     cue = self.tracker.track_by_id(self._left_cue_id)
     if cue is not None:
       cue_confirmed_red = any(c[0] is cue and c[1] in tracker.RED_FAMILY for c in confirmed)
@@ -851,6 +854,10 @@ class FramePipeline:
     if high > wide:
       return None
     if not self.last_released:
+      if (self._left_first_red is not None
+          and track.track_id != self._left_first_red[1] and self._left_first_red[1] not in track.inherited_from
+          and tracker.estimate_distance_m(high, track.focal_px) > PAIR_MAX_SIZE * max(6.0, self._left_first_red[0] - travelled(view_args))):
+        return None
       for other, _, _ in near:
         if other.track_id == track.track_id:
           continue
@@ -1046,7 +1053,7 @@ class FramePipeline:
       self.machine = tracker.SignalStateMachine()
       self.last_early_yellow = False
       self._early_yellow_since = None
-      self.last_red_likely, self._left_red, self._left_cue_id = False, None, -1
+      self.last_red_likely, self._left_red, self._left_cue_id, self._left_first_red = False, None, -1, None
     if pending is not None:
       if corrected:
         self.refine_locks -= 1
@@ -1117,6 +1124,14 @@ class FramePipeline:
       self._red_lights[confirmed_relevant[0].track_id] = confirmed_relevant[0]
       self._left_red = (now, tracker.track_distance_m(confirmed_relevant[0], view_args["odo"]), confirmed_relevant[0].track_id,
                         travelled(view_args))
+      if self._standstill_since is not None:
+        reds = [light for light in confirmed if int(light[1]) in tracker.RED_FAMILY]
+        for track in {confirmed_relevant[0].track_id: confirmed_relevant[0],
+                      **{h[2].track_id: h[2] for h in self._left_lane_heads(reds, view_args)}}.values():
+          high, wide = (median(side) for side in zip(*track.sizes, strict=True))
+          first_m = travelled(view_args) + tracker.estimate_distance_m(high, track.focal_px)
+          if high <= wide and (self._left_first_red is None or first_m < self._left_first_red[0]):
+            self._left_first_red = (first_m, track.track_id)
       self._left_cue_id = -1
     # While the machine is red and the red was confirmed recently, a strong red
     # vote on the current relevant candidate refreshes the lamp so the 2 s off
@@ -1182,6 +1197,7 @@ class FramePipeline:
     if green_confirmed:
       self._left_red = None
       self._left_cue_id = -1
+      self._left_first_red = None
     # A held machine colour can outlive the lamp that supplied it. A new
     # candidate with red history still has to confirm its own green.
     self.confirmed_go_track_id = (confirmed_relevant[0].track_id

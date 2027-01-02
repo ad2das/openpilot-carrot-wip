@@ -591,14 +591,13 @@ def test_confirmed_green_arrow_evidence(case):
 
 
 def test_reappearing_own_red_clears_next_crossing_cue_and_holds_red():
-  # Opus F1 regression (r1): own light (30 m, 3 m right) is covered for 1.4 s,
-  # next crossing (48 m, 1 m right) becomes the cue on a swung path, then own
-  # returns as RED. _without_next_crossing drops the far cue and the pipeline
-  # must immediately fall back to own red instead of suppressing it forever.
+  # Layer 2 F1 regression (unseen own red + r5): car stops while own red (30 m, 3 m right)
+  # is occluded so next crossing (48 m, 1 m right) latches as cue on a swung path, then own
+  # appears as RED -> _without_next_crossing drops the far cue, immediately falls back to
+  # own red, and still starts cleanly once own gets its own arrow (r5).
   stop = Stop((3.0, 30.0), (1.0, 48.0))
   own, nxt = stop.pipe.tracker.tracks
-  assert stop.look(RED, RED, n=20).state == SignalState.red
-  # Own light covered by a bus: next crossing is followed as red.
+  # Own light unseen when stopping: next crossing is followed as red first.
   stop.pipe.tracker.tracks = [nxt]
   assert stop.look(RED, n=14).track_id == nxt.track_id
   # Path swings and next crossing gets an arrow -> cue latches on next.
@@ -611,6 +610,8 @@ def test_reappearing_own_red_clears_next_crossing_cue_and_holds_red():
     if i >= 2:
       assert (out.track_id, out.state, out.released) == (own.track_id, SignalState.red, False)
   assert stop.pipe._left_cue_id == -1 and stop.pipe._left_light_id == own.track_id
+  out = stop.look(GREEN_LEFT, GREEN_LEFT, n=4, path=TURNING)
+  assert (out.track_id, out.released) == (own.track_id, True)
 
 
 @pytest.mark.parametrize("left,expected_id", [(True, 1), (False, -1)])
@@ -619,11 +620,11 @@ def test_dropped_cue_same_frame_fallback_respects_left_intent(left, expected_id)
   # to drop the active cue must fall back immediately only when left intent is active.
   stop = Stop((3.0, 30.0), (1.0, 48.0))
   own, nxt = stop.pipe.tracker.tracks
-  stop.look(RED, RED, n=20)
   stop.pipe.tracker.tracks = [nxt]
   stop.look(RED, n=14)
   assert stop.look(GREEN_LEFT, n=5, path=TURNING).released
   # Pre-populate own with fresh confirmed RED votes so it confirms on the very first frame it reappears.
+  stop.pipe._own_reds.add(own.track_id)
   own.votes.clear()
   for k in range(4):
     own.votes.append((stop.now - (3 - k) * STEP, RED, 0.95))
@@ -633,3 +634,254 @@ def test_dropped_cue_same_frame_fallback_respects_left_intent(left, expected_id)
   assert stop.pipe._left_light_id == expected_id
   if expected_id == 1:
     assert (out.track_id, out.state, out.released) == (1, SignalState.red, False)
+
+
+def test_dropped_cue_keeps_existing_left_light_lock():
+  # When _left_light_id is already locked to a left-lane red while _without_next_crossing
+  # drops the active cue, the post-filter fallback must keep that sticky lock.
+  stop = Stop((1.0, 48.0), (6.0, 34.0), (5.0, 23.0))
+  nxt, head_a, head_b = stop.pipe.tracker.tracks
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, n=14).track_id == nxt.track_id
+  assert stop.look(GREEN_LEFT, n=5, path=TURNING).released
+  assert stop.pipe._left_cue_id == nxt.track_id
+  for t in (head_a, head_b):
+    t.votes.clear()
+    for k in range(4):
+      t.votes.append((stop.now - (3 - k) * STEP, RED, 0.95))
+  stop.pipe._left_light_id = head_a.track_id
+  stop.pipe.tracker.tracks = [nxt, head_a, head_b]
+  out = stop.look(GREEN_LEFT, RED, RED, kph=0.0, left=True, path=TURNING)
+  assert stop.pipe._left_cue_id == -1
+  assert stop.pipe._left_light_id == head_a.track_id
+  assert (out.track_id, out.state) == (head_a.track_id, SignalState.red)
+
+
+def test_first_light_guard_blocks_far_next_crossing_cue_and_allows_own_arrow():
+  # Layer 1 guard (Opus R2-1/R2-2 + r5): once own red (30 m) has been followed while
+  # standing, a covered-own handoff to a >1.4x farther next crossing (48 m) must not
+  # start beside the path; when own returns it holds red and starts on its own arrow.
+  for far_first in (False, True):
+    stop = Stop((1.0, 30.0), (2.0, 48.0))
+    own, nxt = stop.pipe.tracker.tracks
+    if far_first:
+      stop.pipe.tracker.tracks = [nxt]
+      assert stop.look(RED, n=14).track_id == nxt.track_id
+      stop.pipe.tracker.tracks = [own, nxt]
+    assert stop.look(RED, RED, n=20).track_id == own.track_id
+    stop.pipe.tracker.tracks = [nxt]
+    assert stop.look(RED, n=14).track_id == nxt.track_id
+    out = stop.look(GREEN_LEFT, n=8, path=TURNING)
+    assert not out.released and stop.pipe._left_cue_id == -1
+    stop.pipe.tracker.tracks = [own, nxt]
+    for i in range(20):
+      out = stop.look(RED, GREEN_LEFT, path=TURNING)
+      if i >= 2:
+        assert (out.track_id, out.state, out.released) == (own.track_id, SignalState.red, False)
+    out = stop.look(GREEN_LEFT, GREEN_LEFT, n=4, path=TURNING)
+    assert (out.track_id, out.released) == (own.track_id, True)
+
+
+@pytest.mark.parametrize(("nxt_distance", "allowed"), ((41.5, True), (42.5, False)))
+def test_first_light_guard_distance_boundary_and_reid(nxt_distance, allowed):
+  # PAIR_MAX_SIZE (1.4x) boundary on 30 m own red: 40 m (1.33x) allowed, 43 m (1.43x) blocked.
+  stop = Stop((1.0, 30.0), (2.0, nxt_distance))
+  own, nxt = stop.pipe.tracker.tracks
+  assert stop.look(RED, RED, n=20).track_id == own.track_id
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, n=14).track_id == nxt.track_id
+  assert stop.look(GREEN_LEFT, n=5, path=TURNING).released == allowed
+  if not allowed:
+    nxt.track_id, nxt.inherited_from = 9, (2,)
+    nxt.votes.clear()
+    for _ in range(5):
+      nxt.votes.append((stop.now + STEP, GREEN_LEFT, 0.95))
+      out = stop.look(None, path=TURNING)
+    assert not out.released
+
+
+@pytest.mark.parametrize("reid", (False, True))
+def test_first_light_guard_never_blocks_same_track_or_its_reid_child(reid):
+  # Box-size jitter on the same first light (or its settled re-ID child) must never
+  # block its own beside-path start even if its estimated distance exceeds 1.4x.
+  stop = Stop((3.0, 25.0))
+  own = stop.pipe.tracker.tracks[0]
+  assert stop.look(RED, n=14).track_id == own.track_id
+  stop.move(own.track_id, 3.0, 38.0)
+  own.sizes.clear()
+  if reid:
+    own.track_id, own.inherited_from = 2, (1,)
+    own.votes.clear()
+    for _ in range(4):
+      own.votes.append((stop.now + STEP, GREEN_LEFT, 0.95))
+      out = stop.look(None, path=TURNING)
+    assert out.released and out.track_id == 2
+  else:
+    assert stop.look(GREEN_LEFT, n=4, path=TURNING).released
+
+
+def test_first_light_guard_ignores_rolling_approach_and_upright_pedestrian_light():
+  # Approaching under a near head (15 m) at 20 km/h before stopping under a far head
+  # (28 m, 1.87x) of the same crossing must not poison _left_first_red.
+  stop = Stop((0.5, 15.0), (3.0, 28.0))
+  near_head, far_head = stop.pipe.tracker.tracks
+  assert stop.look(RED, RED, kph=20.0, n=12).track_id == near_head.track_id
+  stop.pipe.tracker.tracks = [far_head]
+  assert stop.look(RED, kph=0.0, n=14).track_id == far_head.track_id
+  assert stop.look(GREEN_LEFT, kph=0.0, n=4, path=TURNING).released
+  # An upright pedestrian housing (12 m, high > wide) followed while standing must not
+  # set _left_first_red and block a real horizontal head (35 m).
+  stop = Stop((0.5, 12.0), (3.0, 35.0))
+  ped, own = stop.pipe.tracker.tracks
+  ped.box = (ped.cx - 8.0, 150.0, ped.cx + 8.0, 182.0)
+  stop.pipe.tracker.tracks = [ped]
+  assert stop.look(RED, kph=0.0, n=14).track_id == ped.track_id
+  assert stop.pipe._left_first_red is None
+  stop.pipe.tracker.tracks = [own]
+  assert stop.look(RED, kph=0.0, n=14).track_id == own.track_id
+  assert stop.look(GREEN_LEFT, kph=0.0, n=4, path=TURNING).released
+
+
+@pytest.mark.parametrize("clear_by", ("reset", "rolling", "on_path_release", "green_confirmed", "no_signal"))
+def test_first_light_guard_clears_between_stops(clear_by):
+  stop = Stop((3.0, 20.0), (3.0, 45.0))
+  near_light, far_light = stop.pipe.tracker.tracks
+  stop.pipe.tracker.tracks = [near_light]
+  assert stop.look(RED, kph=0.0, n=14).track_id == near_light.track_id
+  assert stop.pipe._left_first_red is not None
+  if clear_by == "reset":
+    stop.pipe.reset()
+  elif clear_by == "rolling":
+    stop.look(RED, kph=6.0)
+  elif clear_by == "on_path_release":
+    assert stop.look(GREEN_LEFT, kph=0.0, n=4).released
+    stop.look(GREEN_LEFT, kph=0.0)
+  elif clear_by == "green_confirmed":
+    # Release beside the path so _left_cue_id != -1 and _update_left_light keeps
+    # _left_first_red intact until green_confirmed explicitly clears it.
+    assert stop.look(GREEN_LEFT, kph=0.0, n=4, path=TURNING).released
+    assert stop.pipe._left_cue_id == near_light.track_id and stop.pipe._left_first_red is not None
+    assert stop.look(GREEN_LEFT, kph=0.0, n=15, path=STRAIGHT).state == SignalState.greenLeft
+  elif clear_by == "no_signal":
+    stop.pipe.ego.odo.update(stop.now - 1.0, 10.0, 0.0)
+    stop.pipe.ego.odo.update(stop.now, 10.0, 0.0)
+    stop.pipe.ego.odo.update(stop.now + STEP, 10.0, 0.0)
+    near_light.looks.extend((stop.now + STEP - 0.1 * k, 4.0) for k in (3, 2, 1, 0))
+    stop.look(RED, kph=0.0)
+    stop.pipe.ego = EgoFrame(odo=EgoOdometry(), focal_px=2648.0, foe_x=964.0, foe_y=600.0, image_w=1928, image_h=1208)
+  assert stop.pipe._left_first_red is None
+  stop.pipe.tracker.tracks = [far_light]
+  assert stop.look(RED, kph=0.0, n=14).track_id == far_light.track_id
+  assert stop.look(GREEN_LEFT, kph=0.0, n=4, path=TURNING).released
+
+
+def test_first_light_guard_captures_nearest_visible_red_after_approach_and_tracks_creep():
+  # Opus e6 / g2_approach: braking 30 -> 0 km/h with both reds in sight lets the straight-ahead
+  # next crossing (48 m, 1 m right) stay followed even at standstill. _left_first_red must still
+  # capture the visible closer own-lane red (30 m, 3 m right) and block next on a swung path.
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  prof = [30.0 - 0.75 * i for i in range(40)]
+  tot = sum(prof) / 36.0
+  for kph in prof + [0.0] * 20:
+    stop.pipe.ego.odo.update(stop.now + STEP, kph / 3.6, 0.0)
+    ds = stop.pipe.ego.odo.s - tot
+    stop.move(own.track_id, 3.0, max(6.0, 30.0 - ds))
+    stop.move(nxt.track_id, 1.0, max(6.0, 48.0 - ds))
+    out = stop.look(RED, RED, kph=kph)
+  assert out.track_id == nxt.track_id
+  assert stop.pipe._left_first_red is not None and stop.pipe._left_first_red[1] == own.track_id
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, kph=0.0, n=14).track_id == nxt.track_id
+  assert not stop.look(GREEN_LEFT, kph=0.0, n=8, path=TURNING).released
+
+  # Opus g1 Part B: creeping 8 m at 3.5 km/h (< 5 km/h) while own is occluded closes next
+  # from 48 m to 40 m, but subtracting travelled distance keeps own at 22 m (limit 30.8 m < 40 m).
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  assert stop.look(RED, RED, kph=0.0, n=20).track_id == own.track_id
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, kph=0.0, n=14).track_id == nxt.track_id
+  for _ in range(82):
+    stop.pipe.ego.odo.update(stop.now + STEP, 3.5 / 3.6, 0.0)
+    stop.move(nxt.track_id, 1.0, max(6.0, 48.0 - stop.pipe.ego.odo.s))
+    stop.look(RED, kph=3.5)
+  assert stop.pipe.ego.odo.s >= 7.5
+  assert not stop.look(GREEN_LEFT, kph=0.0, n=8, path=TURNING).released
+
+  # Creep distance floor (max(6.0, ...)): after creeping 18 m past a 20 m red (< 5 km/h),
+  # floor stays 6.0 m (1.4x = 8.4 m), so 7.5 m releases while 10.0 m stays blocked.
+  for dist, allowed in ((7.5, True), (10.0, False)):
+    stop = Stop((3.0, 20.0), (3.0, dist))
+    own, other = stop.pipe.tracker.tracks
+    stop.pipe.tracker.tracks = [own]
+    assert stop.look(RED, kph=0.0, n=14).track_id == own.track_id
+    stop.pipe.ego.odo.s += 18.0
+    stop.pipe.tracker.tracks = [other]
+    assert stop.look(RED, kph=0.0, n=14).track_id == other.track_id
+    assert stop.look(GREEN_LEFT, kph=0.0, n=5, path=TURNING).released == allowed
+
+
+def test_first_light_guard_median_blinker_track_id_and_interrupt():
+  # 1) Median height (track.sizes) filters a single noisy 15 m spike on a 30 m own red,
+  #    so a 40 m (1.33x <= 1.4x) peer still releases (last-look 15 m would falsely block it).
+  stop = Stop((1.0, 30.0), (2.0, 40.0))
+  own, nxt = stop.pipe.tracker.tracks
+  assert stop.look(RED, RED, kph=0.0, n=14).track_id == own.track_id
+  stop.move(own.track_id, 1.0, 15.0)
+  assert stop.look(RED, RED, kph=0.0).track_id == own.track_id
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, kph=0.0, n=14).track_id == nxt.track_id
+  assert stop.look(GREEN_LEFT, kph=0.0, n=5, path=TURNING).released
+
+  # 2) Release-side check uses median height of the releasing track rather than stale _left_red[1]:
+  #    nxt is 40 m while red (<= 42 m), then settles at 45 m (> 42 m) when turning GREEN_LEFT.
+  stop = Stop((1.0, 30.0), (2.0, 40.0))
+  own, nxt = stop.pipe.tracker.tracks
+  assert stop.look(RED, RED, kph=0.0, n=14).track_id == own.track_id
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, kph=0.0, n=14).track_id == nxt.track_id
+  stop.move(nxt.track_id, 2.0, 45.0)
+  nxt.sizes.clear()
+  assert not stop.look(GREEN_LEFT, kph=0.0, n=5, path=TURNING).released
+
+  # 3) Guard captures without blinker (left=False) and still blocks after blinker turns on.
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  assert stop.look(RED, RED, kph=0.0, left=False, n=20).track_id == own.track_id
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, kph=0.0, left=True, n=14).track_id == nxt.track_id
+  assert not stop.look(GREEN_LEFT, kph=0.0, left=True, n=6, path=TURNING).released
+
+  # 4) Tightening _left_first_red from far (48 m, id 2) to near (30 m, id 1) updates track_id to 1
+  #    so track 1 itself keeps same-track immunity under later box jitter (30 m -> 45 m).
+  stop = Stop((1.0, 30.0), (2.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, kph=0.0, n=14).track_id == nxt.track_id
+  stop.pipe.tracker.tracks = [own, nxt]
+  assert stop.look(RED, RED, kph=0.0, n=14).track_id == own.track_id
+  assert stop.pipe._left_first_red is not None and stop.pipe._left_first_red[1] == own.track_id
+  stop.pipe.tracker.tracks = [own]
+  stop.move(own.track_id, 1.0, 45.0)
+  own.sizes.clear()
+  assert stop.look(GREEN_LEFT, kph=0.0, n=4, path=TURNING).released
+
+  # 5) interrupt_release() and _without_next_crossing cue drop keep _left_first_red intact.
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  assert stop.look(RED, RED, kph=0.0, n=14).track_id == own.track_id
+  stop.pipe.interrupt_release(stop.now)
+  assert stop.pipe._left_first_red is not None and stop.pipe._left_first_red[1] == own.track_id
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, kph=0.0, n=14).track_id == nxt.track_id
+  assert stop.look(GREEN_LEFT, kph=0.0, n=5, path=TURNING).released
+  stop.pipe._own_reds.add(own.track_id)
+  own.votes.clear()
+  for k in range(4):
+    own.votes.append((stop.now - (3 - k) * STEP, RED, 0.95))
+  stop.pipe.tracker.tracks = [own, nxt]
+  stop.look(RED, GREEN_LEFT, kph=0.0, left=False, path=TURNING)
+  assert stop.pipe._left_cue_id == -1 and stop.pipe._left_first_red is not None

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_tlv_fusion import frozen_clock, gate_sm, planner_for_gate, tlv_message  # noqa: F401
-from test_tlv_left_lane import STRAIGHT, TURNING, Stop
+from test_tlv_left_lane import STEP, STRAIGHT, TURNING, Stop
 from test_tlv_relevant_box import _make_publish_runner
 from test_tlv_top_exit import PublishSM, _car_state, publish_serv
 
@@ -44,10 +44,10 @@ class Car:
       self.receive(msg, left, right, clear, gas)
     return self.planner.xState == XState.e2eCruise
 
-  def receive(self, msg, left=True, right=False, clear=True, gas=False, valid=True, updated=True):
+  def receive(self, msg, left=True, right=False, clear=True, gas=False, valid=True, updated=True, v_ego=0.0):
     for fresh in (True, False):
       self.now += 0.05
-      car = _car_state(v_ego=0.0)
+      car = _car_state(v_ego=v_ego)
       car.leftBlinker, car.rightBlinker, car.gasPressed = left, right, gas
       sm = PublishSM(carrotTlv=msg, carState=car, selfdriveState=SimpleNamespace(distanceTraveled=0.),
                      longitudinalPlan=SimpleNamespace(trafficState=2 if clear else 1, xState=SimpleNamespace(raw=5)))
@@ -65,7 +65,7 @@ class Car:
       sent.desiredSpeed = 60
       plan = gate_sm(sent, left=left, right=right, gas=gas)
       plan.recv_time["carrotMan"] = self.now
-      self.planner._update_carrot_man(plan, 0.0, 60.0)
+      self.planner._update_carrot_man(plan, v_ego, 60.0)
     return self.planner.xState == XState.e2eCruise
 
 
@@ -228,10 +228,10 @@ def test_daemon_requires_live_combined_release(monkeypatch, case):
 
 @pytest.mark.parametrize("pre_stop_blinker", (True, False))
 def test_reappearing_own_red_publishes_red_and_veto_through_planner(monkeypatch, pre_stop_blinker):
-  # Opus F1 end-to-end regression (e1/e3): own red (30 m, 3 m right) is covered,
-  # next crossing (48 m, 1 m right) releases on a swung path, then own red returns
-  # and stays in sight for 60 looks -> CarrotServ and CarrotPlanner must publish
-  # red and keep red_veto on every confirmed look (both pre-stop and late blinker).
+  # Layer 2 F1 end-to-end regression (unseen own + r5): car stops while own red (30 m)
+  # is occluded so next crossing (48 m) releases on a swung path; once own red appears,
+  # CarrotServ and CarrotPlanner publish red and keep red_veto on every confirmed look,
+  # then start cleanly once own gets its own arrow (both pre-stop and late blinker).
   car = Car(monkeypatch)
   car.planner.left_blinker_pre_stop = pre_stop_blinker
   stop = Stop((3.0, 30.0), (1.0, 48.0))
@@ -243,15 +243,14 @@ def test_reappearing_own_red_publishes_red_and_veto_through_planner(monkeypatch,
 
   def step(tracks, classes, path=STRAIGHT, clear=True):
     stop.pipe.tracker.tracks = tracks
-    stop.now = car.now
+    stop.now = car.now - STEP
     stop.look(*classes, path=path)
     runner._publish("running", "")
     msg = sent[-1][1].carrotTlv
     car.receive(msg, left=True, clear=clear)
     return car.sent["carrotMan"].carrotMan
 
-  for _ in range(20):
-    step([own, nxt], (RED, RED), path=STRAIGHT, clear=False)
+  # Own red occluded when stopping; next crossing is followed red first.
   for _ in range(14):
     step([nxt], (RED,), path=STRAIGHT, clear=False)
   for _ in range(5):
@@ -264,3 +263,189 @@ def test_reappearing_own_red_publishes_red_and_veto_through_planner(monkeypatch,
       red_published += int(cm.trafficState == 1 and cm.trafficStateSrc == 1)
       red_veto += int(bool(car.planner.tlv_red_veto))
   assert red_published == 57 and red_veto == 57
+  # Own arrow arrives -> planner starts cleanly (r5).
+  started = False
+  for _ in range(15):
+    step([own, nxt], (GREEN_LEFT, GREEN_LEFT), path=TURNING, clear=True)
+    if car.planner.xState == XState.e2eCruise:
+      started = True
+      break
+  assert started
+
+
+@pytest.mark.parametrize("pre_stop_blinker", (True, False))
+@pytest.mark.parametrize("delay_looks", (15, 25))
+def test_first_light_guard_blocks_e4_false_start_and_acceleration_through_planner(monkeypatch, pre_stop_blinker, delay_looks):
+  # Opus R2-2 / e4 end-to-end regression: own red (30 m) seen while standing, then
+  # covered while next crossing (48 m) turns GREEN_LEFT on a swung path. Even if the
+  # car would accelerate at 1.2 m/s^2 on a planner start and own red returns 1.5-2.5 s
+  # later, the first-light guard blocks the false start so speed stays 0 km/h and red
+  # + veto stay active until own gets its own arrow.
+  car = Car(monkeypatch)
+  car.planner.left_blinker_pre_stop = pre_stop_blinker
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  runner, sent = _make_publish_runner(-1, None)
+  runner.pipeline = stop.pipe
+  runner._left_intent = lambda: True
+  runner._is_before_turn = lambda: False
+
+  v_mps = 0.0
+  false_started = False
+
+  def step(tracks, classes, path=STRAIGHT, clear=True):
+    nonlocal v_mps, false_started
+    stop.pipe.tracker.tracks = tracks
+    stop.now = car.now - STEP
+    stop.pipe.ego.odo.update(stop.now, v_mps, 0.0)
+    dist_s = stop.pipe.ego.odo.s
+    if own in tracks:
+      stop.move(own.track_id, 3.0, max(6.0, 30.0 - dist_s))
+    if nxt in tracks:
+      stop.move(nxt.track_id, 1.0, max(6.0, 48.0 - dist_s))
+    stop.look(*classes, kph=v_mps * 3.6, path=path)
+    runner._publish("running", "")
+    msg = sent[-1][1].carrotTlv
+    started = car.receive(msg, left=True, clear=clear, v_ego=v_mps)
+    cm = car.sent["carrotMan"].carrotMan
+    if started:
+      false_started = True
+    if false_started:
+      v_mps = max(0.0, v_mps - 0.2) if cm.trafficState == 1 else min(7.0, v_mps + 0.12)
+    return cm
+
+  for _ in range(20):
+    step([own, nxt], (RED, RED), path=STRAIGHT, clear=False)
+  for _ in range(14):
+    step([nxt], (RED,), path=STRAIGHT, clear=False)
+  for _ in range(delay_looks):
+    step([nxt], (GREEN_LEFT,), path=TURNING, clear=True)
+  assert not false_started and v_mps == 0.0
+  red_published = 0
+  red_veto = 0
+  for i in range(40):
+    cm = step([own, nxt], (RED, GREEN_LEFT), path=TURNING, clear=True)
+    if i >= 3:
+      red_published += int(cm.trafficState == 1 and cm.trafficStateSrc == 1)
+      red_veto += int(bool(car.planner.tlv_red_veto))
+  assert not false_started and v_mps == 0.0
+  assert red_published == 37 and red_veto == 37
+  own_started = False
+  for _ in range(15):
+    step([own, nxt], (GREEN_LEFT, GREEN_LEFT), path=TURNING, clear=True)
+    if car.planner.xState == XState.e2eCruise:
+      own_started = True
+      break
+  assert own_started
+
+
+@pytest.mark.parametrize(("nxt_distance", "blocked_by_guard"), ((48.0, True), (38.0, False)))
+def test_e5_similar_size_vs_far_next_crossing_boundary_through_planner(monkeypatch, nxt_distance, blocked_by_guard):
+  # Opus e5 boundary regression: on a swung path after standing at a 30 m own red,
+  # a 48 m (>1.4x) next-crossing arrow is blocked by the guard (0 false starts,
+  # 38/38 red published on own return, starts only on own arrow), while a 38 m
+  # (1.27x <= PAIR_MAX_SIZE) head stays within the same-crossing size tolerance.
+  car = Car(monkeypatch)
+  car.planner.left_blinker_pre_stop = True
+  stop = Stop((3.0, 30.0), (1.0, nxt_distance))
+  own, nxt = stop.pipe.tracker.tracks
+  runner, sent = _make_publish_runner(-1, None)
+  runner.pipeline = stop.pipe
+  runner._left_intent = lambda: True
+  runner._is_before_turn = lambda: False
+
+  def step(tracks, classes, path=STRAIGHT, clear=True):
+    stop.pipe.tracker.tracks = tracks
+    stop.now = car.now - STEP
+    stop.look(*classes, path=path)
+    runner._publish("running", "")
+    msg = sent[-1][1].carrotTlv
+    started = car.receive(msg, left=True, clear=clear)
+    return car.sent["carrotMan"].carrotMan, started
+
+  for _ in range(20):
+    step([own, nxt], (RED, RED), path=STRAIGHT, clear=False)
+  for i in range(14):
+    step([nxt], (RED,), path=STRAIGHT, clear=i >= 7)
+  false_start = False
+  for _ in range(5):
+    _, started = step([nxt], (GREEN_LEFT,), path=TURNING, clear=True)
+    false_start |= started
+  assert false_start == (not blocked_by_guard)
+  red_published = 0
+  for i in range(40):
+    cm, _ = step([own, nxt], (RED, GREEN_LEFT), path=TURNING, clear=True)
+    if i >= 2:
+      red_published += int(cm.trafficState == 1 and cm.trafficStateSrc == 1)
+  if blocked_by_guard:
+    assert red_published == 38
+    own_go = sum(1 for _ in range(40) if step([own, nxt], (GREEN_LEFT, GREEN_LEFT), path=TURNING, clear=True)[0].trafficState == 3)
+    assert own_go >= 35
+
+
+@pytest.mark.parametrize("pre_stop_blinker", (True, False))
+def test_first_light_guard_blocks_e6_approach_false_start_through_planner(monkeypatch, pre_stop_blinker):
+  # Opus R3 / e6 end-to-end regression: braking 30 -> 0 km/h with both reds in sight lets
+  # the straight-ahead next crossing (48 m, 1 m right) stay followed at standstill while
+  # own red (30 m, 3 m right) is also visible. Capturing the nearest visible own-lane red
+  # prevents a false start on next's arrow and holds red + veto until own's arrow arrives.
+  car = Car(monkeypatch)
+  car.planner.left_blinker_pre_stop = pre_stop_blinker
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  runner, sent = _make_publish_runner(-1, None)
+  runner.pipeline = stop.pipe
+  runner._left_intent = lambda: True
+  runner._is_before_turn = lambda: False
+
+  prof = [30.0 - 0.75 * i for i in range(40)]
+  tot = sum(prof) / 36.0
+  v_mps = 0.0
+  false_started = False
+
+  def step(tracks, classes, kph, path=STRAIGHT, clear=True, check_start=False):
+    nonlocal v_mps, false_started
+    stop.pipe.tracker.tracks = tracks
+    stop.now = car.now - STEP
+    stop.pipe.ego.odo.update(stop.now + STEP, kph / 3.6, 0.0)
+    ds = stop.pipe.ego.odo.s - tot
+    if own in tracks:
+      stop.move(own.track_id, 3.0, max(6.0, 30.0 - ds))
+    if nxt in tracks:
+      stop.move(nxt.track_id, 1.0, max(6.0, 48.0 - ds))
+    stop.look(*classes, kph=kph, path=path)
+    runner._publish("running", "")
+    msg = sent[-1][1].carrotTlv
+    started = car.receive(msg, left=True, clear=clear, v_ego=kph / 3.6)
+    cm = car.sent["carrotMan"].carrotMan
+    if check_start and started:
+      false_started = True
+    if false_started:
+      v_mps = max(0.0, v_mps - 0.2) if cm.trafficState == 1 else min(7.0, v_mps + 0.12)
+    return cm
+
+  for kph in prof + [0.0] * 20:
+    step([own, nxt], (RED, RED), kph=kph, path=STRAIGHT, clear=False)
+  assert stop.pipe.last_track_id == nxt.track_id
+  assert stop.pipe._left_first_red is not None and stop.pipe._left_first_red[1] == own.track_id
+  for i in range(30):
+    step([nxt], (RED,), kph=0.0, path=STRAIGHT, clear=i >= 23)
+  for _ in range(15):
+    step([nxt], (GREEN_LEFT,), kph=v_mps * 3.6, path=TURNING, clear=True, check_start=True)
+  assert not false_started and v_mps == 0.0
+  red_published = 0
+  red_veto = 0
+  for i in range(40):
+    cm = step([own, nxt], (RED, GREEN_LEFT), kph=v_mps * 3.6, path=TURNING, clear=True, check_start=True)
+    if i >= 3:
+      red_published += int(cm.trafficState == 1 and cm.trafficStateSrc == 1)
+      red_veto += int(bool(car.planner.tlv_red_veto))
+  assert not false_started and v_mps == 0.0
+  assert red_published == 37 and red_veto == 37
+  own_started = False
+  for _ in range(15):
+    step([own, nxt], (GREEN_LEFT, GREEN_LEFT), kph=0.0, path=TURNING, clear=True)
+    if car.planner.xState == XState.e2eCruise:
+      own_started = True
+      break
+  assert own_started
