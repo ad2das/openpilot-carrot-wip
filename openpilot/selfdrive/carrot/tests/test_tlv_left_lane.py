@@ -1,6 +1,8 @@
 """Waiting to turn left: the heads hang over the lanes to the right, outside the corridor of the driving path."""
 import pytest
 
+from test_tlv_reid_inherit import _reid_child, _reid_setup
+
 from openpilot.selfdrive.carrot.tlv import backends, decode, pipeline
 from openpilot.selfdrive.carrot.tlv.tracker import HOUSING_HEIGHT_M, EgoFrame, EgoOdometry, LampClass, SignalState, Track
 
@@ -33,12 +35,11 @@ class Stop:
     x = self.ahead_x + lateral / distance * 2648.0
     self.pipe.tracker.track_by_id(track_id).box = (x - 1.4 * height, 150.0, x + 1.4 * height, 150.0 + height)
 
-  def look(self, *classes, kph: float = 0.0, left: bool = True, n: int = 1, path=STRAIGHT):
+  def look(self, *classes, kph: float | None = 0.0, left: bool = True, n: int = 1, path=STRAIGHT):
     for _ in range(n):
       self.now += STEP
-      for track, cls in zip(self.pipe.tracker.tracks, classes, strict=True):
-        if cls is not None:
-          track.votes.append((self.now, cls, 0.95))
+      self.pipe.tracker.record_votes(self.now, [(track.track_id, cls, 0.95)
+                                               for track, cls in zip(self.pipe.tracker.tracks, classes, strict=True) if cls is not None])
       out = self.pipe.infer("far", GEOM, image_width=1928, now=self.now, detect=False, left_intent=left, v_ego_kph=kph,
                             path_x=path[0], path_y=path[1])
     return out
@@ -246,3 +247,389 @@ def test_a_head_that_drifts_out_of_reach_leaves_the_far_lights_as_before():
   assert stop.look(RED, RED, n=20).track_id == 1
   stop.move(1, 9.0, 34.0)
   assert stop.look(RED, RED).track_id == 2
+
+
+def swung(*others, colours=(), lateral=3.0, distance=40.0):
+  """Stopped at the red of head 1. The model wants to go and the path swings to the left just as its arrow comes on
+  (01-01 16:27: 14 m at 40 m), and nothing is on the path any more."""
+  stop = stopped(lateral, distance, *others, colours=colours)
+  assert stop.look(RED, *colours).track_id == 1
+  return stop
+
+
+def test_the_arrow_starts_the_car_when_the_path_swings_away_in_the_same_look():
+  stop = swung()
+  assert stop.look(GREEN_LEFT, n=3, path=TURNING).track_id == -1
+  out = stop.look(GREEN_LEFT, path=TURNING)
+  assert (out.released, out.track_id, out.state) == (True, 1, SignalState.red)
+  # The red is still shown for a moment. It must not come back while the car sets off.
+  for kph in (0.0, 1.0, 3.0, 6.0, 8.0):
+    out = stop.look(OFF if kph == 3.0 else GREEN_LEFT, n=2, kph=kph, path=TURNING)
+    assert (out.released, out.track_id) == (True, 1)
+  out = stop.look(GREEN_LEFT, kph=10.0, n=10, path=TURNING)
+  assert (out.released, out.track_id, out.state) == (False, -1, SignalState.none)
+
+
+@pytest.mark.parametrize(("shown", "prob", "kwargs"), (
+  (GREEN, 0.95, {}),                    # oncoming cars have green, too
+  (RED_LEFT, 0.95, {}),
+  (GREEN_LEFT, 0.7, {}),
+  (GREEN_LEFT, 0.95, {"left": False}),
+  (GREEN_LEFT, 0.95, {"kph": 6.0}),     # only a car that stands
+))
+def test_nothing_else_starts_it(shown, prob, kwargs):
+  stop = swung()
+  for _ in range(15):
+    stop.pipe.tracker.tracks[0].votes.append((stop.now + STEP, shown, prob))
+    assert not stop.look(None, path=TURNING, **kwargs).released
+
+
+def test_the_arrow_of_a_light_that_was_not_followed_starts_nothing():
+  stop = swung((5.0, 41.0), colours=(RED,))
+  assert not any(stop.look(OFF, GREEN_LEFT, path=TURNING).released for _ in range(15))
+
+
+@pytest.mark.parametrize("other", ((6.0, 41.0), (-6.0, 30.0), (12.0, 70.0)))
+def test_no_start_beside_the_path_while_another_light_in_sight_is_red(other):
+  stop = swung(other, colours=(RED,))
+  assert not any(stop.look(GREEN_LEFT, RED, path=TURNING).released for _ in range(15))
+  assert not any(stop.look(GREEN_LEFT, RED if i % 5 else OFF, path=TURNING).released for i in range(15))
+
+
+def test_one_look_at_another_red_is_enough_to_wait():
+  stop = swung((6.0, 41.0), colours=(OFF,))
+  assert not stop.look(GREEN_LEFT, OFF, n=3, path=TURNING).released
+  assert not stop.look(GREEN_LEFT, RED, path=TURNING).released
+  assert not stop.look(GREEN_LEFT, OFF, path=TURNING).released
+  # Once the competing red has aged out, a new red beside the path does not stop an ongoing release.
+  assert stop.look(GREEN_LEFT, OFF, n=12, path=TURNING).released
+  assert stop.look(GREEN_LEFT, RED, n=3, path=TURNING).released
+
+
+def test_a_light_on_the_new_path_comes_first():
+  stop = swung((-20.0, 40.0), colours=(OFF,))
+  out = stop.look(GREEN_LEFT, OFF, n=8, path=([0.0, 40.0], [0.0, -20.0]))
+  assert (out.released, out.track_id) == (False, 2)
+
+
+def test_the_arrow_of_the_next_crossing_starts_nothing_past_our_own_red():
+  """Ours is nearer, beside the path, and was red until now. Its look in between shows yellow."""
+  stop = swung((6.0, 22.0), colours=(OFF,))
+  stop.look(RED, RED, n=14, path=TURNING)
+  assert not any(stop.look(GREEN_LEFT, LampClass.YELLOW, path=TURNING).released for _ in range(18))
+
+
+def test_the_arrow_starts_nothing_before_the_car_has_stood():
+  stop = Stop((3.0, 45.0))
+  assert stop.approach().state == SignalState.red
+  stop.move(1, 3.0, 40.0)
+  assert not any(stop.look(GREEN_LEFT, kph=8.0, path=TURNING).released for _ in range(15))
+
+
+@pytest.mark.parametrize("before", (RED, OFF))
+def test_a_red_on_the_new_path_ends_the_start(before):
+  """A confirmed one, and one that has shown red only once."""
+  stop = swung((-8.0, 40.0), colours=(OFF,))
+  assert stop.look(GREEN_LEFT, OFF, n=4, path=TURNING).released
+  assert stop.look(GREEN_LEFT, before, n=13, path=TURNING).released
+  out = stop.look(GREEN_LEFT, RED, path=([0.0, 40.0], [0.0, -8.0]))
+  assert (out.released, out.track_id) == (False, 2)
+
+
+def test_a_start_on_the_path_goes_on_when_the_path_swings_away():
+  stop = swung()
+  assert stop.look(GREEN_LEFT, n=4).released
+  out = stop.look(GREEN_LEFT, kph=2.0, path=TURNING)
+  assert (out.released, out.track_id) == (True, 1)
+  # A start on the path ends the stop, as before.
+  assert stop.look(RED, n=30, path=TURNING).state == SignalState.none
+
+
+@pytest.mark.parametrize("back", (0, 3))
+def test_our_red_holds_again_a_car_that_did_not_set_off(back):
+  stop = swung()
+  assert stop.look(GREEN_LEFT, n=6, path=TURNING).released
+  for _ in range(back):
+    stop.look(GREEN_LEFT)   # the path comes back for a moment
+  stop.look(GREEN_LEFT, n=15 - back, path=TURNING)
+  out = stop.look(RED, n=14, path=TURNING)
+  assert (out.track_id, out.state, out.released) == (1, SignalState.red, False)
+
+
+def test_no_other_red_is_taken_up_while_our_arrow_is_on():
+  stop = swung((5.0, 41.0), colours=(OFF,))
+  assert stop.look(GREEN_LEFT, OFF, n=6, path=TURNING).released
+  for shown, n in ((GREEN_LEFT, 20), (OFF, 10)):
+    out = stop.look(shown, RED, n=n, path=TURNING)
+    assert (out.track_id, out.state) == (-1, SignalState.none)
+  # A stale arrow no longer hides the remaining red.
+  out = stop.look(OFF, RED, n=10, path=TURNING)
+  assert (out.track_id, out.state) == (2, SignalState.red)
+
+
+@pytest.mark.parametrize(("crept", "lateral", "distance", "holds"), (
+  (0.0, 3.0, 40.0, True), (0.0, 3.0, 44.0, True), (0.0, 5.0, 52.0, True),
+  (20.0, 3.0, 20.0, True), (20.0, 3.0, 24.0, True),  # ours under a new number, the car has crept on
+  (20.0, 3.0, 28.0, False), (20.0, 3.0, 36.0, False), (38.0, 3.0, 30.0, False),   # the next crossing
+))
+def test_after_the_start_only_our_own_light_holds_a_car_that_creeps(crept, lateral, distance, holds):
+  stop = swung((20.0, 90.0), colours=(OFF,))
+  assert stop.look(GREEN_LEFT, OFF, n=6, path=TURNING).released
+  stop.pipe.tracker.tracks.pop(0)
+  stop.pipe.ego.odo.s += crept
+  stop.look(OFF, n=18, kph=4.0, path=TURNING)
+  stop.move(2, lateral, distance)
+  out = stop.look(RED, n=14, kph=4.0, path=TURNING)
+  assert (out.state == SignalState.red) == holds
+
+
+def test_the_next_red_that_is_followed_is_a_new_stop():
+  stop = swung((5.0, 52.0), colours=(OFF,))
+  assert stop.look(GREEN_LEFT, OFF, n=6, path=TURNING).released
+  assert stop.look(RED, OFF, n=14).track_id == 1
+  assert stop.pipe._left_cue_id == -1
+  # An on-path release of the new stop clears _left_red just as before.
+  assert stop.look(GREEN_LEFT, OFF, n=4).released
+  stop.look(GREEN_LEFT, OFF)
+  assert stop.pipe._left_red is None
+  stop.pipe.tracker.tracks.pop(0)
+  assert stop.look(RED, n=14, path=TURNING).track_id == -1
+
+
+def test_continuation_rejects_straight_release_and_non_crossing_heads():
+  # A straight-ahead release cannot be continued off-path when left intent turns on.
+  stop = swung()
+  assert stop.look(GREEN_LEFT, left=False, n=4).released
+  assert not stop.look(GREEN_LEFT, left=True, path=TURNING).released
+  # A far (>55 m) or upright head released on-path cannot be continued beside the path.
+  for far, upright in ((True, False), (False, True)):
+    stop = Stop((1.0, 60.0 if far else 40.0))
+    if upright:
+      t = stop.pipe.tracker.tracks[0]
+      t.box = (t.cx - 5.0, 150.0, t.cx + 5.0, 173.0)
+    assert stop.look(RED, kph=20.0, n=12).state == SignalState.red
+    assert stop.look(GREEN_LEFT, kph=0.0, n=4).released
+    assert not stop.look(GREEN_LEFT, kph=0.0, path=TURNING).released
+
+
+def test_cue_excluded_from_near_or_weak_cannot_hide_another_red():
+  # Cue track excluded from near (cls=OFF) must not block picking up a real red.
+  stop = swung((5.0, 41.0), colours=(OFF,))
+  assert stop.look(GREEN_LEFT, OFF, n=6, path=TURNING).released
+  stop.pipe.tracker.tracks[0].cls = OFF
+  out = stop.look(GREEN_LEFT, RED, n=14, path=TURNING)
+  assert (out.track_id, out.state) == (2, SignalState.red)
+  # Weak arrow vote on the cue track (prob < GREEN_RELEASE_PROB) must not hide another red.
+  stop = swung((5.0, 41.0), colours=(OFF,))
+  assert stop.look(GREEN_LEFT, OFF, n=6, path=TURNING).released
+  stop.look(OFF, RED, n=14, path=TURNING)
+  assert stop.pipe._left_light_id == -1
+  for _ in range(4):
+    stop.pipe.tracker.tracks[0].votes.append((stop.now + STEP, LEFT, 0.3))
+    out = stop.look(None, RED, path=TURNING)
+  assert (out.track_id, out.state) == (2, SignalState.red)
+
+
+def test_confirmed_competing_head_survives_a_single_arrow_flicker():
+  stop = swung((6.0, 41.0), colours=(GREEN,))
+  # Head 2 is confirmed GREEN, then flickers once to LEFT: _competing_light sees
+  # latest=LEFT and no red, so only the `confirmed` check catches the competing green.
+  stop.look(GREEN_LEFT, GREEN, n=3, path=TURNING)
+  assert not stop.look(GREEN_LEFT, LEFT, path=TURNING).released
+
+
+def test_cue_id_clears_on_green_confirmed_and_interrupt():
+  stop = swung()
+  assert stop.look(GREEN_LEFT, n=6, path=TURNING).released
+  assert stop.pipe._left_cue_id == 1
+  stop.pipe.interrupt_release(stop.now)
+  assert stop.pipe._left_cue_id == -1
+  stop = swung()
+  assert stop.look(GREEN_LEFT, n=6, path=TURNING).released
+  assert stop.look(GREEN_LEFT, n=15).state == SignalState.greenLeft
+  assert stop.pipe._left_cue_id == -1 and stop.pipe._left_red is None
+
+
+def test_a_new_picture_source_forgets_the_start():
+  stop = swung()
+  assert stop.look(GREEN_LEFT, n=6, path=TURNING).released
+  stop.pipe.reset()
+  assert stop.pipe._left_cue_id == -1 and stop.pipe._left_red is None
+
+
+@pytest.mark.parametrize(("right", "distance"), ((3., 147.), (3., 55.1), (8.1, 40.), (-4.1, 40.)))
+def test_beside_release_stays_at_our_crossing(right, distance):
+  stop = swung()
+  stop.move(1, right, distance)
+  assert not stop.look(GREEN_LEFT, n=4, path=TURNING).released
+
+
+@pytest.mark.parametrize(("age", "distance"), ((10.1, 40.), (0., 147.)))
+def test_beside_release_needs_a_recent_nearby_red(age, distance):
+  stop = swung()
+  stop.pipe._left_red = (stop.now - age, distance, 1, 0.)
+  assert not stop.look(GREEN_LEFT, n=4, path=TURNING).released
+
+
+def test_an_upright_housing_cannot_release_beside_the_path():
+  stop = swung()
+  track = stop.pipe.tracker.tracks[0]
+  track.box = (track.cx - 5., 150., track.cx + 5., 173.)
+  assert not stop.look(GREEN_LEFT, n=4, path=TURNING).released
+
+
+@pytest.mark.parametrize("other", (GREEN, LampClass.YELLOW))
+@pytest.mark.parametrize("confirmed", (True, False))
+def test_competing_straight_phase_blocks_first_release(other, confirmed):
+  stop = swung((6., 41.), colours=(other if confirmed else OFF,))
+  stop.look(GREEN_LEFT, other if confirmed else OFF, n=3, path=TURNING)
+  assert not stop.look(GREEN_LEFT, other, path=TURNING).released
+
+
+@pytest.mark.parametrize("flicker", (OFF, LampClass.YELLOW, GREEN, LEFT))
+def test_competing_red_survives_a_single_flicker(flicker):
+  stop = swung((6., 41.), colours=(OFF,))
+  stop.look(GREEN_LEFT, OFF, n=2, path=TURNING)
+  stop.look(GREEN_LEFT, RED, path=TURNING)
+  assert not stop.look(GREEN_LEFT, flicker, path=TURNING).released
+  assert stop.look(GREEN_LEFT, GREEN_LEFT, n=4, path=TURNING).released
+
+
+@pytest.mark.parametrize("kph", (20., 25., None))
+def test_continuation_needs_known_low_speed(kph):
+  stop = swung()
+  assert stop.look(GREEN_LEFT, n=4, path=TURNING).released
+  assert not stop.look(GREEN_LEFT, kph=kph, path=TURNING).released
+
+
+def test_beside_release_reports_its_support_and_yields_to_a_new_candidate():
+  stop = swung((-8., 40.), colours=(OFF,))
+  stop.pipe.tracker.tracks[0].det_times.append(stop.now)
+  assert stop.look(GREEN_LEFT, OFF, n=4, path=TURNING).released
+  assert stop.pipe.last_relevant_det_support == 1
+  out = stop.look(GREEN_LEFT, OFF, path=([0., 40.], [0., -8.]))
+  assert (out.track_id, out.released, stop.pipe.last_relevant_det_support) == (2, False, 0)
+
+
+@pytest.mark.parametrize("settled", (True, False))
+def test_only_settled_reidentified_red_can_release_beside_path(settled):
+  stop = swung()
+  child = stop.pipe.tracker.tracks[0]
+  child.track_id, child.inherited_from = 2, (1,)
+  child.votes.clear()
+  if not settled:
+    child.inherit_pending_since = stop.now
+  for _ in range(4):
+    child.votes.append((stop.now + STEP, GREEN_LEFT, 0.95))
+    out = stop.look(None, path=TURNING)
+  assert out.released == settled
+  assert out.track_id == (2 if settled else -1)
+
+
+def test_weak_left_vote_cannot_hide_a_reconfirmed_red():
+  stop = swung()
+  assert stop.look(GREEN_LEFT, n=4, path=TURNING).released
+  track = stop.pipe.tracker.tracks[0]
+  track.votes.clear()
+  for i in reversed(range(4)):
+    track.votes.append((stop.now - i * STEP, RED, 0.95))
+  track.votes.append((stop.now + STEP, LEFT, 0.3))
+  out = stop.look(None, path=TURNING)
+  assert (out.track_id, out.state, out.released) == (1, SignalState.red, False)
+
+
+def test_reidentification_keeps_plain_green_history_until_red_is_confirmed_again():
+  tracker, odo, pred, parent = _reid_setup()
+  for t in (0.05, 0.1, 0.15):
+    tracker.record_votes(t, [(parent.track_id, GREEN, 0.5)])
+  child = _reid_child(tracker, odo, pred)
+  assert child.plain_green_after_red == 3
+  tracker.record_votes(0.2, [(child.track_id, RED, 0.9)])
+  assert tracker.go_after_red(child.track_id, 0.2)
+  assert child.plain_green_after_red == 3
+  tracker.note_red_confirmations(0.3, [(child, RED_LEFT, 1.)])
+  assert child.plain_green_after_red == 0
+
+
+@pytest.mark.parametrize("case", (
+  "clean", "short", "duplicate", "weak", "late", "interrupted", "detector_only", "graded", "other", "no_red",
+  "plain", "bare", "weak_bare", "red", "yellow", "off", "latest_left", "stale",
+))
+def test_confirmed_green_arrow_evidence(case):
+  stop = swung()
+  stop.look(GREEN_LEFT, n=20)
+  pipe = stop.pipe
+  track = pipe.tracker.tracks[0]
+  assert pipe.green_arrow_ok(track, stop.now)
+  track.votes.clear()
+  times = [-0.9, -0.6, -0.3, 0.]
+  if case == "short":
+    times = [-0.5, -0.4, -0.3, 0.]
+  elif case == "duplicate":
+    times[1] = times[0]
+  elif case == "late":
+    times[0] = -1.7
+  elif case == "interrupted":
+    pipe._release_after = stop.now - 0.8
+  elif case == "detector_only":
+    pipe.classifier = None
+  elif case == "graded":
+    pipe.last_red_likely = True
+  elif case == "other":
+    pipe.confirmed_go_track_id = 2
+  elif case == "no_red":
+    track.red_confirmed_s = None
+  before = {"plain": (GREEN, 0.95), "bare": (LEFT, 0.95), "weak_bare": (LEFT, 0.5),
+            "red": (RED, 0.95), "yellow": (LampClass.YELLOW, 0.95)}
+  if case in before:
+    track.votes.append((stop.now - 1., *before[case]))
+  for i, offset in enumerate(times):
+    track.votes.append((stop.now + offset, GREEN_LEFT, 0.7 if case == "weak" and i == 1 else 0.95))
+  if case in ("off", "latest_left"):
+    track.votes.append((stop.now, OFF if case == "off" else LEFT, 0.95))
+  assert pipe.green_arrow_ok(track, stop.now + (0.31 if case == "stale" else 0.)) == (case == "clean")
+
+
+def test_reappearing_own_red_clears_next_crossing_cue_and_holds_red():
+  # Opus F1 regression (r1): own light (30 m, 3 m right) is covered for 1.4 s,
+  # next crossing (48 m, 1 m right) becomes the cue on a swung path, then own
+  # returns as RED. _without_next_crossing drops the far cue and the pipeline
+  # must immediately fall back to own red instead of suppressing it forever.
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  assert stop.look(RED, RED, n=20).state == SignalState.red
+  # Own light covered by a bus: next crossing is followed as red.
+  stop.pipe.tracker.tracks = [nxt]
+  assert stop.look(RED, n=14).track_id == nxt.track_id
+  # Path swings and next crossing gets an arrow -> cue latches on next.
+  out = stop.look(GREEN_LEFT, n=5, path=TURNING)
+  assert out.released and stop.pipe._left_cue_id == nxt.track_id
+  # Own light returns as RED while next keeps showing GREEN_LEFT.
+  stop.pipe.tracker.tracks = [own, nxt]
+  for i in range(60):
+    out = stop.look(RED, GREEN_LEFT, path=TURNING)
+    if i >= 2:
+      assert (out.track_id, out.state, out.released) == (own.track_id, SignalState.red, False)
+  assert stop.pipe._left_cue_id == -1 and stop.pipe._left_light_id == own.track_id
+
+
+@pytest.mark.parametrize("left,expected_id", [(True, 1), (False, -1)])
+def test_dropped_cue_same_frame_fallback_respects_left_intent(left, expected_id):
+  # Same-frame confirmed return of a closer red that causes _without_next_crossing
+  # to drop the active cue must fall back immediately only when left intent is active.
+  stop = Stop((3.0, 30.0), (1.0, 48.0))
+  own, nxt = stop.pipe.tracker.tracks
+  stop.look(RED, RED, n=20)
+  stop.pipe.tracker.tracks = [nxt]
+  stop.look(RED, n=14)
+  assert stop.look(GREEN_LEFT, n=5, path=TURNING).released
+  # Pre-populate own with fresh confirmed RED votes so it confirms on the very first frame it reappears.
+  own.votes.clear()
+  for k in range(4):
+    own.votes.append((stop.now - (3 - k) * STEP, RED, 0.95))
+  stop.pipe.tracker.tracks = [own, nxt]
+  out = stop.look(RED, GREEN_LEFT, kph=0.0, left=left, path=TURNING)
+  assert stop.pipe._left_cue_id == -1
+  assert stop.pipe._left_light_id == expected_id
+  if expected_id == 1:
+    assert (out.track_id, out.state, out.released) == (1, SignalState.red, False)

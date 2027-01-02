@@ -166,7 +166,7 @@ class FakeSM(dict):
 
 
 def tlv_message(state: str = "green", conf: float = 0.75, status: str = "running", box=BOX,
-                go_after_red: bool = False, rel_id: int = 1, rel_box=BOX, vote: int | None = None):
+                go_after_red: bool = False, rel_id: int = 1, rel_box=BOX, vote: int | None = None, green_arrow: bool = False):
   msg = log.Event.new_message()
   msg.init("carrotTlv")
   t = msg.carrotTlv
@@ -176,6 +176,7 @@ def tlv_message(state: str = "green", conf: float = 0.75, status: str = "running
   t.relevantTrackId = rel_id
   t.relevantVoteCls = {"red": 0, "yellow": 1, "green": 2, "redLeft": 3, "greenLeft": 4, "left": 6}.get(state, -1) if vote is None else vote
   t.goAfterRed = go_after_red
+  t.greenArrow = green_arrow
   # W138: the fusion follows relevantBox, not dets[0]; dets is kept so tests can
   # prove the two are independent.
   t.relevantBox.x1, t.relevantBox.y1, t.relevantBox.x2, t.relevantBox.y2 = rel_box
@@ -1035,6 +1036,15 @@ def test_tlv_left_blinker_after_stop_without_lane_signal_does_not_start():
   sm = gate_sm(carrot_man_message(state=3, src=1), left=True)  # blinker on only after the stop
   planner._update_carrot_man(sm, 0.0, 60.0)
   assert planner.xState == XState.e2eStopped
+
+
+@pytest.mark.parametrize(("left", "right", "starts"), ((True, False, True), (True, True, False), (False, False, False)))
+def test_green_and_arrow_at_once_need_the_blinker_but_no_lane(left, right, starts):
+  planner = planner_for_gate(stop_sign=False)
+  message = carrot_man_message(state=3, src=1, atc_type="turn left", x_dist=200)   # too far to count
+  message.tlvGreenArrow = True
+  planner._update_carrot_man(gate_sm(message, left=left, right=right), 0.0, 60.0)
+  assert (planner.xState == XState.e2eCruise) is starts
 
 
 def test_tlv_left_blinker_off_gap_over_half_second_does_not_start():
@@ -2151,3 +2161,51 @@ def test_tlv_left_intent_reads_self_atctype_and_keeps_left_state_and_det_support
   stale_tick.updated["carrotTlv"] = False
   serv2._update_tlv_fusion(stale_tick)
   assert serv2.tlv_det_support == 4
+
+
+@pytest.mark.parametrize("reason", (
+  "unseen", "dead", "invalid", "suspended", "disabled", "highway", "lost", "empty", "graded", "none", "red", "redLeft",
+  "weak", "no_credit", "expired", "before_turn", "no_arrow", "straight", "unlatch", "clear",
+))
+def test_green_arrow_requires_current_tlv_left_go(reason, frozen_clock):
+  serv = make_serv(2)
+  car = SimpleNamespace(vEgo=0., gasPressed=False, brakePressed=False, leftBlinker=True, rightBlinker=False)
+  msg = tlv_message("greenLeft", go_after_red=True, green_arrow=True)
+  sm = FakeSM(carrotTlv=msg, carState=car)
+  for _ in range(2):
+    serv._update_tlv_fusion(sm)
+  assert serv.tlv_green_arrow and serv.tlv_green_arrow_until > 100.
+  if reason in ("unseen", "dead", "invalid"):
+    {"unseen": sm.seen, "dead": sm.alive, "invalid": sm.valid}[reason]["carrotTlv"] = False
+  elif reason == "suspended":
+    msg.status = "suspended"
+  elif reason == "disabled":
+    serv.tlv_detect_mode = 0
+  elif reason == "highway":
+    serv.tlv_highway_gate = True
+  elif reason == "lost":
+    msg.relevantTrackId = -1
+  elif reason == "empty":
+    msg.relevantBox.x2 = msg.relevantBox.x1
+  elif reason in ("graded", "none", "red", "redLeft"):
+    msg.state = "redLikely" if reason == "graded" else reason
+    msg.relevantVoteCls = 7
+  elif reason == "weak":
+    msg.stateConf = 0.1
+  elif reason == "no_credit":
+    msg.goAfterRed = False
+  elif reason == "expired":
+    msg.relevantVoteAgeMs = 301
+  elif reason == "before_turn":
+    msg.beforeTurn = True
+  elif reason == "no_arrow":
+    msg.greenArrow = False
+  elif reason == "straight":
+    car.leftBlinker = False
+  elif reason == "unlatch":
+    serv._release_unlatch()
+  elif reason == "clear":
+    serv._clear_tlv_red()
+  if reason not in ("unlatch", "clear"):
+    serv._update_tlv_fusion(sm)
+  assert (serv.tlv_green_arrow, serv.tlv_green_arrow_until) == (False, 0.)

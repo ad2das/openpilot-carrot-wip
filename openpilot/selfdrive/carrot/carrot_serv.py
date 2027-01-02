@@ -211,6 +211,8 @@ class CarrotServ:
   tlv_release_clears = 0
   tlv_before_turn = False   # carrotTlv.beforeTurn of a live detector
   tlv_wide_green = False    # carrotTlv.wideGreen of a live detector
+  tlv_green_arrow_until = 0.0
+  tlv_green_arrow = False   # the go to the left that is on comes from a light with green and arrow at once
   tlv_stop_go = 0
   tlv_fast_go_count = 0
   tlv_last_red_top = None
@@ -328,6 +330,7 @@ class CarrotServ:
 
     self.traffic_light_q = collections.deque(maxlen=int(2.0/0.1))  # 2 secnods
     self.traffic_light_count = -1
+    self._clear_tlv_green_arrow()
     self.traffic_state = 0
     self.traffic_state_src = 0  # 0 = navi DETECT, 1 = carrotTlv device detector
     self.tlv_det_support = 0    # W139c: carrotTlv.relevantDetSupport passed through
@@ -470,6 +473,7 @@ class CarrotServ:
         self.traffic_light_count = 0
       else:
         self.traffic_light_count = -1
+        self._clear_tlv_green_arrow()
         self.traffic_state = 0
         self.traffic_state_src = 0
         self.tlv_det_support = 0
@@ -561,6 +565,7 @@ class CarrotServ:
       self.traffic_state = TLV_GRADED_TRAFFIC_STATE
 
     self.traffic_state_src = src if self.traffic_state != 0 else 0
+    self._clear_tlv_green_arrow()
 
     self.traffic_light_q.append((x,y,color,cnf))
 
@@ -676,7 +681,11 @@ class CarrotServ:
                                      or self.tlv_release_left != self._tlv_left_intent(sm)):
       self._release_unlatch()
     if not sm.updated['carrotTlv']:
+      if self.tlv_green_arrow and (now > self.tlv_green_arrow_until or not self._tlv_left_intent(sm)):
+        self._clear_tlv_green_arrow()
       return
+    # A held traffic state can outlive its evidence. Each new sample must grant the arrow again.
+    self._clear_tlv_green_arrow()
     msg = sm['carrotTlv']
     status_raw = int(msg.status.raw)
     if status_raw != 1:  # Status.running only
@@ -750,6 +759,9 @@ class CarrotServ:
         self.traffic_state_src = 1
         self.tlv_hold_until = now + TLV_HOLD_S
         self.traffic_light_count = int(0.5 / 0.1)
+        if go == 3 and bool(getattr(msg, "greenArrow", False)):
+          self.tlv_green_arrow = True
+          self.tlv_green_arrow_until = now + TLV_CUE_ACTIVE_S
         if not was_fast_go:
           self.tlv_fast_go_count += 1
           cloudlog.event("tlv_fast_go", track_id=int(track_id),
@@ -760,6 +772,7 @@ class CarrotServ:
     # so without this the very same publish would put traffic_state back to 1.
     red_suppressed = self.tlv_release_latched and released_flag
     if state_raw == TLV_RED_LIKELY_STATE:  # graded redLikely: no confirmed color
+      self._clear_tlv_green_arrow()
       left_go = int(getattr(msg, "relevantVoteCls", -1)) == TLV_VOTE_RED_LEFT and self._tlv_left_intent(sm)
       if float(msg.stateConf) < TLV_CONF_MIN or red_suppressed or left_go:
         self.tlv_det_support = 0
@@ -777,6 +790,7 @@ class CarrotServ:
       return
     color = tlv_state_color(state_raw, self._tlv_left_intent(sm))
     if color is None or float(msg.stateConf) < TLV_CONF_MIN:
+      self._clear_tlv_green_arrow()
       self.tlv_det_support = 0
       return
     x = 0.5 * (float(rb.x1) + float(rb.x2)) / TLV_FRAME_W
@@ -799,12 +813,16 @@ class CarrotServ:
     if color in (TLV_COLOR_GREEN, TLV_COLOR_LEFT) and (
         not bool(msg.goAfterRed) or not self._tlv_fresh_source(sm, 'carrotTlv', now, msg.relevantVoteAgeMs * 0.001)
         or (msg.beforeTurn and self._tlv_left_intent(sm))):   # that go was for going straight on
+      self._clear_tlv_green_arrow()
       if self.traffic_state_src != 1:
         self.tlv_det_support = 0
       return
     if color == TLV_COLOR_RED:
       self.tlv_last_red_top = (now, float(rb.y1))
     self.traffic_light(x, y, color, float(msg.stateConf), src=1)
+    if self.traffic_state == 3 and self.traffic_state_src == 1 and state_raw == 6 and bool(getattr(msg, "greenArrow", False)):
+      self.tlv_green_arrow = True
+      self.tlv_green_arrow_until = now + TLV_CUE_ACTIVE_S
     self.tlv_det_support = int(msg.relevantDetSupport)
     self.tlv_range_m = max(0.0, float(getattr(msg, 'relevantRangeM', 0.0)))
     self.tlv_proven = bool(getattr(msg, 'relevantProven', False))
@@ -972,8 +990,13 @@ class CarrotServ:
     return (traffic == 2 or now - TLV_CUE_ACTIVE_S <= self.tlv_xstate_left_at <= now
             or now - TLV_CUE_ACTIVE_S <= self.tlv_green_event_at <= now)
 
+  def _clear_tlv_green_arrow(self) -> None:
+    self.tlv_green_arrow = False
+    self.tlv_green_arrow_until = 0.0
+
   def _clear_tlv_red(self) -> None:
     """W150: drop a released src-1 red now instead of waiting TLV_HOLD_S."""
+    self._clear_tlv_green_arrow()
     self.traffic_state = 0
     self.traffic_state_src = 0
     self.tlv_hold_until = 0.0
@@ -993,6 +1016,7 @@ class CarrotServ:
 
   def _release_unlatch(self) -> None:
     """W150: end a cue-gated release; the red is accepted again as today."""
+    self._clear_tlv_green_arrow()
     if self.tlv_release_latched and self.traffic_state in (2, 3) and self.traffic_state_src == 1:
       # Do not carry an early GO through a suspension, missing track or
       # movement change. A normal confirmation can take over on this tick.
@@ -2263,6 +2287,10 @@ class CarrotServ:
     msg.carrotMan.tlvProven = self.tlv_proven and msg.carrotMan.tlvRangeM > 0.0
     msg.carrotMan.tlvBeforeTurn = bool(self.tlv_before_turn)
     msg.carrotMan.tlvWideGreen = self.tlv_wide_green
+    msg.carrotMan.tlvGreenArrow = bool(
+      self.tlv_green_arrow and self.traffic_state == 3 and self.traffic_state_src == 1
+      and time.monotonic() <= self.tlv_green_arrow_until
+    )
 
     msg.carrotMan.xPosSpeed = float(v_ego_kph) #float(self.nPosSpeed)
     msg.carrotMan.xPosAngle = float(self.bearing)

@@ -886,8 +886,10 @@ class CarrotPlanner:
       # A4: a left blinker turned on only after the stop is allowed in the
       # leftmost two lanes (model-confident left edge) instead of pre-stop on.
       fresh_blinker_lane_ok = bool(carstate.leftBlinker) and self.a4_lane_ok
+      # Green and arrow at once: straight on and left are both a go, so the lane does not matter (01-01 16:27).
+      green_arrow = bool(carstate.leftBlinker) and bool(getattr(carrot_man, 'tlvGreenArrow', False))
       left_start_allowed = (
-        route_left_near or self.left_blinker_pre_stop or fresh_blinker_lane_ok
+        route_left_near or self.left_blinker_pre_stop or fresh_blinker_lane_ok or green_arrow
       ) and not bool(carstate.rightBlinker)
       trigger_start = self.carrot_stay_stop = False
       if atc_turn_left or carstate.leftBlinker:

@@ -64,6 +64,8 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	tlvProven @41 :Bool;
 	# carrotTlv.wideGreen: a chime only, never a start.
 	tlvWideGreen @42 :Bool;
+	# Counts with trafficState 3 only: that light shows green and arrow at once, straight on and left are both a go.
+	tlvGreenArrow @43 :Bool;
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {
@@ -348,6 +350,8 @@ struct CarrotTlv @0xa4f1eb3323f5f582 {
 	carsLight @35 :Float32;	# mean of the view, 0 to 255; below 30 it is dark
 	# The red that has left the road camera's picture is green in the wide one (tlv/widecam.WideGreen). For 2 s.
 	wideGreen @36 :Bool;
+	# Relevant track shows green and left arrow at once with fresh, unmixed GREEN_LEFT votes after red (for late-blinker start).
+	greenArrow @37 :Bool;
 
 	enum ReleaseMovement {
 		none @0;

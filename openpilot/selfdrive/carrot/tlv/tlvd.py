@@ -1022,6 +1022,16 @@ class TlvRunner:
       and self.pipeline.current_go_evidence(track, now, left_intent)
       and self.pipeline.tracker.go_after_red(track.track_id, now)
     )
+    release_green_arrow = (
+      out.relevantReleased and out.releaseMovement == "left"
+      and vote_cls == int(tracker.LampClass.GREEN_LEFT)
+      and tracker.GREEN_RELEASE_PROB <= vote_prob <= 1.0
+    )
+    confirmed_green_arrow = (
+      out.goAfterRed and left_intent and track is not None
+      and self.pipeline.green_arrow_ok(track, now)
+    )
+    out.greenArrow = bool(status == STATUS_RUNNING and not out.beforeTurn and (release_green_arrow or confirmed_green_arrow))
     out.relevantVoteCls = int(vote_cls)
     out.relevantVoteProb = float(vote_prob)
     out.relevantVoteAgeMs = int(vote_age_ms)

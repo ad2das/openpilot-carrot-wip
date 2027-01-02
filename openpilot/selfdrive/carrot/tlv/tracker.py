@@ -147,7 +147,7 @@ VOTE_TRACK_KEEP_S = 0.75
 GO_AFTER_RED_WINDOW_S = 120.0
 # GAR1 (11-27 13:23 Palisade): the red light was re-identified 27 -> 28 -> 31 -> 33
 # while red, so the same-track goAfterRed credit was lost and the car braked to the
-# line on a green. A NEW track inherits ONLY red_confirmed_s (never votes) from one
+# line on a green. A NEW track inherits red history (never votes) from one
 # parent proven to be the same light: an unmatched alive track, or one dropped by
 # miss expiry <= INHERIT_GRAVE_S ago (never a frame-exit drop), whose ego-predicted
 # box passes the anisotropic position gate and both size-ratio gates, whose red is
@@ -374,6 +374,7 @@ class Track:
   # Last red-family confirmation time (monotonic); the W74D same-track green
   # window. None until this track was ever confirmed red/redLeft.
   red_confirmed_s: float | None = None
+  plain_green_after_red: int = 0  # survives vote deque eviction and re-identification
   # GAR1: last green/greenLeft confirmation time (monotonic). A parent that
   # turned green since its red is not a light still showing red; a bare LEFT is
   # red for straight traffic (carrot_serv.py) and never counts here.
@@ -782,6 +783,7 @@ class TrafficLightTracker:
         if link is not None:
           parent, from_grave = link
           track.red_confirmed_s = parent.red_confirmed_s
+          track.plain_green_after_red = parent.plain_green_after_red
           track.red_hops = parent.red_hops + 1
           track.inherited_from = parent.inherited_from if from_grave else parent.inherited_from + (parent.track_id,)
           track.inherit_pending_since = float(now)
@@ -904,6 +906,8 @@ class TrafficLightTracker:
       track = by_id.get(int(track_id))
       if track is not None:
         track.votes.append((float(now), int(cls), float(prob)))
+        if track.red_confirmed_s is not None and int(cls) == LampClass.GREEN:
+          track.plain_green_after_red += 1
         if track.inherit_pending_since is not None:
           _settle_inherited_red(track, float(now), int(cls), float(prob))
 
@@ -935,6 +939,7 @@ class TrafficLightTracker:
     for track, cls, _conf in confirmed:
       if int(cls) in RED_FAMILY:
         track.red_confirmed_s = float(now)
+        track.plain_green_after_red = 0
         track.red_hops = 0
         track.inherited_from = ()
         track.inherit_pending_since = None
