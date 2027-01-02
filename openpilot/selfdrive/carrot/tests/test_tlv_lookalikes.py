@@ -632,3 +632,18 @@ def test_scattered_votes_are_no_approach(inverse, standing):
 def test_a_proof_ends_with_the_looks():
   _, track = _approach(_pipe(-4.))
   assert track.proven(53.) and not track.proven(55.)
+
+
+def test_real_yellow_with_doubtful_misread_red_still_confirms_its_following_red():
+  # Opus B1 regression: one amber look misread as red during yellow with a doubtful
+  # board_net score (0.4) sets held=True temporarily, but confirming yellow must still
+  # mark was_yellow=True so the following real red is never deadlocked.
+  pipe = _pipe(.4)
+  seq = [L.GREEN] * 12 + [L.YELLOW, L.RED] + [L.YELLOW] * 9 + [L.RED] * 10
+  states = []
+  for i, cls in enumerate(seq):
+    pipe.classifier.cls = int(cls)
+    st, track, _ = _drive(red_lamp(7.), v=20., seconds=.1, pipe=pipe, start=50. + .1 * i)
+    states.append(st[0])
+  assert track.was_yellow is True
+  assert int(S.red) in states[23:]

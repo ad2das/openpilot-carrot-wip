@@ -68,6 +68,15 @@ PAIR_MAX_DY = 1.5      # in lamp heights
 PAIR_MAX_DX = 10.0
 PAIR_MAX_SIZE = 1.4
 
+YELLOW_HEAD_LOOKS = 3
+YELLOW_MIN_GREEN_PROB = 0.6
+YELLOW_VOTE_MAX_AGE_S = 0.4
+YELLOW_PRIOR_GREEN_S = 2.0
+YELLOW_GREEN_SCALE_S = 3.0
+YELLOW_BEHIND_GREEN_S = 2.0
+YELLOW_PEER_MIN_RATIO = 0.8
+YELLOW_EARLY_MAX_S = 4.0
+
 # The heads hang over the lanes going straight: 4.2 to 6.5 m to the right of a car waiting to turn left (12-14 13:38,
 # 12-21 12:25, 12-29 20:11), outside the 4 m either side of the path that count otherwise. The red that stopped the car
 # was lost there, and the arrow that ends it was never seen. Stopped by a red, such a car goes on with a red head on the
@@ -223,6 +232,8 @@ class FrameOutput:
   # Flat-road tail-light gate: detections dropped this frame (below the
   # horizon + margin while calibrated), full-frame boxes like dets.
   gated: list[tracker.Detection] = field(default_factory=list)
+  # True only while state == yellow comes solely from sibling-bar sharing before single-head confirmation.
+  early_yellow: bool = False
 
 
 def _same_bar(a: tracker.Track, b: tracker.Track) -> bool:
@@ -256,6 +267,10 @@ class FramePipeline:
     self.last_state = tracker.SignalState.none
     self.last_conf = 0.0
     self.last_track_id = -1
+    self._green_scale: list[tuple[float, float]] = []
+    self._behind_green: dict[int, float] = {}
+    self.last_early_yellow = False
+    self._early_yellow_since: float | None = None
     # W136: the relevant track's ego-predicted full-frame box for THIS frame
     # (None when there is no relevant track). Unlike dets[0] it never falls back
     # to an unrelated detection. Ego is already updated for this frame before
@@ -329,6 +344,10 @@ class FramePipeline:
     self.last_state = tracker.SignalState.none
     self.last_conf = 0.0
     self.last_track_id = -1
+    self._green_scale.clear()
+    self._behind_green.clear()
+    self.last_early_yellow = False
+    self._early_yellow_since = None
     self.last_relevant_box = None
     self.last_red_likely = False
     self._last_red_pub_s = None
@@ -847,6 +866,72 @@ class FramePipeline:
       return next((light for light in lights if light[0].track_id == self._left_light_id), None)
     return tracker.select_relevant_tiered(lights, self.frame_idx, near_candidates=near_candidates, right_side=self._slow, **view_args)
 
+  @staticmethod
+  def _own_transition(track: tracker.Track, now: float) -> int:
+    """Count recent yellows only after this head itself showed a through green."""
+    lamp = tracker.LampClass
+    if not track.votes or track.votes[-1][1] != lamp.YELLOW or not 0.0 <= now - track.votes[-1][0] <= YELLOW_VOTE_MAX_AGE_S:
+      return 0
+    looks = [t for t, c, _ in track.votes if c == lamp.YELLOW and now - tracker.CLASSIFIER_SLOW_WINDOW_S < t <= now]
+    if not looks:
+      return 0
+    start = looks[0]
+    green = 0
+    for t, c, p in track.votes:
+      if not math.isfinite(t) or t < start - YELLOW_PRIOR_GREEN_S:
+        continue
+      if t >= start:
+        if c not in (lamp.YELLOW, lamp.OFF):
+          return 0
+      elif c in tracker.RED_FAMILY or c == lamp.LEFT:
+        green = 0
+      elif c in (lamp.GREEN, lamp.GREEN_LEFT) and YELLOW_MIN_GREEN_PROB <= p <= 1.0:
+        green += 1
+    return len(looks) if green >= YELLOW_HEAD_LOOKS else 0
+
+  def _remember_green_scale(self, survivors: list[tracker.Track], now: float) -> None:
+    # Keep decreasing maxima. A very small head can still be at the next crossing
+    # after the nearest green has left the frame and its peak has expired.
+    green_h = max((b.height for b in survivors if b.height > 0 and b.votes and b.votes[-1][0] == now
+                   and b.votes[-1][1] in (tracker.LampClass.GREEN, tracker.LampClass.GREEN_LEFT)
+                   and b.votes[-1][2] >= YELLOW_MIN_GREEN_PROB), default=0.0)
+    self._green_scale = [(t, h) for t, h in self._green_scale if 0.0 <= now - t <= YELLOW_GREEN_SCALE_S and h > green_h]
+    if green_h > 0.0:
+      self._green_scale.append((now, green_h))
+    peak = self._green_scale[0][1] if self._green_scale else 0.0
+    if self._behind_green:
+      live_ids = {b.track_id for b in self.tracker.tracks}
+      self._behind_green = {k: t for k, t in self._behind_green.items() if k in live_ids and 0.0 <= now - t <= YELLOW_BEHIND_GREEN_S}
+    for b in survivors:
+      if b.height > 0 and peak > 2.0 * b.height:
+        self._behind_green[b.track_id] = now
+
+  def _turned_yellow(self, confirmed: list, survivors: list[tracker.Track], now: float) -> list:
+    """Share looks along one bar only to advance the light we were following."""
+    if (self.machine.state not in (tracker.SignalState.green, tracker.SignalState.greenLeft)
+        or any(c in tracker.RED_FAMILY for _, c, _ in confirmed)
+        or len({t.track_id for t, _, _ in confirmed}) != len(confirmed)):
+      return confirmed
+    lamp = tracker.LampClass
+    heads = []
+    for track in survivors:
+      if track.held or track.twin(now) or track.board(now) or track.sign(now) or not track.height > 0.0 or not track.votes:
+        continue
+      n = self._own_transition(track, now)
+      if (not n or 0.0 <= now - self._behind_green.get(track.track_id, -math.inf) <= YELLOW_BEHIND_GREEN_S
+          or any(h > PAIR_MAX_SIZE * track.height for _, h in self._green_scale)):
+        continue
+      heads.append((track, n))
+    for a, n in heads:
+      if a.track_id != self.last_track_id or n < YELLOW_HEAD_LOOKS or any(t is a and c == lamp.YELLOW for t, c, _ in confirmed):
+        continue
+      if any(b is not a and b.height >= YELLOW_PEER_MIN_RATIO * a.height and b.votes and b.votes[-1][1] in (lamp.GREEN, lamp.GREEN_LEFT)
+             and 0.0 <= now - b.votes[-1][0] <= YELLOW_VOTE_MAX_AGE_S for b in survivors):
+        continue
+      if sum(m for b, m in heads if _same_bar(a, b)) >= tracker.CLASSIFIER_SLOW_VOTES:
+        return [c for c in confirmed if c[0] is not a] + [(a, int(lamp.YELLOW), 1.0)]
+    return confirmed
+
   def infer(self, view: str, geom: crops.ViewGeometry, *, image_width: int, path_x=(), path_y=(),
             left_intent: bool = False, now: float | None = None, detect: bool = True,
             horizon_y: float | None = None, gate_enabled: bool = False,
@@ -959,6 +1044,8 @@ class FramePipeline:
         track.held = track.other(now, likely=self._fast)
       self._red_lights.clear()
       self.machine = tracker.SignalStateMachine()
+      self.last_early_yellow = False
+      self._early_yellow_since = None
       self.last_red_likely, self._left_red, self._left_cue_id = False, None, -1
     if pending is not None:
       if corrected:
@@ -977,6 +1064,7 @@ class FramePipeline:
     onset_strict = tracker.onset_strict_active(self.machine.state, self._last_red_pub_s, now)
     self.red_vote_onset_strict = onset_strict
     confirmed = self._confirmed(now, onset_strict)
+    veto_red = any(c in tracker.RED_FAMILY for _, c, _ in confirmed)
     view_args = {"image_width": image_width, "path_x": path_x, "path_y": path_y, "left_intent": left_intent,
                  "odo": self.ego.odo if self.ego is not None else None,
                  "ahead_x": self.ego.foe_x if self.ego is not None else None}
@@ -992,6 +1080,12 @@ class FramePipeline:
         fallback = self._pick_left_red(confirmed, near, now, view_args)
         if fallback is not None:
           self._left_light_id = fallback.track_id
+    survivors = [t for t, _, _ in near]
+    self._remember_green_scale(survivors, now)
+    before = confirmed
+    if not veto_red:
+      confirmed = self._turned_yellow(confirmed, survivors, now)
+    early_yellow_id = confirmed[-1][0].track_id if confirmed is not before else -1
     confirmed_relevant = self._select_relevant(confirmed, near, view_args)
     relevant = confirmed_relevant
     lamp_state = tracker.lamp_state_for(confirmed_relevant[1]) if confirmed_relevant is not None else None
@@ -1071,6 +1165,18 @@ class FramePipeline:
       self._update_release(release_track, now, left_intent)
     self.last_relevant_det_support = relevant[0].det_support(now) if relevant is not None else 0
     state, conf = self.machine.update(now, lamp_state, machine_conf)
+    if state != tracker.SignalState.yellow:
+      self._early_yellow_since = None
+    elif confirmed_relevant is not None and lamp_state == tracker.SignalState.yellow:
+      if confirmed_relevant[0].track_id == early_yellow_id:
+        self._early_yellow_since = now
+      elif int(confirmed_relevant[1]) == int(tracker.LampClass.YELLOW):
+        self._early_yellow_since = None
+    self.last_early_yellow = (
+      state == tracker.SignalState.yellow
+      and self._early_yellow_since is not None
+      and 0.0 <= now - self._early_yellow_since <= YELLOW_EARLY_MAX_S
+    )
     if state == lamp_state == tracker.SignalState.yellow:
       confirmed_relevant[0].was_yellow = True
     if green_confirmed:
@@ -1098,6 +1204,7 @@ class FramePipeline:
       track_id=self.last_track_id, infer_ms=infer_ms, proc_ms=self.proc_ms, red_likely=red_likely,
       released=self.last_released,
       gated=self.last_gated,
+      early_yellow=self.last_early_yellow,
     )
 
   def _without_next_crossing(self, confirmed: list, near: list, live: list, now: float, view_args: dict,
