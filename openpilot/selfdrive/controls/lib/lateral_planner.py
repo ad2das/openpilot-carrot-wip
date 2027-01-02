@@ -12,6 +12,7 @@ from openpilot.cereal import log
 
 from openpilot.common.params import Params
 #from openpilot.selfdrive.controls.lib.lane_planner import LanePlanner
+from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
 from openpilot.selfdrive.controls.lib.lane_planner_2 import LanePlanner
 from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuard
 from openpilot.selfdrive.controls.lib.lane_center_blend import (LaneCenterBlend, dump_table, load_table,
@@ -281,6 +282,9 @@ class LateralPlanner:
     # Curve-lane hybrid (SPEC_2B section 2). Its own LanePlanner + LateralMpc + x0: nothing here is
     # shared with P0's plan, and the module-level cost globals are never assigned from this path.
     self.CP = CP
+    # LaneCenterBlend pushes toward the outer line of a bend only on a car that sees what is beside it
+    self.sees_sides = (not CP.radarUnavailable and CP.enableBsm and
+                       effective_radar_track_mode(CP.brand, CP.radarUnavailable, self.params.get_int("EnableRadarTracks")) >= 1)
     self.hybrid_lane = HybridLanePath(CP, self.params)
     self.curve_hybrid = CurveLaneHybrid()
     self.cs_filter = CausalMedian()
@@ -587,11 +591,20 @@ class LateralPlanner:
     self.lane_center_change_active = lane_change_active
     lat_active = bool(sm['carControl'].latActive) if getattr(sm, 'seen', {}).get('carControl', False) else False
     rec_enabled = self.lane_recenter_assist_enabled and not self.lanelines_active and not self.useLaneLineMode
+    sides = {}
+    if self.sees_sides:
+      cs = sm['carState']
+      sides = {'blind': (cs.leftBlindspot, cs.rightBlindspot),
+               'blinker': cs.leftBlinker or cs.rightBlinker,
+               'motor': abs(sm['carControl'].actuators.torque) if lat_active else 0.0}
+      if getattr(sm, 'alive', {}).get('liveTracks', False) and sm.valid['liveTracks']:
+        # the raw points: radarState leaves out a car behind the nearest thing on its side
+        sides['objects'] = [(p.dRel, p.yRel, p.vRel) for p in sm['liveTracks'].points]
     self.lane_center_blend.update(self.lane_center_blend_enabled, self.lanelines_active, v_ego_car,
                                   self.LP.l_prob, self.LP.r_prob, self.LP.ll_x, self.LP.lll_y, self.LP.rll_y,
                                   self.t_idxs, model_path_x, model_path_y,
                                   lane_change_active, sm['carState'].steeringPressed,
-                                  recenter_enabled=rec_enabled, lat_active=lat_active)
+                                  recenter_enabled=rec_enabled, lat_active=lat_active, **sides)
     self.lane_center_blend_save_frame += 1
     if self.lane_center_blend_save_frame >= int(30.0 / DT_MDL):
       self.lane_center_blend_save_frame = 0

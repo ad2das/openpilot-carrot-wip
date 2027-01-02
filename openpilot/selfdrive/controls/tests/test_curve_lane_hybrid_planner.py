@@ -209,7 +209,7 @@ def build_planner(lra=0, path_offset=0, curve_hybrid=True):
                                 error=lambda *a, **k: None),
   }
   exec(compile(ast.Module(body=body, type_ignores=[]), str(SOURCE), 'exec'), namespace)
-  cp = SimpleNamespace(wheelbase=2.9, centerToFront=1.2, mass=2000, tireStiffnessRear=200000)
+  cp = SimpleNamespace(wheelbase=2.9, centerToFront=1.2, mass=2000, tireStiffnessRear=200000, radarUnavailable=True)
   return namespace['LateralPlanner'](cp), namespace
 
 

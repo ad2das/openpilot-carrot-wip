@@ -1,5 +1,6 @@
 import json
 import math
+from collections import deque
 
 import numpy as np
 
@@ -60,6 +61,67 @@ R_RATE_T = 1.5
 W_UP = 1.0               # output weight ramp, 1/s
 W_DOWN = 2.0
 
+# The driving model plans a lean INTO the bend itself. AVOID takes that for a swerve around something, so the correction
+# was off just when the car ran closest to the inner line (on 96 % of the time at 15-30 cm inside, 20 % beyond 45 cm;
+# Palisade, 2026-12-29 .. 2027-01-01), and in ramps PROB closes too, because the outer line is far away and faint.
+# In a bend, and from a second or so before it, a push holds against it. All that follows comes from one fact: the wheel is
+# held by friction. A push that is stiff or jumps makes it slip, the model steers back, and the car weaves (K5, 2026-12-26:
+# 0.4 m/s^2 within 0.3 s let the wheel go). So it is weak per metre but starts 0.6 m from the line, moves slowly,
+# and takes back a share of the steering the model itself adds to the bend of the lane (LEAN_CALM).
+LEAN_KP = 0.22           # m/s^2 per m the car will be nearer to the inner line than LEAN_ROOM (in a narrow lane: the centre)
+LEAN_ROOM = 0.6          # m. Not on to the centre: in a bend that takes all the torque the car then ran wide, and the wheel
+                         # let go by 4.5 deg and came back (K5, 80 km/h, R 205 m)
+LEAN_NEAR = 0.15         # m, inside the bend this near to the inner line there is more: LEAN_NEAR_KP per m on top. Not before
+LEAN_NEAR_KP = 0.2       # the bend: more there takes the car past the centre, and the wheel swings back
+LEAN_T = 1.0             # s the car's own motion across the lane is carried on, read off the path over LEAN_T_READ
+LEAN_T_READ = 0.75
+LEAN_CALM = 0.45         # share of the path's own side force relative to the lane, over LEAN_CALM_T, that is taken back
+LEAN_CALM_T = np.arange(0.0, 2.1, 0.25)
+LEAN_CALM_PAST = 0.2     # m, with more room than wanted it fades out over this
+LEAN_CALM_AY = (0.7, 1.2)  # m/s^2, comes in with the bend: into an S-bend the model rightly steers against the lane
+LEAN_CALM_ROOM = (0.0, 0.3)  # m to the inner line: its plan leads back to the middle there, but the car stays. That takes nothing away
+LEAN_BEND = (0.5, 1.0)   # m/s^2, side force of the bend, now or 1-3 s ahead: from the first on there is a push, from the second all of it
+LEAN_ACC = 0.25          # m/s^2, its limit
+LEAN_JERK = 0.08         # m/s^3
+LEAN_ARM = 0.20          # m, arm bend push only once predicted inner room dips below this
+ENTRY_AY = 0.7           # m/s^2, before the bend has built up the wheel moves anyway: the push may come faster there
+ENTRY_JERK = 0.2         # m/s^3, faster ramp before the bend builds up and when unwinding at bend exit or ramp onset
+TIGHT_K = (1.0 / 260.0, 1.0 / 200.0)  # 1/m, ramps, and
+TIGHT_V = (64.0 / 3.6, 71.0 / 3.6)    # slow bends take most of the torque, and the wheel slips back far there (K5: 5-7 deg at
+                                      # 51-66 km/h after a push of 0.02-0.1; 19 -> 10 -> 15 deg at 80 km/h, R 200 m). The
+                                      # push fades to nothing between the two values
+TIGHT_FORGET = (TIGHT_K[1] - TIGHT_K[0]) / 5.0  # 1/m per s, a ramp that opens stays one for up to 5 s
+LEAN_AY_MAX = 3.3        # m/s^2, the most the path turns within LEAN_AHEAD_S: in a bend that gets tighter
+LEAN_AHEAD_S = 3.0       # than the motor can steer, a push before it takes the car wide
+LEAN_MOTOR = 0.9         # share of the steering torque in use from which nothing is pushed
+LEAN_JERK_OFF = 0.25     # m/s^3 when it has to go: the driver steers, a lane change, a line jumps, something is too near beyond
+                         # the outer line, the motor is at its limit
+LEAN_LC_HOLD_S = 1.0     # after a lane change or a blinker
+LEAN_JUMP_M = 0.8        # a line that moves this far from one frame to the next is another line
+LEAN_GAP = 0.35          # m, room that stays between the body and the outer line; fades out over LEAN_GAP_FADE
+LEAN_GAP_FADE = 0.2
+LEAN_FAINT = 0.3         # ... an outer line read with less than this probability counts LEAN_FAINT_M nearer than it is drawn:
+LEAN_FAINT_M = 0.3       # 95 % of them turned out to be no nearer than that when they were read a second before or after
+TAKEN_GAP = 0.6          # m, the same with a car in the lane beyond it, and from a car that comes near the line our body keeps
+TAKEN_CLEAR = 0.85       # this much (covers a 2.5 m truck body with >= 0.5 m to spare)
+CAR_HALF = 0.9           # m, half width of a neighbour car
+HALF_WIDTH = 0.99        # m, half the body width (Palisade; K5 0.93)
+RADAR_MISS_MAX = 3       # frames without radar in a row that count as something beside us
+OUTER_HOLD_S = 2.0       # something beyond the outer line counts for this long: a slow car is out of sight beside us
+
+# Radar objects around the outer line; "gap" is their distance beyond it, m
+GAP_MIN, GAP_LINE, GAP_MAX = -1.2, -0.4, 2.5
+STAND_ROOM = 0.2         # a standing thing counts if it leaves a centred car less than this, or reaches over the line by more
+                         # than LEAN_GAP, which the body keeps
+STAND_REACH_S = 1.5      # ... and only this close: farther away its place across the road is too uncertain
+STAND_FRAMES = 3         # ... and in this many frames in a row: in a fast bend single points of the rail read up to 1 m inside
+STAND_HOLD_S = 0.5       # of the line, and kept the push off for 21 of the 220 s the car ran within 15 cm of the inner line
+AHEAD_M, BESIDE_M = 10.0, 25.0
+BESIDE_V = 0.4           # a car beside us has at least this share of our speed; a rail reads up to 0.35
+REACH_S = 3.0            # farther things count when we reach them in this time
+MOVING_V = 3.0           # m/s, slower is standing
+RADAR_TO_CAMERA = 1.52
+
 # Lane recenter assist (LRA).  It only accelerates a return the model already
 # plans: a monotone path-to-centre offset that shrinks over the 3 s horizon.
 REC_HORIZON_S = 3.0
@@ -93,6 +155,7 @@ GATE_STEER = 256
 GATE_E_LARGE = 512
 GATE_JUMP = 1024
 GATE_INVALID = 2048
+LEAN_PUSH = 4096         # not a gate: the push against the model's lean into the bend is on
 
 # laneRecenterChecks is a per-update observation, never an input to a gate.
 # Multiple checks can fail while the latch stays on or a contribution slews down.
@@ -180,6 +243,26 @@ def recenter_width_delta(ll_x, lll_y, rll_y, v_ego):
   return width_l - width0
 
 
+def nearest_beyond(objects, v_ego, x, line, side, room):
+  """How far beyond this line (side +1: the right one) are the nearest car and the nearest standing thing to stay away from,
+  their sides, m; inf: none. That is a car in the next lane that is beside us or that we are catching up with, and a thing
+  ahead that reaches over the line into the `room` a centred car has beside it or LEAN_GAP into the lane. A guard rail
+  behind the line is neither.
+  objects: radar points (dRel, yRel + left, vRel)."""
+  if len(objects) == 0:
+    return math.inf, math.inf
+  d, y, dv = np.asarray(objects, dtype=float).T
+  gap = side * (-y - np.interp(d + RADAR_TO_CAMERA, x, line))
+  speed = np.abs(v_ego + dv)
+  beside = (speed > max(BESIDE_V * v_ego, MOVING_V)) & (gap > GAP_LINE) & (d < BESIDE_M)
+  ahead = (speed > MOVING_V) & (d > AHEAD_M) & (d < REACH_S * -dv)
+  in_lane = (gap < max(-LEAN_GAP, STAND_ROOM - room)) & (d > 0.0) & (d < STAND_REACH_S * -dv)
+  edge = gap - CAR_HALF
+  there = (gap > GAP_MIN) & (gap < GAP_MAX) & (beside | ahead | in_lane)
+  stands = speed <= MOVING_V
+  return tuple(float(np.min(edge[there & kind], initial=math.inf)) for kind in (~stands, stands))
+
+
 class LaneCenterBlend:
   def __init__(self, table=None):
     self.table = np.zeros_like(KNOTS) if table is None else np.clip(np.array(table, dtype=float), -OFFSET_MAX, OFFSET_MAX)
@@ -201,6 +284,7 @@ class LaneCenterBlend:
     self.lane_change_t = 0.0
     self.jump_t = 0.0
     self.avoid_clear_t = 0.0
+    self._reset_lean()
     self.steer_held_s = 0.0
     self.steer_block = False
     self.steer_release_s = 0.0
@@ -219,6 +303,19 @@ class LaneCenterBlend:
     self.recenter_releases = {}
     self.recenter_width_delta = 0.0
 
+  def _reset_lean(self):
+    self.lean_extra = 0.0    # m/s^2 on top of the learned correction, + right
+    self.lean_off_t = 0.0    # s, a lane change, blinker or jumping line keeps it off
+    self.lean_lines = None
+    self.tight_k = 0.0
+    self.outer_need = {-1: 0.0, 1: 0.0}
+    self.outer_seen = {side: deque(maxlen=round(OUTER_HOLD_S / DT_MDL)) for side in (-1, 1)}
+    self.stand_seen = {side: deque(maxlen=round(STAND_HOLD_S / DT_MDL)) for side in (-1, 1)}
+    self.stand_frames = {-1: 0, 1: 0}
+    self.armed = {-1: False, 1: False}
+    self.blind_hold = {-1: 0, 1: 0}
+    self.radar_miss = 0
+
   def reset(self):
     self.recenter_checks = REC_DISABLED
     self.table = np.zeros_like(KNOTS)
@@ -230,6 +327,7 @@ class LaneCenterBlend:
     self.lane_change_t = 0.0
     self.jump_t = 0.0
     self.avoid_clear_t = 0.0
+    self._reset_lean()
     self.steer_held_s = 0.0
     self.steer_block = False
     self.steer_release_s = 0.0
@@ -260,9 +358,111 @@ class LaneCenterBlend:
         if self.steer_release_s >= STEER_BLOCK_HOLD_S:
           self.steer_block = False
 
+  def _watch_outer(self, v_ego, ll_x, lll_y, rll_y, blind, objects):
+    """Room the body has to keep to each line because of what is beyond it; the most of the last OUTER_HOLD_S
+    (a car) and STAND_HOLD_S (a standing thing)."""
+    self.radar_miss = self.radar_miss + 1 if objects is None else 0
+    half = float(rll_y[0] - lll_y[0]) / 2.0 - HALF_WIDTH
+    for side, line in ((-1, lll_y), (1, rll_y)):
+      car, thing = (math.inf, math.inf) if objects is None else nearest_beyond(objects, v_ego, ll_x, line, side, half)
+      self.blind_hold[side] = round(OUTER_HOLD_S / DT_MDL) if blind[side > 0] else max(0, self.blind_hold[side] - 1)
+      taken = self.radar_miss >= RADAR_MISS_MAX or blind[side > 0] or car < math.inf
+      self.outer_seen[side].append(max(TAKEN_GAP, TAKEN_CLEAR - car) if taken else 0.0)
+      if objects is not None:
+        self.stand_frames[side] = min(STAND_FRAMES, self.stand_frames[side] + 1) if thing < math.inf else max(0, self.stand_frames[side] - 1)
+      self.stand_seen[side].append(max(TAKEN_GAP, TAKEN_CLEAR - thing) if self.stand_frames[side] >= STAND_FRAMES else 0.0)
+      self.outer_need[side] = max(*self.outer_seen[side], *self.stand_seen[side])
+
+  def _lean_push(self, v_ego, l_prob, r_prob, centre, ll_x, lll_y, rll_y, path_t, path_x, path_y, blind, objects, motor):
+    """Push wanted against the model's lean into the bend, m/s^2, + right, and how fast the push may change, m/s^3.
+    0: no such lean, or there is a reason not to. objects None: no radar. motor: share of the steering torque in use."""
+    self._watch_outer(v_ego, ll_x, lll_y, rll_y, blind, objects)
+    self.tight_k = min(max(abs(self.kappa_road), self.tight_k - TIGHT_FORGET * DT_MDL), TIGHT_K[1])
+    lines = {-1: lll_y, 1: rll_y}
+
+    def room(side, t):
+      """between the body and the line, where the path is in t seconds"""
+      x = np.interp(t, path_t, path_x)
+      return side * (np.interp(x, ll_x, lines[side]) - np.interp(t, path_t, path_y)) - HALF_WIDTH
+
+    v2 = v_ego ** 2
+    now = self.kappa_road * v2
+    far = (ll_x >= v_ego) & (ll_x <= 3.0 * v_ego)
+    ahead = 2.0 * float(np.polyfit(ll_x[far], centre[far], 2)[0]) * v2 if np.count_nonzero(far) >= 4 else now
+    tp = np.arange(0.0, 1.01, 0.25)
+    px = np.interp(tp, path_t, path_x)
+    car = 2.0 * float(np.polyfit(px, np.interp(tp, path_t, path_y), 2)[0]) * v2 if np.all(np.diff(px) > 0.5) else now
+    bend, rooms = {}, {}
+    for side in (-1, 1):
+      # the next bend counts once the car's own 0-1 s path no longer turns the other way
+      if side * car < 0.0:
+        bend[side] = min(side * now, side * car)
+      else:
+        bend[side] = max(side * now, side * ahead)
+      here = side * float(lines[side][0]) - HALF_WIDTH
+      rooms[side] = here + (float(room(side, LEAN_T_READ)) - here) * LEAN_T / LEAN_T_READ
+
+    if self.lean_extra != 0.0:
+      inner = -1 if self.lean_extra > 0.0 else 1          # the push of the last bend goes first
+    else:
+      inner = max((-1, 1), key=bend.get)
+    outer = -inner
+    if self.lean_extra != 0.0:
+      bend[inner] = max(bend[inner], inner * car)
+    for s in (-1, 1):
+      if bend[s] < LEAN_BEND[0]:
+        self.armed[s] = False
+    gap = outer * float(lines[outer][0]) - HALF_WIDTH
+    need = max(LEAN_GAP, self.outer_need[outer])
+    if self.outer_need[outer] > 0.0:                      # then not past the middle of the lane
+      need = max(need, float(rll_y[0] - lll_y[0]) / 2.0 - HALF_WIDTH)
+    if not gap > need or not abs(motor) <= LEAN_MOTOR:
+      return 0.0, LEAN_JERK_OFF
+    gap -= float(np.interp(r_prob if outer > 0 else l_prob, [LEAN_FAINT, PROB_MIN], [LEAN_FAINT_M, 0.0]))
+    if not bend[inner] >= LEAN_BEND[0]:
+      return 0.0, ENTRY_JERK                              # the next bend may go the other way
+    if self.blind_hold[outer] > 0 or objects is None or v_ego <= TIGHT_V[0] or not gap > need or not (r_prob if inner > 0 else l_prob) >= PROB_MIN:
+      return 0.0, LEAN_JERK
+    tight = max(float(np.interp(max(self.tight_k, bend[inner] / v2), TIGHT_K, [0.0, 1.0])),
+                float(np.interp(v_ego, TIGHT_V, [1.0, 0.0])))
+    if tight >= 1.0:
+      return 0.0, ENTRY_JERK
+    if self.outer_need[outer] == 0.0 and rooms[inner] < LEAN_ARM:
+      self.armed[inner] = True
+    if not self.armed[inner]:
+      return 0.0, LEAN_JERK
+    t = np.arange(0.0, LEAN_AHEAD_S + 0.6, 0.5)
+    dx, dy = np.diff(np.interp(t, path_t, path_x)), np.diff(np.interp(t, path_t, path_y))
+    turn = float(np.max(np.abs(np.diff(np.arctan2(dy, dx))))) / 0.5 * v_ego
+    if not np.min(dx) > 0.0 or max(abs(now), abs(ahead), turn) > LEAN_AY_MAX:
+      return 0.0, LEAN_JERK
+
+    half = float(np.min(np.interp(np.interp(LEAN_CALM_T, path_t, path_x), ll_x, rll_y - lll_y))) / 2.0 - HALF_WIDTH
+    short = min(half, LEAN_ROOM) - rooms[inner]
+    offset = np.interp(LEAN_CALM_T, path_t, path_y) - np.interp(np.interp(LEAN_CALM_T, path_t, path_x), ll_x, centre)
+    steer_in = inner * 2.0 * float(np.polyfit(LEAN_CALM_T, offset, 2)[0])
+    bend_ay = max(inner * now, inner * car)
+    calm = LEAN_CALM * float(np.interp(bend_ay, LEAN_CALM_AY, [0.0, 1.0]))
+    if steer_in < 0.0:
+      calm *= float(np.interp(rooms[inner], LEAN_CALM_ROOM, [0.0, 1.0]))
+    else:
+      calm *= float(np.interp(short, [-LEAN_CALM_PAST, 0.0], [0.0, 1.0]))
+    push = LEAN_KP * short + calm * steer_in
+    if inner * now >= ENTRY_AY:
+      push += LEAN_NEAR_KP * max(min(half, LEAN_NEAR) - rooms[inner], 0.0)
+    if rooms[inner] >= half:
+      push = 0.0
+    top = LEAN_ACC * min(1.0, (gap - need) / LEAN_GAP_FADE) * float(np.interp(bend[inner], LEAN_BEND, [0.0, 1.0]))
+    if self.outer_need[outer] > 0.0:
+      top = min(top, abs(self.lean_extra))
+    return -inner * (1.0 - tight) * min(max(push, 0.0), top), ENTRY_JERK if bend_ay < ENTRY_AY else LEAN_JERK
+
   def update(self, enabled, lane_mode, v_ego, l_prob, r_prob, ll_x, lll_y, rll_y,
              path_t, path_x, path_y, lane_change_active, steering_pressed,
-             recenter_enabled=False, lat_active=True) -> float:
+             recenter_enabled=False, lat_active=True, blind=(False, False), objects=None,
+             motor=0.0, blinker=False) -> float:
+    if not enabled:
+      self._reset_lean()
     if not enabled and not recenter_enabled:
       self.w = 0.0
       self.offset = 0.0
@@ -438,6 +638,18 @@ class LaneCenterBlend:
     lookahead = float(np.clip(LOOKAHEAD_S * v_safe, LOOKAHEAD_MIN, LOOKAHEAD_MAX))
     k_max = LAT_ACCEL_MAX / max(v_safe, 1.0) ** 2
     self.curvature = float(np.clip(2.0 * self.w * self.offset / lookahead ** 2, -k_max, k_max))
+    want, jerk = 0.0, LEAN_JERK_OFF
+    if valid:
+      want, jerk = self._lean_push(v_ego, l_prob, r_prob, centre, ll_x, lll_y, rll_y, path_t, path_x, path_y, blind, objects, motor)
+    self.lean_off_t = LEAN_LC_HOLD_S if lane_change_active or blinker else max(0.0, self.lean_off_t - DT_MDL)
+    lines = np.array([lll_y[0], rll_y[0]]) if valid else None
+    if valid and self.lean_lines is not None and np.max(np.abs(lines - self.lean_lines)) > LEAN_JUMP_M:
+      self.lean_off_t = max(self.lean_off_t, JUMP_HOLD_S)
+    self.lean_lines = lines
+    if (gates & ~(GATE_AVOID | GATE_PROB | GATE_LANE_CHANGE) or self.lean_off_t > 0.0 or self.steer_block or steering_pressed or
+        not lat_active):
+      want, jerk = 0.0, LEAN_JERK_OFF
+      self.armed = {-1: False, 1: False}                  # only a car this steers itself asks for the push
     recenter_gates = gates & ~(GATE_AVOID | GATE_CURVE)
     if self.steer_block or self.jump_t > 0.0:
       recenter_gates |= GATE_STEER
@@ -445,7 +657,24 @@ class LaneCenterBlend:
     self._update_recenter(recenter_enabled and bool(lat_active), v_safe, recenter_gates,
                           geom if valid else None, steering_pressed,
                           curve_block=recenter_curve_block)
+    self._add_lean(want, v_safe, jerk)
     return self.curvature
+
+  def _add_lean(self, want, v_ego, jerk):
+    """Adds what the learned correction lacks of `want`, m/s^2, changing by `jerk`."""
+    v2 = max(v_ego, 1.0) ** 2
+    now = self.curvature * v2
+    step = jerk * DT_MDL
+    rest = want if want * now <= 0.0 else math.copysign(max(0.0, abs(want) - abs(now)), want)
+    extra = min(max(rest, self.lean_extra - step), self.lean_extra + step)
+    if extra * self.recenter_curvature > 0.0:
+      now += self.recenter_curvature * v2
+    if extra * now > 0.0:                  # all of them together stay within the limit
+      extra = math.copysign(min(abs(extra), max(0.0, LEAN_ACC - abs(now))), extra)
+    self.lean_extra = extra
+    if extra != 0.0:
+      self.curvature += extra / v2
+      self.gates |= LEAN_PUSH
 
   def _recenter_target_k(self, t, r, v_ego):
     """Curvature that makes the model's planned offset shrink twice as fast.

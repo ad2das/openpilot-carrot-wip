@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
 from openpilot.selfdrive.controls.lib.curve_lane_hybrid import (
   CurveLaneHybrid, CausalMedian, HybridFrame, RUN_V_MIN, PREWARM_ROAD_A, PREWARM_CURVE_A,
 )
@@ -97,7 +98,7 @@ class Message:
     self.valid = True
 
 
-def make_planner(param_value=0, source=None):
+def make_planner(param_value=0, source=None, **car):
   src = Path(source or os.environ.get('LATERAL_PLANNER_SOURCE', DEFAULT_SOURCE))
   tree = ast.parse(src.read_text(encoding='utf8'))
   params = SimpleNamespace(get_int=lambda *_: param_value, get_float=lambda *_: 1.0,
@@ -129,6 +130,7 @@ def make_planner(param_value=0, source=None):
     'PREWARM_CURVE_A': PREWARM_CURVE_A,
     'FIT_HORIZON_S': 2.0,
     'FIT_MIN_M': 20.0,
+    'effective_radar_track_mode': effective_radar_track_mode,
     'get_lag_adjusted_curvature': lambda cp, v, psis, curvatures, delay, distances: float(curvatures[0]),
     'dump_table': lambda table: '[]',
     'load_table': lambda text: None,
@@ -142,7 +144,8 @@ def make_planner(param_value=0, source=None):
   body = [n for n in tree.body if isinstance(n, ast.ClassDef) and
           n.name in ('_HybridParams', 'HybridLanePath', 'LateralPlanner')]
   exec(compile(ast.Module(body=body, type_ignores=[]), str(src), 'exec'), namespace)
-  cp = SimpleNamespace(wheelbase=2.7, centerToFront=1.1, mass=1800, tireStiffnessRear=100000)
+  cp = SimpleNamespace(**{'wheelbase': 2.7, 'centerToFront': 1.1, 'mass': 1800, 'tireStiffnessRear': 100000,
+                          'brand': 'hyundai', 'radarUnavailable': False, 'enableBsm': True} | car)
   return namespace['LateralPlanner'](cp)
 
 
@@ -170,7 +173,8 @@ def inputs(speed=30.0, start=30.0, end=30.0, lane_speed=1):
   )
   sm = {
     'modelV2': model,
-    'carState': SimpleNamespace(vEgo=speed, useLaneLineSpeed=lane_speed, steeringPressed=False),
+    'carState': SimpleNamespace(vEgo=speed, useLaneLineSpeed=lane_speed, steeringPressed=False, leftBlindspot=False,
+                                rightBlindspot=False, leftBlinker=False, rightBlinker=False),
     'controlsState': SimpleNamespace(curvature=0.0, desiredCurvature=0.0),
     'carControl': SimpleNamespace(latActive=False),
     'carrotMan': SimpleNamespace(vTurnSpeed=200),
